@@ -8895,21 +8895,6 @@ fn parse_param_i64_list(
     parse_i64_list(raw, key)
 }
 
-fn parse_param_usize(
-    params: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<usize>, BatchError> {
-    match params.get(key) {
-        None => Ok(None),
-        Some(raw) if raw.trim().is_empty() => Ok(None),
-        Some(raw) => {
-            raw.trim().parse::<usize>().map(Some).map_err(|_| {
-                BatchError::EvalError(format!("invalid usize in param '{key}': '{raw}'"))
-            })
-        }
-    }
-}
-
 fn parse_usize_list(raw: &str, key: &str) -> Result<Vec<usize>, BatchError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

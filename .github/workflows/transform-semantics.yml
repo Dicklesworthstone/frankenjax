@@ -60,8 +60,8 @@ jobs:
       - name: Test differentiation, tracing, and primitives
         if: success() || failure()
         run: cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib
-      - name: Test empty batch contracts and proof validation
+      - name: Test batch execution and proof validation
         if: success() || failure()
         run: |
           cargo test --locked -p frankenjax-core --lib ttl_vmap_empty_batch_keeps_shape_validation
-          cargo test --locked -p fj-dispatch --lib dispatch_vmap_empty_batch_preserves_shape_and_dtype
+          cargo test --locked -p fj-dispatch --lib

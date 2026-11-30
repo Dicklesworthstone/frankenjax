@@ -3463,8 +3463,11 @@ fn execute_vmap_paired_i64_dot_direct(
     }
 
     let mut elements = Vec::with_capacity(batch);
-    if let (Some(lhs_values), Some(rhs_values)) =
-        (lhs.elements.as_i64_slice(), rhs.elements.as_i64_slice())
+    // chunks_exact requires a nonzero width. The scalar loop below also
+    // handles empty inner products, producing the additive identity per row.
+    if width > 0
+        && let (Some(lhs_values), Some(rhs_values)) =
+            (lhs.elements.as_i64_slice(), rhs.elements.as_i64_slice())
     {
         for (lhs_row, rhs_row) in lhs_values
             .chunks_exact(width)
@@ -4547,6 +4550,50 @@ mod tests {
         assert_eq!(values, vec![2, 39]);
         assert!(response.cache_key.starts_with("fjx-"));
         assert_eq!(response.evidence_ledger.len(), 1);
+    }
+
+    #[test]
+    fn dispatch_vmap_dot_i64_zero_width_returns_zeros_with_proof() {
+        let input = Value::Tensor(
+            TensorValue::new_i64_values(Shape { dims: vec![3, 0] }, vec![])
+                .expect("packed empty rows should build"),
+        );
+        let response = dispatch(DispatchRequest {
+            mode: CompatibilityMode::Strict,
+            ledger: ledger(ProgramSpec::Dot3, &[Transform::Vmap]),
+            args: vec![input.clone(), input],
+            backend: "cpu".to_owned(),
+            compile_options: BTreeMap::new(),
+            custom_hook: None,
+            unknown_incompatible_features: vec![],
+        })
+        .expect("each empty inner product is zero");
+
+        assert_eq!(
+            response.outputs,
+            vec![Value::vector_i64(&[0, 0, 0]).expect("zero vector")]
+        );
+        response.composition_proof.verify().expect("proof verifies");
+        let step = response
+            .composition_proof
+            .steps
+            .first()
+            .expect("actual vmap proof step");
+        assert!(matches!(
+            &step.witness,
+            fj_core::TransformRewriteWitness::Vmap(witness)
+                if witness.axis_size == 3
+                    && witness.in_axes == vec![Some(0), Some(0)]
+                    && witness.out_axes == vec![Some(0)]
+        ));
+        assert_eq!(step.input_avals.len(), 2);
+        for aval in &step.input_avals {
+            assert_eq!(aval.dtype, DType::I64);
+            assert_eq!(aval.shape.dims, vec![3, 0]);
+        }
+        assert_eq!(step.output_avals.len(), 1);
+        assert_eq!(step.output_avals[0].dtype, DType::I64);
+        assert_eq!(step.output_avals[0].shape.dims, vec![3]);
     }
 
     #[test]
