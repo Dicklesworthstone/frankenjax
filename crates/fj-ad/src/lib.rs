@@ -6853,12 +6853,10 @@ pub fn vjp(
             let rhs = tensor_add(gq, tensor_value(&q_msym, "QR VJP Q @ M_sym")?)?;
             let rhs_t = tensor_value(&rhs, "QR VJP rhs")?;
 
-            // dA = solve(R^T, rhs^T)^T
-            // R^T x = rhs^T => triangular_solve(R, rhs^T, lower=false, transpose_a=true)
+            // dA = rhs R^{-T}, so R dA^T = rhs^T.
             let rhs_t_val = transpose_2d(rhs_t)?;
             let mut tri_params = BTreeMap::new();
             tri_params.insert("lower".to_owned(), "false".to_owned());
-            tri_params.insert("transpose_a".to_owned(), "true".to_owned());
             let solve_result = eval_primitive(
                 Primitive::TriangularSolve,
                 &[r_val.clone(), rhs_t_val],
@@ -12807,6 +12805,11 @@ fn jvp_rule_multi(
             let m = q_t.shape.dims[0] as usize;
             let k = q_t.shape.dims[1] as usize; // k = min(m, n)
             let n = r_t.shape.dims[1] as usize;
+            if k > n {
+                return Err(AdError::EvalFailed(
+                    "QR JVP requires reduced factors for tall matrices".to_owned(),
+                ));
+            }
             let r_vals: Vec<f64> = r_t
                 .elements
                 .iter()
@@ -12879,11 +12882,12 @@ fn jvp_rule_multi(
                 // proj = dA - Q(Q^T dA) = dA - Q C [m×n]
                 let q_c = matmul_f64(m, k, n, &q_vals, &c_vals);
                 let proj: Vec<f64> = da_vals.iter().zip(q_c.iter()).map(|(a, b)| a - b).collect();
-                // proj @ R^{-1}: solve R X^T = proj^T => X = solve(R, proj^T)^T
+                // X = proj R^{-1}, so R^T X^T = proj^T.
                 let proj_val = build_matrix_f64(m, n, &proj)?;
                 let proj_t = transpose_2d(tensor_value(&proj_val, "QR JVP projected dA")?)?;
                 let mut tri_params_jvp = BTreeMap::new();
                 tri_params_jvp.insert("lower".to_owned(), "false".to_owned());
+                tri_params_jvp.insert("transpose_a".to_owned(), "true".to_owned());
                 let solve_result = eval_primitive(
                     Primitive::TriangularSolve,
                     &[r_val.clone(), proj_t],
@@ -31535,8 +31539,8 @@ mod tests {
 
     #[test]
     fn test_qr_vjp_numerical_check() {
-        // QR of [[1, -1], [1, 1]]: verify VJP via finite differences
-        let a_data = [1.0, -1.0, 1.0, 1.0];
+        // Nonorthogonal columns make the choice between R and R^T observable.
+        let a_data = [1.0, 2.0, 1.0, 1.0];
         let a_elements: Vec<Literal> = a_data.iter().map(|&v| Literal::from_f64(v)).collect();
         let a = Value::Tensor(
             TensorValue::new(DType::F64, Shape { dims: vec![2, 2] }, a_elements).unwrap(),
@@ -31571,9 +31575,8 @@ mod tests {
 
         // Numerical VJP check via finite differences
         let eps = 1e-6;
-        let a_vals = vec![1.0, -1.0, 1.0, 1.0];
         for idx in 0..4 {
-            let mut a_plus = a_vals.clone();
+            let mut a_plus = a_data;
             a_plus[idx] += eps;
             let a_plus_val = Value::Tensor(
                 TensorValue::new(
@@ -31584,7 +31587,7 @@ mod tests {
                 .unwrap(),
             );
 
-            let mut a_minus = a_vals.clone();
+            let mut a_minus = a_data;
             a_minus[idx] -= eps;
             let a_minus_val = Value::Tensor(
                 TensorValue::new(
@@ -31631,6 +31634,51 @@ mod tests {
                 numerical,
             );
         }
+    }
+
+    #[test]
+    fn qr_jvp_tall_nonorthogonal_columns() {
+        let a = [1.0, 2.0, -1.0, 1.0, 3.0, 1.0];
+        let da = [-2.0, 0.5, 1.0, 2.0, 0.25, -1.0];
+        let at = |step: f64| {
+            let values = std::array::from_fn::<_, 6, _>(|i| a[i] + step * da[i]);
+            tensor_f64(&[3, 2], &values)
+        };
+        let params = BTreeMap::new();
+        let qr = |step| fj_lax::eval_primitive_multi(Primitive::Qr, &[at(step)], &params).unwrap();
+        let tangents = jvp_rule_multi(
+            Primitive::Qr,
+            &[at(0.0)],
+            &[tensor_f64(&[3, 2], &da)],
+            &qr(0.0),
+            &params,
+        )
+        .unwrap();
+
+        let eps = 1e-6;
+        for ((tangent, plus), minus) in tangents.iter().zip(qr(eps)).zip(qr(-eps)) {
+            let numerical: Vec<_> = tensor_f64_values(&plus)
+                .into_iter()
+                .zip(tensor_f64_values(&minus))
+                .map(|(p, m)| (p - m) / (2.0 * eps))
+                .collect();
+            for (actual, expected) in tensor_f64_values(tangent).into_iter().zip(numerical) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+            }
+        }
+
+        let full = BTreeMap::from([("full_matrices".to_owned(), "true".to_owned())]);
+        let full_outputs = fj_lax::eval_primitive_multi(Primitive::Qr, &[at(0.0)], &full).unwrap();
+        assert!(matches!(
+            jvp_rule_multi(
+                Primitive::Qr,
+                &[at(0.0)],
+                &[tensor_f64(&[3, 2], &da)],
+                &full_outputs,
+                &full,
+            ),
+            Err(AdError::EvalFailed(_))
+        ));
     }
 
     // ── LU VJP test ──
