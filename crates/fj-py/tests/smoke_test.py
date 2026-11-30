@@ -1392,6 +1392,21 @@ def test_vmap_axes_and_empty_batches():
     else:
         raise AssertionError("per-input axes must match argument arity")
 
+    def should_never_trace(*args):
+        raise AssertionError("invalid mapped sizes must be rejected before tracing")
+
+    for inputs, axes, size in [
+        ([matrix, bias], (1, 0), None),
+        ([matrix], 1, 2),
+        ([bias], None, None),
+    ]:
+        try:
+            fj.vmap(should_never_trace, inputs, in_axes=axes, axis_size=size)
+        except ValueError as exc:
+            assert "vmap" in str(exc)
+        else:
+            raise AssertionError("invalid mapping must raise ValueError")
+
 
 def test_pmap_fails_closed():
     """Test pmap reports the V1 multi-device unsupported contract."""

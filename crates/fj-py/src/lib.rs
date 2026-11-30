@@ -5515,15 +5515,34 @@ fn py_vmap(
     axis_size: Option<usize>,
 ) -> PyResult<Vec<PyValue>> {
     let in_axes = in_axes.expand(args.len(), "in_axes")?;
+    if axis_size.is_some_and(|size| u32::try_from(size).is_err()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "vmap axis_size exceeds the supported dimension range",
+        ));
+    }
+    let mut batch_size = axis_size;
     let mut avals = Vec::with_capacity(args.len());
     for (arg, axis) in args.iter().zip(&in_axes) {
         arg.ensure_not_deleted()?;
         let mut aval = fj_trace::ShapedArray::from_value(&arg.inner);
         if let Some(axis) = axis {
             let dim = normalize_axis(*axis, aval.shape.dims.len())?;
-            aval.shape.dims.remove(dim);
+            let extent = aval.shape.dims.remove(dim) as usize;
+            if let Some(expected) = batch_size
+                && extent != expected
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "vmap expected a mapped axis of size {expected}, got {extent}"
+                )));
+            }
+            batch_size = Some(extent);
         }
         avals.push(aval);
+    }
+    if batch_size.is_none() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "vmap requires a mapped input or an explicit axis_size",
+        ));
     }
     let jaxpr = resolve_target_with_avals(py, target, || Ok(avals))?;
     let out_axes = out_axes.expand(jaxpr.outvars.len(), "out_axes")?;
@@ -5538,7 +5557,9 @@ fn py_vmap(
     if let Some(size) = axis_size {
         mapped = mapped.with_axis_size(size);
     }
-    let outputs = mapped.call(py_values_to_rust(args)).map_err(runtime_error)?;
+    let outputs = mapped
+        .call(py_values_to_rust(args))
+        .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     Ok(py_values_from_rust(outputs))
 }
