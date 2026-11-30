@@ -4449,6 +4449,11 @@ fn batch_eigh_multi(
     }
 
     let batch_size = get_batch_size(&input.value, batch_dim)?;
+    if batch_size > 0 && matches!(input.value.dtype(), DType::Complex64 | DType::Complex128) {
+        // Hermitian eigenvectors retain their complex phase. Use the complex
+        // kernel per slice and stack the real spectrum and complex basis.
+        return batch_passthrough_leading_multi(Primitive::Eigh, inputs, params);
+    }
     let moved_value = if batch_dim == 0 {
         None
     } else {
@@ -4475,6 +4480,11 @@ fn batch_eigh_multi(
         )));
     }
 
+    let w_dtype = match tensor.dtype {
+        DType::Complex64 => DType::F32,
+        DType::Complex128 => DType::F64,
+        dtype => dtype,
+    };
     let matrix_len = m * n;
     let mut w_values = Vec::with_capacity(batch_size * m);
     let mut v_values = Vec::with_capacity(batch_size * m * m);
@@ -4582,7 +4592,7 @@ fn batch_eigh_multi(
     let v_shape = Shape {
         dims: vec![batch_size as u32, m as u32, m as u32],
     };
-    let w = batched_eigh_output_tensor(tensor.dtype, w_shape, w_values)
+    let w = batched_eigh_output_tensor(w_dtype, w_shape, w_values)
         .map(Value::Tensor)
         .map(|result| BatchTracer::batched(result, 0))
         .map_err(|e| BatchError::TensorError(e.to_string()))?;
@@ -4618,7 +4628,14 @@ fn batched_eigh_output_tensor(
         TensorValue::new(
             dtype,
             shape,
-            values.into_iter().map(Literal::from_f64).collect(),
+            values
+                .into_iter()
+                .map(|value| match dtype {
+                    DType::F16 => Literal::from_f16_f64(value),
+                    DType::BF16 => Literal::from_bf16_f64(value),
+                    _ => real_literal_from_f64_dtype(dtype, value),
+                })
+                .collect(),
         )
     }
 }
@@ -11812,6 +11829,89 @@ mod tests {
                     "eigenvector column {col} (batch {b}) differs beyond sign: \
                      max|v-e|={max_same}, max|v+e|={max_flip}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_eigh_preserves_hermitian_slices_and_output_dtypes() {
+        for (dtype, real) in [
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+        ] {
+            // [row, batch, col]: the first slice has complex eigenvectors,
+            // the second has a descending diagonal.
+            let input = TensorValue::new_complex_values(
+                dtype,
+                Shape {
+                    dims: vec![2, 2, 2],
+                },
+                vec![
+                    (2.0, 0.0),
+                    (0.0, 3.0),
+                    (5.0, 0.0),
+                    (0.0, 0.0),
+                    (0.0, -3.0),
+                    (2.0, 0.0),
+                    (0.0, 0.0),
+                    (1.0, 0.0),
+                ],
+            )
+            .unwrap();
+            let batch = BatchTracer::batched(Value::Tensor(input), 1);
+            let outputs =
+                apply_batch_rule_multi(Primitive::Eigh, &[batch], &BTreeMap::new()).unwrap();
+            let w = outputs[0].value.as_tensor().unwrap();
+            let v = outputs[1].value.as_tensor().unwrap();
+            assert_eq!((w.dtype, v.dtype), (real, dtype));
+            assert_eq!(w.shape.dims, [2, 2]);
+            assert_eq!(v.shape.dims, [2, 2, 2]);
+            assert_eq!(extract_f64_vec(&outputs[0].value), [-1.0, 5.0, 1.0, 5.0]);
+            assert!(v.elements.iter().any(|lit| {
+                lit.as_complex128().is_some_and(|(_, im)| im != 0.0)
+                    || lit.as_complex64().is_some_and(|(_, im)| im != 0.0)
+            }));
+
+            let empty = TensorValue::new(
+                dtype,
+                Shape {
+                    dims: vec![0, 2, 2],
+                },
+                vec![],
+            )
+            .unwrap();
+            let batch = BatchTracer::batched(Value::Tensor(empty), 0);
+            let outputs =
+                apply_batch_rule_multi(Primitive::Eigh, &[batch], &BTreeMap::new()).unwrap();
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].value.dtype(), real);
+            assert_eq!(outputs[0].value.as_tensor().unwrap().shape.dims, [0, 2]);
+            assert_eq!(outputs[1].value.dtype(), dtype);
+            assert_eq!(outputs[1].value.as_tensor().unwrap().shape.dims, [0, 2, 2]);
+        }
+    }
+
+    #[test]
+    fn batched_eigh_real_eigenpairs_have_matching_literal_dtypes() {
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let input = TensorValue::new(
+                dtype,
+                Shape {
+                    dims: vec![1, 2, 2],
+                },
+                [4.0, 0.0, 0.0, 2.0]
+                    .map(|value| real_literal_from_f64_dtype(dtype, value))
+                    .to_vec(),
+            )
+            .unwrap();
+            let batch = BatchTracer::batched(Value::Tensor(input), 0);
+            let outputs =
+                apply_batch_rule_multi(Primitive::Eigh, &[batch], &BTreeMap::new()).unwrap();
+            assert_eq!(extract_f64_vec(&outputs[0].value), [2.0, 4.0]);
+            for output in outputs {
+                let tensor = output.value.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, dtype);
+                tensor.validate_dtype_consistency().unwrap();
             }
         }
     }

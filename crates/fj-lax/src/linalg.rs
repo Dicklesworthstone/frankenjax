@@ -3828,6 +3828,45 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Diagonalize `[[a, b], [conj(b), d]]` with a single unitary Jacobi rotation.
+/// Keep each eigenvalue paired with its column; the caller sorts both together.
+fn hermitian_eigh_2x2(a: f64, b: ComplexScalar, d: f64) -> (Vec<f64>, ComplexMatrix) {
+    let b_scale = b.0.abs().max(b.1.abs());
+    if b_scale == 0.0 {
+        return (
+            vec![a, d],
+            vec![(1.0, 0.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0)],
+        );
+    }
+    let (re, im) = (b.0 / b_scale, b.1 / b_scale);
+    let norm = re.hypot(im);
+    let phase = (re / norm, im / norm);
+
+    // Scale the half-gap and |b| together before computing tan(theta).
+    // Subtract before scaling whenever possible to retain small spectral gaps.
+    let gap = d - a;
+    let (half_gap, mag) = if gap.is_finite() {
+        let scale = gap.abs().max(b_scale);
+        (0.5 * (gap / scale), (b_scale / scale) * norm)
+    } else {
+        let scale = a.abs().max(d.abs()).max(b_scale);
+        (0.5 * (d / scale - a / scale), (b_scale / scale) * norm)
+    };
+    let t = (mag / (half_gap.abs() + half_gap.hypot(mag))).copysign(half_gap);
+    let c = 1.0 / t.hypot(1.0);
+    let s = t * c;
+    let shift = (t * norm) * b_scale;
+    (
+        vec![a - shift, d + shift],
+        vec![
+            (c, 0.0),
+            (s * phase.0, s * phase.1),
+            (-s * phase.0, s * phase.1),
+            (c, 0.0),
+        ],
+    )
+}
+
 /// Compute the eigendecomposition of a Hermitian matrix: A = V diag(W) V^H.
 ///
 /// Returns `[W, V]` where W is a vector of real eigenvalues (ascending) and V
@@ -3852,7 +3891,6 @@ pub(crate) fn eval_eigh(
     if is_complex {
         let (m, n, a, dtype) = extract_complex_matrix(primitive, &inputs[0])?;
         let zero = (0.0, 0.0);
-        let one = (1.0, 0.0);
         if m != n {
             return Err(EvalError::Unsupported {
                 primitive,
@@ -3860,54 +3898,8 @@ pub(crate) fn eval_eigh(
             });
         }
 
-        // For 2x2 Hermitian matrices, use direct quadratic formula
         let (eigenvalues, eigenvectors) = if m == 2 {
-            // A = [[a, b], [b*, d]] where a, d are real
-            let aa = a[0].0;
-            let b = a[1];
-            let dd = a[3].0;
-            let b_abs_sq = b.0 * b.0 + b.1 * b.1;
-
-            // Eigenvalues from characteristic equation: λ² - (a+d)λ + (ad - |b|²) = 0
-            let trace = aa + dd;
-            let det = aa * dd - b_abs_sq;
-            let discrim = trace * trace - 4.0 * det;
-            let sqrt_discrim = discrim.max(0.0).sqrt();
-
-            let lambda1 = (trace - sqrt_discrim) / 2.0;
-            let lambda2 = (trace + sqrt_discrim) / 2.0;
-
-            // Eigenvector for λ1: (A - λ1*I) * v = 0
-            // v is in null space of [[a-λ1, b], [b*, d-λ1]]
-            // v1 = [-b, a-λ1]^T (normalized) or use [d-λ1, -b*]^T
-            let mut v = vec![zero; 4];
-
-            if b_abs_sq > f64::EPSILON * f64::EPSILON {
-                // Non-trivial off-diagonal
-                let v1_unnorm = (complex_conj(b), (lambda1 - aa, 0.0));
-                let v1_norm = (v1_unnorm.0.0 * v1_unnorm.0.0
-                    + v1_unnorm.0.1 * v1_unnorm.0.1
-                    + v1_unnorm.1.0 * v1_unnorm.1.0
-                    + v1_unnorm.1.1 * v1_unnorm.1.1)
-                    .sqrt();
-                v[0] = complex_div(v1_unnorm.0, (v1_norm, 0.0));
-                v[2] = complex_div(v1_unnorm.1, (v1_norm, 0.0));
-
-                let v2_unnorm = (complex_conj(b), (lambda2 - aa, 0.0));
-                let v2_norm = (v2_unnorm.0.0 * v2_unnorm.0.0
-                    + v2_unnorm.0.1 * v2_unnorm.0.1
-                    + v2_unnorm.1.0 * v2_unnorm.1.0
-                    + v2_unnorm.1.1 * v2_unnorm.1.1)
-                    .sqrt();
-                v[1] = complex_div(v2_unnorm.0, (v2_norm, 0.0));
-                v[3] = complex_div(v2_unnorm.1, (v2_norm, 0.0));
-            } else {
-                // Diagonal matrix, eigenvectors are standard basis
-                v[0] = one;
-                v[3] = one;
-            }
-
-            (vec![lambda1, lambda2], v)
+            hermitian_eigh_2x2(a[0].0, a[1], a[3].0)
         } else {
             // Real-embedding (M = [[A,-B],[B,A]]) reusing the fast real tridiag-QL eigh —
             // replaces the ~10x-slower complex cyclic Jacobi. Same Hermitian spectrum
@@ -11327,6 +11319,57 @@ mod tests {
     }
 
     // ── Eigh tests ────────────────────────────────────────────
+
+    #[test]
+    fn complex_eigh_2x2_pairs_eigenvectors_with_sorted_spectrum() {
+        for (dtype, tol) in [(DType::Complex64, 2e-6), (DType::Complex128, 2e-14)] {
+            for (a, b, d) in [
+                (5.0, (0.0, 0.0), 2.0),
+                (2.0, (3.0, 4.0), 2.0),
+                (4.0, (-2.0, 1.5), -1.0),
+                (0.0, (0.0, 1e-30), 0.0),
+            ] {
+                let h = [(a, 0.0), b, complex_conj(b), (d, 0.0)];
+                let matrix = complex_matrix_to_value(2, 2, &h, dtype).unwrap();
+                let out = eval_eigh(&[matrix], &BTreeMap::new()).unwrap();
+                let w = extract_f64_elements(&out[0]);
+                let (_, _, v, out_dtype) =
+                    extract_complex_matrix(Primitive::Eigh, &out[1]).unwrap();
+                assert_eq!(out_dtype, dtype);
+                assert!(w[0] <= w[1]);
+                let scale = a.abs().max(d.abs()).max(complex_abs(b));
+                for i in 0..2 {
+                    for j in 0..2 {
+                        let hv = complex_add(
+                            complex_mul(h[2 * i], v[j]),
+                            complex_mul(h[2 * i + 1], v[2 + j]),
+                        );
+                        let vw = complex_mul(v[2 * i + j], (w[j], 0.0));
+                        assert!(complex_abs(complex_sub(hv, vw)) <= tol * scale);
+                        let vhv = complex_add(
+                            complex_mul(complex_conj(v[i]), v[j]),
+                            complex_mul(complex_conj(v[2 + i]), v[2 + j]),
+                        );
+                        let expected = if i == j { 1.0 } else { 0.0 };
+                        assert!(complex_abs(complex_sub(vhv, (expected, 0.0))) <= tol);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_eigh_2x2_resolves_small_splittings_and_extreme_scales() {
+        for (center, split) in [(1e12, 1.0), (0.0, 1e-280), (0.0, 1e280)] {
+            let h = [(center, 0.0), (0.0, split), (0.0, -split), (center, 0.0)];
+            let matrix = complex_matrix_to_value(2, 2, &h, DType::Complex128).unwrap();
+            let out = eval_eigh(&[matrix], &BTreeMap::new()).unwrap();
+            assert_eq!(
+                extract_f64_elements(&out[0]),
+                [center - split, center + split]
+            );
+        }
+    }
 
     #[test]
     fn eigh_2x2_identity() {
