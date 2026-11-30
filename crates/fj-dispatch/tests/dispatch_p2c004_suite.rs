@@ -587,6 +587,64 @@ fn test_batch_rule_conv_batched_kernel() {
 }
 
 #[test]
+fn test_batch_rule_conv_shared_kernel_preserves_each_minibatch() {
+    let values = (1..=12).map(f64::from).collect::<Vec<_>>();
+    for (input_dims, kernel_dims, kernel_values, batch_groups, expected) in [
+        (
+            vec![2, 2, 3, 1],
+            vec![2, 1, 1],
+            vec![1., 2.],
+            1,
+            make_f64_tensor(&[2, 2, 2, 1], &[5., 8., 14., 17., 23., 26., 32., 35.]),
+        ),
+        (
+            vec![2, 2, 1, 3, 1],
+            vec![1, 2, 1, 1],
+            vec![1., 2.],
+            1,
+            make_f64_tensor(&[2, 2, 1, 2, 1], &[5., 8., 14., 17., 23., 26., 32., 35.]),
+        ),
+        (
+            vec![2, 2, 3, 1],
+            vec![1, 1, 2],
+            vec![1., 10.],
+            2,
+            make_f64_tensor(
+                &[2, 1, 3, 2],
+                &[1., 40., 2., 50., 3., 60., 7., 100., 8., 110., 9., 120.],
+            ),
+        ),
+    ] {
+        let jaxpr = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3)],
+            vec![Equation {
+                primitive: Primitive::Conv,
+                inputs: smallvec::smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(2))],
+                outputs: smallvec::smallvec![VarId(3)],
+                params: BTreeMap::from([
+                    ("padding".to_owned(), "valid".to_owned()),
+                    ("batch_group_count".to_owned(), batch_groups.to_string()),
+                ]),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let response = dispatch(make_vmap_request_with_axes(
+            jaxpr,
+            vec![
+                make_f64_tensor(&input_dims, &values),
+                make_f64_tensor(&kernel_dims, &kernel_values),
+            ],
+            "0,none",
+        ))
+        .unwrap();
+        assert_eq!(response.outputs, vec![expected]);
+    }
+}
+
+#[test]
 fn test_batch_rule_conv_both_batched() {
     let jaxpr = Jaxpr::new(
         vec![VarId(1), VarId(2)],

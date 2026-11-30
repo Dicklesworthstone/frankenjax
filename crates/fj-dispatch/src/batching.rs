@@ -3660,33 +3660,36 @@ fn batch_conv(
     let input = &inputs[0];
     let kernel = &inputs[1];
 
-    // Standard conv already has batch as leading dim
-    // If input is batched at dim 0, we can just evaluate normally
-    match (input.batch_dim, kernel.batch_dim) {
-        (None, None) => {
-            let result = eval_primitive(
-                Primitive::Conv,
-                &[input.value.clone(), kernel.value.clone()],
-                params,
-            )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            Ok(BatchTracer::unbatched(result))
-        }
-        (Some(0), None) => {
-            // Input already batched at dim 0 — this is the standard conv batch dim
-            let result = eval_primitive(
-                Primitive::Conv,
-                &[input.value.clone(), kernel.value.clone()],
-                params,
-            )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            Ok(BatchTracer::batched(result, 0))
-        }
-        _ => {
-            // Complex cases: fall back to per-element loop
-            batch_control_flow_fallback(Primitive::Conv, inputs, params)
-        }
+    // Every mapped lane already contains a convolution minibatch. With shared
+    // weights, combine these two adjacent batch axes for the kernel call, then
+    // restore them. Batch grouping operates *within* each lane, so evaluate
+    // grouped batches separately to preserve their group-major ordering.
+    if let (Some(axis), None) = (input.batch_dim, kernel.batch_dim)
+        && params
+            .get("batch_group_count")
+            .is_none_or(|raw| raw.trim() == "1")
+        && let Value::Tensor(mut lhs) = move_batch_dim_to_front(&input.value, axis)?
+        && matches!(lhs.rank(), 4 | 5)
+        && let Some(combined) = lhs.shape.dims[0].checked_mul(lhs.shape.dims[1])
+    {
+        let lanes = lhs.shape.dims.remove(0);
+        let minibatch = std::mem::replace(&mut lhs.shape.dims[0], combined);
+        let value = eval_primitive(
+            Primitive::Conv,
+            &[Value::Tensor(lhs), kernel.value.clone()],
+            params,
+        )
+        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        let Value::Tensor(mut output) = value else {
+            return Err(BatchError::TensorError(
+                "expected convolution tensor".to_owned(),
+            ));
+        };
+        output.shape.dims[0] = minibatch;
+        output.shape.dims.insert(0, lanes);
+        return Ok(BatchTracer::batched(Value::Tensor(output), 0));
     }
+    batch_passthrough_leading(Primitive::Conv, inputs, params)
 }
 
 // ── Reduce Window Batching ─────────────────────────────────────────
