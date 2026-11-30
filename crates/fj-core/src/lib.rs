@@ -6946,9 +6946,8 @@ fn verify_step_abstract_signature(
                 };
                 expected_grad_outputs.push(in_aval.clone());
             }
-            let is_value_and_grad = step.output_avals.len() == 1 + expected_grad_outputs.len()
-                && step.output_avals[0] == target_out_avals[0]
-                && step.output_avals[1..] == expected_grad_outputs[..];
+            let is_value_and_grad = step.output_avals.strip_prefix(target_out_avals)
+                == Some(expected_grad_outputs.as_slice());
             let is_scalar_summed_inner_grad = expected_grad_outputs.len() == 1
                 && expected_grad_outputs[0].shape.rank() > 0
                 && step.output_avals.len() == 1

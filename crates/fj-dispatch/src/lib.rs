@@ -13,7 +13,7 @@ use fj_core::{
     AbstractValue, Atom, CompatibilityMode, DType, GradWitness, Jaxpr, JitWitness, Literal,
     PmapWitness, Primitive, Shape, TensorValue, TraceTransformLedger, Transform,
     TransformCompositionError, TransformCompositionProof, TransformProofStep,
-    TransformRewriteWitness, Value, VarId, VmapWitness, jaxpr_fingerprint_sha256,
+    TransformRewriteWitness, Value, VmapWitness, jaxpr_fingerprint_sha256,
     verify_transform_composition, verify_transform_composition_parts,
     verify_transform_composition_steps,
 };
@@ -2074,16 +2074,18 @@ fn build_lowered_composition_proof(
                 if current_out_avals.is_empty() || current_out_avals[0].shape.rank() != 0 {
                     return None;
                 }
-                let (argnums, _) =
+                let (argnums, explicit_argnums) =
                     parse_grad_argnums(&request.compile_options, current_in_avals.len()).ok()?;
+                let is_outer_value_and_grad =
+                    !has_outer_grad && wants_value_and_grad(&request.compile_options);
                 let effective_argnums: Vec<usize> = if has_outer_grad {
                     vec![argnums.first().copied().unwrap_or(0)]
+                } else if is_outer_value_and_grad && !explicit_argnums {
+                    (0..current_in_avals.len()).collect()
                 } else {
                     argnums
                 };
                 let primal_eqn_count = current_jaxpr.equations.len();
-                let is_outer_value_and_grad =
-                    !has_outer_grad && wants_value_and_grad(&request.compile_options);
                 let mut grad_jaxpr = if is_outer_value_and_grad {
                     fj_ad::build_value_and_grad_jaxpr_with_avals(
                         &current_jaxpr,
@@ -2997,23 +2999,29 @@ fn execute_symbolic_grad_vmap(
         }
         .into());
     }
-    let primal_axes = parse_vmap_out_axes(compile_options, 1)?;
-    let [primal_axis] = primal_axes.as_slice() else {
+    let include_value = wants_value_and_grad(compile_options);
+    let tail_grads = vmap_tail.iter().filter(|&&t| t == Transform::Grad).count();
+    let primal_count = if tail_grads == 0 { root_jaxpr.outvars.len() } else { 1 };
+    if primal_count == 0 || (!include_value && primal_count != 1) {
+        return Err(TransformExecutionError::NonScalarGradientOutput.into());
+    }
+    let primal_axes = parse_vmap_out_axes(compile_options, primal_count)?;
+    if primal_axes.len() != primal_count {
         return Err(TransformExecutionError::VmapAxesCountMismatch {
-            expected: 1,
+            expected: primal_count,
             actual: primal_axes.len(),
         }
         .into());
-    };
+    }
+    let primal_axis = primal_axes[0];
     // The objective is scalar per lane. Only positions 0 and -1 can
     // place a mapped axis on that scalar.
-    if let AxisSpec::Batched(axis) = *primal_axis
+    if let AxisSpec::Batched(axis) = primal_axis
         && !matches!(axis, 0 | -1)
     {
         return Err(TransformExecutionError::VmapAxesOutOfBounds { axis, ndim: 1 }.into());
     }
-    let unmapped_primal = *primal_axis == AxisSpec::NotBatched;
-    let include_value = wants_value_and_grad(compile_options);
+    let unmapped_primal = primal_axis == AxisSpec::NotBatched;
     let argnums = if include_value && !explicit_argnums {
         (0..args.len()).collect()
     } else {
@@ -3021,7 +3029,6 @@ fn execute_symbolic_grad_vmap(
     };
 
     let mut current = root_jaxpr.clone();
-    let tail_grads = vmap_tail.iter().filter(|&&t| t == Transform::Grad).count();
     let first_argnum = argnums.first().copied().unwrap_or(0);
     let per_slice_is_tensor = match (args.get(first_argnum), in_axes.get(first_argnum)) {
         (Some(Value::Tensor(t)), Some(AxisSpec::Batched(_))) => t.rank() > 1,
@@ -3056,6 +3063,10 @@ fn execute_symbolic_grad_vmap(
     let mut result_axes = Vec::with_capacity(lowered.outvars.len());
     if lower_value {
         result_axes.push(if unmapped_primal { "none" } else { "0" }.to_owned());
+        result_axes.extend(primal_axes[1..].iter().map(|axis| match axis {
+            AxisSpec::Batched(axis) => axis.to_string(),
+            AxisSpec::NotBatched => "none".to_owned(),
+        }));
     }
     for &argnum in &argnums {
         result_axes.push(match in_axes[argnum] {
@@ -3077,6 +3088,7 @@ fn execute_symbolic_grad_vmap(
     let sum_lanes = include_value
         .then_some(true)
         .into_iter()
+        .chain(std::iter::repeat_n(false, primal_count - 1))
         .chain(argnums.iter().map(|&i| in_axes[i] == AxisSpec::NotBatched));
     for (slot, sum) in mapped_outputs.iter_mut().zip(sum_lanes) {
         if sum {
@@ -3097,7 +3109,7 @@ fn vmap_per_slice_output_guaranteed_scalar(
     args: &[Value],
     in_axes: &[AxisSpec],
 ) -> bool {
-    if root_jaxpr.outvars.len() != 1 || !root_jaxpr.effects.is_empty() {
+    if root_jaxpr.outvars.is_empty() || !root_jaxpr.effects.is_empty() {
         return false;
     }
     let all_per_slice_scalars = args

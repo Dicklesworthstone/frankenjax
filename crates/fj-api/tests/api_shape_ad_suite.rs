@@ -30,6 +30,50 @@ fn bias_loss() -> Jaxpr {
     )
 }
 
+#[test]
+fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
+    let mut f = bias_loss();
+    f.outvars.push(VarId(2)); // Also return the predictions before squaring.
+    let args = vec![tensor(DType::F32, &[2], &[1.0, 2.0]), Value::scalar_f32(1.0)];
+    let wrapped = fj_api::value_and_grad(f.clone());
+    let ir = wrapped.to_value_and_grad_jaxpr_with_avals(&input_avals(&args)).unwrap();
+    let ((values, gradients), evidence) = wrapped.call_with_evidence(args.clone()).unwrap();
+    let expected = [vec![13.0], vec![2.0, 3.0], vec![4.0, 6.0], vec![10.0]];
+    let direct: Vec<_> = values.into_iter().chain(gradients).collect();
+    assert_eq!(jit(ir).call(args).unwrap(), direct);
+    for (value, expected) in direct.iter().zip(expected) {
+        assert_eq!(value.dtype(), DType::F32);
+        assert_values(value, &expected);
+    }
+    assert_eq!(evidence.composition_proof.steps[0].output_avals.len(), 4);
+    evidence.composition_proof.verify().unwrap();
+
+    let args = vec![tensor(DType::F32, &[2, 2], &[1., 2., 3., 4.]), Value::scalar_f32(1.)];
+    let per_example = compose(f.clone(), vec![Transform::Vmap, Transform::Grad])
+        .with_compile_option("value_and_grad", "true")
+        .with_vmap_in_axes("0,none")
+        .with_vmap_out_axes("0,1,0,0")
+        .with_finite_diff_grad_fallback(false)
+        .call_with_evidence(args.clone()).unwrap();
+    assert_values(&per_example.outputs[0], &[13., 41.]);
+    assert_values(&per_example.outputs[1], &[2., 4., 3., 5.]);
+    assert_values(&per_example.outputs[2], &[4., 6., 8., 10.]);
+    assert_values(&per_example.outputs[3], &[10., 18.]);
+    per_example.composition_proof.verify().unwrap();
+
+    let batch = compose(f, vec![Transform::Grad, Transform::Vmap])
+        .with_compile_option("value_and_grad", "true")
+        .with_compile_option("grad_vmap_reduce", "sum")
+        .with_vmap_in_axes("0,none")
+        .with_vmap_out_axes("0,1")
+        .with_finite_diff_grad_fallback(false)
+        .call(args).unwrap();
+    assert_values(&batch[0], &[54.]);
+    assert_values(&batch[1], &[2., 4., 3., 5.]);
+    assert_values(&batch[2], &[4., 6., 8., 10.]);
+    assert_values(&batch[3], &[28.]);
+}
+
 fn input_avals(values: &[Value]) -> Vec<AbstractValue> {
     values
         .iter()

@@ -13190,7 +13190,7 @@ fn value_and_grad_jaxpr_inner_with_custom_vjp_key(
     let output_val = outputs.first().ok_or(AdError::NonScalarGradientOutput)?;
 
     // JAX semantics: grad requires scalar-valued function output
-    if !matches!(output_val, Value::Scalar(_)) {
+    if output_val.as_tensor().is_some_and(|t| t.shape.rank() != 0) {
         return Err(AdError::NonScalarGradientOutput);
     }
 
@@ -16245,7 +16245,7 @@ fn build_grad_jaxpr_internal(
     var_dtypes: &BTreeMap<VarId, DType>,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Jaxpr, AdError> {
-    if jaxpr.outvars.len() != 1 {
+    if jaxpr.outvars.is_empty() || (!include_value && jaxpr.outvars.len() != 1) {
         return Err(AdError::NonScalarGradientOutput);
     }
     let out_var = jaxpr.outvars[0];
@@ -16560,7 +16560,8 @@ pub fn build_grad_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdErr
     build_grad_jaxpr_internal(jaxpr, argnums, false, &BTreeMap::new(), None)
 }
 
-/// Build a symbolic `value_and_grad` `Jaxpr` returning `[value, grad_0, ...]` for `argnums`.
+/// Build a symbolic `value_and_grad` program. The first output is the scalar
+/// objective. All primal outputs, including auxiliaries, precede its gradients.
 pub fn build_value_and_grad_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdError> {
     build_grad_jaxpr_internal(jaxpr, argnums, true, &BTreeMap::new(), None)
 }

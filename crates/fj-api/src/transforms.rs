@@ -2545,17 +2545,33 @@ impl ValueAndGradWrapped {
         Ok(self.call_with_evidence(args)?.0)
     }
 
-    /// Lower the underlying scalar-output [`Jaxpr`] to its symbolic `value_and_grad` [`Jaxpr`]
-    /// returning `[value, grad_0, ...]` for the configured `argnums` (or all inputs by default).
-    pub fn to_value_and_grad_jaxpr(&self) -> Result<Jaxpr, ApiError> {
-        let all_argnums: Vec<usize>;
-        let argnums: &[usize] = if self.argnums.is_empty() {
-            all_argnums = (0..self.jaxpr.invars.len()).collect();
-            &all_argnums
+    fn differentiated_argnums(&self) -> Cow<'_, [usize]> {
+        if self.argnums.is_empty() {
+            Cow::Owned((0..self.jaxpr.invars.len()).collect())
         } else {
-            &self.argnums
-        };
-        fj_ad::build_value_and_grad_jaxpr(&self.jaxpr, argnums).map_err(ApiError::from)
+            Cow::Borrowed(&self.argnums)
+        }
+    }
+
+    /// Return all primal outputs followed by derivatives of the first (scalar)
+    /// output with respect to the configured `argnums`, or all inputs by default.
+    pub fn to_value_and_grad_jaxpr(&self) -> Result<Jaxpr, ApiError> {
+        fj_ad::build_value_and_grad_jaxpr(&self.jaxpr, &self.differentiated_argnums())
+            .map_err(ApiError::from)
+    }
+
+    /// Lower the same program with known input shapes and dtypes. This also
+    /// reduces broadcast cotangents to the shapes of their original inputs.
+    pub fn to_value_and_grad_jaxpr_with_avals(
+        &self,
+        input_avals: &[AbstractValue],
+    ) -> Result<Jaxpr, ApiError> {
+        fj_ad::build_value_and_grad_jaxpr_with_avals(
+            &self.jaxpr,
+            &self.differentiated_argnums(),
+            input_avals,
+        )
+        .map_err(ApiError::from)
     }
 
     /// Compose: `value_and_grad(jit(f))`.
