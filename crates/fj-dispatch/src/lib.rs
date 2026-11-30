@@ -3034,9 +3034,37 @@ fn execute_symbolic_grad_vmap(
     device: DeviceId,
     compile_options: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, DispatchError> {
-    let (argnums, _explicit) = parse_grad_argnums(compile_options, args.len())?;
+    let (argnums, explicit_argnums) = parse_grad_argnums(compile_options, args.len())?;
     let in_axes = parse_vmap_in_axes(compile_options, args.len())?;
+    if in_axes.len() != args.len() {
+        return Err(TransformExecutionError::VmapAxesCountMismatch {
+            expected: args.len(),
+            actual: in_axes.len(),
+        }
+        .into());
+    }
+    let primal_axes = parse_vmap_out_axes(compile_options, 1)?;
+    let [primal_axis] = primal_axes.as_slice() else {
+        return Err(TransformExecutionError::VmapAxesCountMismatch {
+            expected: 1,
+            actual: primal_axes.len(),
+        }
+        .into());
+    };
+    // The objective is scalar per lane. Only positions 0 and -1 can
+    // place a mapped axis on that scalar.
+    if let AxisSpec::Batched(axis) = *primal_axis
+        && !matches!(axis, 0 | -1)
+    {
+        return Err(TransformExecutionError::VmapAxesOutOfBounds { axis, ndim: 1 }.into());
+    }
+    let unmapped_primal = *primal_axis == AxisSpec::NotBatched;
     let include_value = wants_value_and_grad(compile_options);
+    let argnums = if include_value && !explicit_argnums {
+        (0..args.len()).collect()
+    } else {
+        argnums
+    };
 
     let mut current = root_jaxpr.clone();
     let tail_grads = vmap_tail.iter().filter(|&&t| t == Transform::Grad).count();
@@ -3057,36 +3085,47 @@ fn execute_symbolic_grad_vmap(
         }
     }
 
-    let lowered =
-        build_symbolic_gradient(&current, &argnums, include_value, slice_avals.as_deref())
-            .map_err(|e| match e {
-                fj_ad::AdError::NonScalarGradientOutput => {
-                    TransformExecutionError::NonScalarGradientOutput
-                }
-                other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
-            })?;
+    // Keep an unmapped primal in the lowered program even for grad alone:
+    // vmap must reject a mapped primal independently of its derivative.
+    let lower_value = include_value || unmapped_primal;
+    let lowered = build_symbolic_gradient(&current, &argnums, lower_value, slice_avals.as_deref())
+        .map_err(|e| match e {
+            fj_ad::AdError::NonScalarGradientOutput => {
+                TransformExecutionError::NonScalarGradientOutput
+            }
+            other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
+        })?;
 
-    let mut vmap_opts = compile_options.clone();
-    vmap_opts.remove("vmap_out_axes");
-    let mut mapped_outputs = execute_vmap(&lowered, &[], args, backend, device, &vmap_opts)?;
-
-    let mut reduce_axis0_params = BTreeMap::new();
-    reduce_axis0_params.insert("axes".to_owned(), "0".to_owned());
-
-    if include_value && !mapped_outputs.is_empty() {
-        mapped_outputs[0] = fj_lax::eval_primitive(
-            Primitive::ReduceSum,
-            std::slice::from_ref(&mapped_outputs[0]),
-            &reduce_axis0_params,
-        )
-        .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+    // Place mapped cotangents directly in each differentiated input's layout.
+    // A shared input accumulates contributions across lanes only for a
+    // mapped objective. For an unmapped objective its derivative occurs once.
+    let mut result_axes = Vec::with_capacity(lowered.outvars.len());
+    if lower_value {
+        result_axes.push(if unmapped_primal { "none" } else { "0" }.to_owned());
     }
-
-    let grad_offset = usize::from(include_value);
-    for (k, &argnum) in argnums.iter().enumerate() {
-        if matches!(in_axes.get(argnum), Some(AxisSpec::NotBatched))
-            && let Some(slot) = mapped_outputs.get_mut(grad_offset + k)
-        {
+    for &argnum in &argnums {
+        result_axes.push(match in_axes[argnum] {
+            AxisSpec::Batched(axis) => axis.to_string(),
+            AxisSpec::NotBatched if unmapped_primal => "none".to_owned(),
+            AxisSpec::NotBatched => "0".to_owned(),
+        });
+    }
+    let mut vmap_opts = compile_options.clone();
+    vmap_opts.insert("vmap_out_axes".to_owned(), result_axes.join(","));
+    let mut mapped_outputs = execute_vmap(&lowered, &[], args, backend, device, &vmap_opts)?;
+    if unmapped_primal {
+        if !include_value {
+            mapped_outputs.remove(0);
+        }
+        return Ok(mapped_outputs);
+    }
+    let reduce_axis0_params = BTreeMap::from([("axes".to_owned(), "0".to_owned())]);
+    let sum_lanes = include_value
+        .then_some(true)
+        .into_iter()
+        .chain(argnums.iter().map(|&i| in_axes[i] == AxisSpec::NotBatched));
+    for (slot, sum) in mapped_outputs.iter_mut().zip(sum_lanes) {
+        if sum {
             *slot = fj_lax::eval_primitive(
                 Primitive::ReduceSum,
                 std::slice::from_ref(slot),
@@ -4272,6 +4311,103 @@ mod tests {
         assert!(matches!(
             err,
             DispatchError::TransformExecution(TransformExecutionError::NonScalarGradientInput)
+        ));
+    }
+
+    #[test]
+    fn dispatch_grad_vmap_restores_input_layout_and_sums_shared_cotangents() {
+        // Sum column-wise dot products. The mapped matrix and shared vector
+        // have different pullbacks, even if their argnums are reordered.
+        let matrix = |values: Vec<f64>| {
+            Value::Tensor(TensorValue::new_f64_values(Shape { dims: vec![2, 3] }, values).unwrap())
+        };
+        for (axis, argnums) in [("1,none", Some("1,0")), ("-1,none", None)] {
+            let mut options = BTreeMap::from([
+                ("vmap_in_axes".to_owned(), axis.to_owned()),
+                ("value_and_grad".to_owned(), "true".to_owned()),
+                ("grad_vmap_reduce".to_owned(), "sum".to_owned()),
+            ]);
+            if let Some(argnums) = argnums {
+                options.insert("grad_argnums".to_owned(), argnums.to_owned());
+            }
+            let result = dispatch(DispatchRequest {
+                mode: CompatibilityMode::Strict,
+                ledger: ledger(ProgramSpec::Dot3, &[Transform::Grad, Transform::Vmap]),
+                args: vec![
+                    matrix(vec![1., 2., 3., 4., 5., 6.]),
+                    Value::vector_f64(&[2., 3.]).unwrap(),
+                ],
+                backend: "cpu".to_owned(),
+                compile_options: options,
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            })
+            .expect("value and gradients of a reduced non-leading vmap");
+            let dx = matrix(vec![2., 2., 2., 3., 3., 3.]);
+            let dw = Value::vector_f64(&[6., 15.]).unwrap();
+            let expected = if argnums.is_some() {
+                [dw, dx]
+            } else {
+                [dx, dw]
+            };
+            assert_eq!(result.outputs[0], Value::scalar_f64(57.));
+            assert_eq!(result.outputs[1..], expected);
+        }
+    }
+
+    #[test]
+    fn dispatch_grad_vmap_unmapped_objective_counts_shared_value_once() {
+        // f(w, x) = w² ignores its mapped input. Its value and dw are
+        // independent of the number of lanes; dx still has x's shape.
+        for lane_count in [0, 3] {
+            let mut body = build_program(ProgramSpec::Square);
+            body.invars.push(VarId(99));
+            let mut program = TraceTransformLedger::new(body);
+            program.push_transform(Transform::Grad, "outer-grad");
+            program.push_transform(Transform::Vmap, "inner-vmap");
+            let result = dispatch(DispatchRequest {
+                mode: CompatibilityMode::Strict,
+                ledger: program,
+                args: vec![
+                    Value::scalar_f64(5.0),
+                    Value::vector_f64(&vec![4.0; lane_count]).unwrap(),
+                ],
+                backend: "cpu".to_owned(),
+                compile_options: BTreeMap::from([
+                    ("vmap_in_axes".to_owned(), "none,0".to_owned()),
+                    ("vmap_out_axes".to_owned(), "none".to_owned()),
+                    ("value_and_grad".to_owned(), "true".to_owned()),
+                ]),
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            })
+            .expect("differentiate an unbatched objective");
+            assert_eq!(
+                result.outputs,
+                [
+                    Value::scalar_f64(25.0),
+                    Value::scalar_f64(10.0),
+                    Value::vector_f64(&vec![0.0; lane_count]).unwrap(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_grad_vmap_unmapped_objective_rejects_mapped_primal() {
+        let err = dispatch(DispatchRequest {
+            mode: CompatibilityMode::Strict,
+            ledger: ledger(ProgramSpec::AddOne, &[Transform::Grad, Transform::Vmap]),
+            args: vec![Value::vector_f64(&[4.0, 4.0]).unwrap()],
+            backend: "cpu".to_owned(),
+            compile_options: BTreeMap::from([("vmap_out_axes".to_owned(), "none".to_owned())]),
+            custom_hook: None,
+            unknown_incompatible_features: vec![],
+        })
+        .expect_err("even a constant gradient must validate the primal's out_axes");
+        assert!(matches!(
+            err,
+            DispatchError::TransformExecution(TransformExecutionError::VmapUnmappedOutputMismatch)
         ));
     }
 
