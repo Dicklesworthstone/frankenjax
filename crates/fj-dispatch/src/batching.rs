@@ -600,6 +600,31 @@ fn apply_batch_rule_multi(
     }
 }
 
+/// Bind every declared equation output before the fast path indexes results.
+/// Split retains its legacy packed representation for one binding; multiple
+/// bindings request the separate section values, including uneven sections.
+fn apply_batch_rule_for_equation(
+    primitive: Primitive,
+    inputs: &[BatchTracer],
+    params: &BTreeMap<String, String>,
+    output_arity: usize,
+) -> Result<Vec<BatchTracer>, BatchError> {
+    let results = if primitive == Primitive::Split && output_arity != 1 {
+        batch_passthrough_leading_multi(primitive, inputs, params)?
+    } else {
+        apply_batch_rule_multi(primitive, inputs, params)?
+    };
+    if results.len() != output_arity {
+        return Err(BatchError::InterpreterError(format!(
+            "primitive {} returned {} outputs for {} bindings",
+            primitive.as_str(),
+            results.len(),
+            output_arity,
+        )));
+    }
+    Ok(results)
+}
+
 // ── Elementwise Batching Rules ─────────────────────────────────────
 
 fn batch_unary_elementwise(
@@ -8654,7 +8679,12 @@ fn batch_eval_equation_outputs(
     let inputs = inputs?;
 
     if equation.sub_jaxprs.is_empty() {
-        return apply_batch_rule_multi(equation.primitive, &inputs, &equation.params);
+        return apply_batch_rule_for_equation(
+            equation.primitive,
+            &inputs,
+            &equation.params,
+            equation.outputs.len(),
+        );
     }
 
     match equation.primitive {
@@ -8729,7 +8759,12 @@ pub fn batch_eval_jaxpr_with_consts(
                 .collect();
             let inputs = inputs?;
 
-            let results = apply_batch_rule_multi(eqn.primitive, &inputs, &eqn.params)?;
+            let results = apply_batch_rule_for_equation(
+                eqn.primitive,
+                &inputs,
+                &eqn.params,
+                eqn.outputs.len(),
+            )?;
 
             // Map outputs to outvars
             return jaxpr
@@ -14613,6 +14648,115 @@ mod tests {
             vec![
                 1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0
             ]
+        );
+    }
+
+    #[test]
+    fn test_batch_eval_multi_output_split_preserves_sections() {
+        let mut jaxpr = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1), VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Split,
+                inputs: smallvec![Atom::Var(VarId(0))],
+                outputs: smallvec![VarId(1), VarId(2)],
+                params: BTreeMap::from([
+                    ("axis".to_owned(), "-1".to_owned()),
+                    ("sizes".to_owned(), "2,3".to_owned()),
+                ]),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let value = make_f64_matrix(2, 5, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+
+        // The one-equation path previously packed a single result and indexed
+        // past it while binding the second output. Also exercise the general
+        // environment path and preserve truly unbatched output metadata.
+        for use_general_path in [false, true] {
+            if use_general_path {
+                jaxpr.equations.push(Equation {
+                    primitive: Primitive::Copy,
+                    inputs: smallvec![Atom::Var(VarId(2))],
+                    outputs: smallvec![VarId(3)],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                });
+                jaxpr.outvars[1] = VarId(3);
+            }
+            for batch_dim in [Some(0), None] {
+                let input = BatchTracer {
+                    value: value.clone(),
+                    batch_dim,
+                };
+                let results = batch_eval_jaxpr(&jaxpr, &[input]).unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].batch_dim, batch_dim);
+                assert_eq!(results[1].batch_dim, batch_dim);
+                assert_eq!(results[0].value.as_tensor().unwrap().shape.dims, vec![2, 2]);
+                assert_eq!(results[1].value.as_tensor().unwrap().shape.dims, vec![2, 3]);
+                assert_eq!(extract_f64_vec(&results[0].value), vec![1.0, 2.0, 6.0, 7.0]);
+                assert_eq!(
+                    extract_f64_vec(&results[1].value),
+                    vec![3.0, 4.0, 5.0, 8.0, 9.0, 10.0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_batch_eval_split_preserves_single_packed_output() {
+        let jaxpr = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![Equation {
+                primitive: Primitive::Split,
+                inputs: smallvec![Atom::Var(VarId(0))],
+                outputs: smallvec![VarId(1)],
+                params: BTreeMap::from([
+                    ("axis".to_owned(), "0".to_owned()),
+                    ("num_sections".to_owned(), "2".to_owned()),
+                ]),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let input = BatchTracer::batched(make_f64_matrix(2, 4, &values), 0);
+        let results = batch_eval_jaxpr(&jaxpr, &[input]).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].batch_dim, Some(0));
+        assert_eq!(
+            results[0].value.as_tensor().unwrap().shape.dims,
+            vec![2, 2, 2]
+        );
+        assert_eq!(extract_f64_vec(&results[0].value), values.to_vec());
+    }
+
+    #[test]
+    fn test_batch_eval_fast_path_rejects_output_arity_mismatch() {
+        let jaxpr = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Square,
+                inputs: smallvec![Atom::Var(VarId(0))],
+                outputs: smallvec![VarId(1), VarId(2)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let input = BatchTracer::batched(make_f64_vector(&[2.0, 3.0]), 0);
+        let err = batch_eval_jaxpr(&jaxpr, &[input])
+            .expect_err("malformed equation output arity must not panic");
+        assert!(
+            err.to_string()
+                .contains("returned 1 outputs for 2 bindings")
         );
     }
 

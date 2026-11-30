@@ -1384,3 +1384,216 @@ fn vmap_axis_contract_nested_sizes_are_scoped() {
         .unwrap();
     assert_eq!(result, vec![Value::vector_i64(&[1, 4, 9]).unwrap()]);
 }
+
+fn multi_output_split_jaxpr() -> Jaxpr {
+    Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1), VarId(2), VarId(3)],
+        vec![Equation {
+            primitive: Primitive::Split,
+            inputs: smallvec![Atom::Var(VarId(0))],
+            outputs: smallvec![VarId(1), VarId(2), VarId(3)],
+            params: [
+                ("axis".to_owned(), "-1".to_owned()),
+                ("sizes".to_owned(), "0,1,3".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    )
+}
+
+#[test]
+fn api_multi_output_split_shapes_survive_jit_and_empty_vmap() {
+    let split = multi_output_split_jaxpr();
+    let aval = fj_api::ShapedArray {
+        dtype: DType::F32,
+        shape: Shape::vector(4),
+    };
+    let shapes = fj_api::eval_shape_avals(&split, &[aval]).expect("all split section shapes");
+    assert_eq!(
+        shapes
+            .iter()
+            .map(|a| a.shape.dims.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![0], vec![1], vec![3]],
+    );
+    assert!(shapes.iter().all(|a| a.dtype == DType::F32));
+
+    let input = Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let response = jit(split.clone())
+        .call_with_evidence(vec![input])
+        .expect("JIT retains every split section");
+    assert_eq!(
+        response.outputs,
+        vec![
+            Value::vector_f64(&[]).unwrap(),
+            Value::vector_f64(&[1.0]).unwrap(),
+            Value::vector_f64(&[2.0, 3.0, 4.0]).unwrap(),
+        ],
+    );
+    response.composition_proof.verify().unwrap();
+
+    let empty =
+        Value::Tensor(TensorValue::new(DType::F32, Shape { dims: vec![0, 4] }, vec![]).unwrap());
+    let response = vmap(split)
+        .call_with_evidence(vec![empty])
+        .expect("empty split preserves separate output shapes");
+    assert_eq!(
+        response
+            .outputs
+            .iter()
+            .map(|value| {
+                assert_eq!(value.dtype(), DType::F32);
+                let tensor = value.as_tensor().unwrap();
+                assert!(tensor.elements.is_empty());
+                tensor.shape.dims.clone()
+            })
+            .collect::<Vec<_>>(),
+        vec![vec![0, 0], vec![0, 1], vec![0, 3]],
+    );
+    response.composition_proof.verify().unwrap();
+    let step = &response.composition_proof.steps[0];
+    assert_eq!(
+        step.output_avals
+            .iter()
+            .map(|aval| aval.shape.dims.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![0, 0], vec![0, 1], vec![0, 3]],
+    );
+}
+
+#[test]
+fn api_multi_output_split_jvp_and_weighted_vjp_compile() {
+    let split = multi_output_split_jaxpr();
+    let primal = Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let tangent = Value::vector_f64(&[0.5, -1.0, 2.0, 4.0]).unwrap();
+    let jvp_ir = fj_api::build_jvp_jaxpr(&split).expect("split JVP");
+    let shapes = fj_api::eval_shape(&jvp_ir, &[primal.clone(), tangent.clone()])
+        .expect("JVP shapes include every primal and tangent section");
+    assert_eq!(
+        shapes
+            .iter()
+            .map(|aval| aval.shape.dims.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![0], vec![1], vec![3], vec![0], vec![1], vec![3]],
+    );
+    let actual = jit(jvp_ir).call(vec![primal.clone(), tangent]).unwrap();
+    assert_eq!(
+        &actual[3..],
+        &[
+            Value::vector_f64(&[]).unwrap(),
+            Value::vector_f64(&[0.5]).unwrap(),
+            Value::vector_f64(&[-1.0, 2.0, 4.0]).unwrap(),
+        ],
+    );
+
+    let vjp_ir = fj_api::build_vjp_jaxpr(&split, &[0]).expect("split VJP");
+    let args = vec![
+        primal,
+        Value::vector_f64(&[]).unwrap(),
+        Value::vector_f64(&[2.0]).unwrap(),
+        Value::vector_f64(&[3.0, 4.0, 5.0]).unwrap(),
+    ];
+    let shapes = fj_api::eval_shape(&vjp_ir, &args).expect("weighted split VJP shape");
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].shape.dims, [4]);
+    assert_eq!(
+        jit(vjp_ir).call(args).unwrap(),
+        vec![Value::vector_f64(&[2.0, 3.0, 4.0, 5.0]).unwrap()],
+    );
+}
+
+#[test]
+fn api_multi_output_split_grad_and_hvp_ignore_unused_nonfinite_section() {
+    let mut loss = multi_output_split_jaxpr();
+    loss.equations.push(Equation {
+        primitive: Primitive::Square,
+        inputs: smallvec![Atom::Var(VarId(3))],
+        outputs: smallvec![VarId(4)],
+        params: Default::default(),
+        effects: vec![],
+        sub_jaxprs: vec![],
+    });
+    loss.equations.push(Equation {
+        primitive: Primitive::ReduceSum,
+        inputs: smallvec![Atom::Var(VarId(4))],
+        outputs: smallvec![VarId(5)],
+        params: Default::default(),
+        effects: vec![],
+        sub_jaxprs: vec![],
+    });
+    loss.outvars = vec![VarId(5)];
+    let primal = Value::vector_f64(&[f64::NAN, 2.0, 3.0, 4.0]).unwrap();
+    let gradient = fj_api::build_grad_jaxpr(&loss, &[0]).unwrap();
+    assert_eq!(
+        fj_api::eval_shape(&gradient, std::slice::from_ref(&primal)).unwrap()[0]
+            .shape
+            .dims,
+        [4],
+    );
+    assert_eq!(
+        jit(gradient).call(vec![primal.clone()]).unwrap(),
+        vec![Value::vector_f64(&[0.0, 4.0, 6.0, 8.0]).unwrap()],
+    );
+    let hvp = fj_api::build_hvp_jaxpr(&loss, &[0]).unwrap();
+    let direction = Value::vector_f64(&[f64::INFINITY, 0.5, -1.0, 2.0]).unwrap();
+    let args = vec![primal, direction];
+    assert_eq!(fj_api::eval_shape(&hvp, &args).unwrap()[0].shape.dims, [4],);
+    assert_eq!(
+        jit(hvp).call(args).unwrap(),
+        vec![Value::vector_f64(&[0.0, 1.0, -2.0, 4.0]).unwrap()],
+    );
+}
+
+#[test]
+fn api_multi_output_split_vmap_preserves_each_section() {
+    for (dims, values, in_axis) in [
+        (
+            vec![2, 4],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            "0",
+        ),
+        (
+            vec![4, 2],
+            vec![1.0, 5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0],
+            "1",
+        ),
+    ] {
+        let input = Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape { dims },
+                values
+                    .into_iter()
+                    .map(|value: f64| fj_core::Literal::F64(value.to_bits()))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let result = vmap(multi_output_split_jaxpr())
+            .with_in_axes(in_axis)
+            .with_out_axes("1,-1,0")
+            .call(vec![input])
+            .expect("mapped Split returns all sections without indexing a packed result");
+        assert_eq!(
+            result
+                .iter()
+                .map(|value| value.as_tensor().unwrap().shape.dims.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0, 2], vec![1, 2], vec![2, 3]],
+        );
+        assert!(result[0].as_tensor().unwrap().elements.is_empty());
+        assert_eq!(
+            result[1].as_tensor().unwrap().to_f64_vec().unwrap(),
+            [1.0, 5.0]
+        );
+        assert_eq!(
+            result[2].as_tensor().unwrap().to_f64_vec().unwrap(),
+            [2.0, 3.0, 4.0, 6.0, 7.0, 8.0]
+        );
+    }
+}

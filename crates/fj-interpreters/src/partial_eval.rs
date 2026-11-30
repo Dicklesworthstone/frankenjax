@@ -1640,7 +1640,13 @@ fn delegate_infer_to_trace(
             shape: av.shape.clone(),
         })
         .collect();
-    let out = fj_trace::infer_output_avals(eqn.primitive, &trace_inputs, &eqn.params).ok()?;
+    let out = fj_trace::infer_output_avals_with_arity(
+        eqn.primitive,
+        &trace_inputs,
+        &eqn.params,
+        eqn.outputs.len(),
+    )
+    .ok()?;
     if out.len() != eqn.outputs.len() {
         return None;
     }
@@ -5566,6 +5572,36 @@ mod tests {
 
     #[test]
     fn infer_shape_changing_ops_residual_avals() {
+        // Explicit Split result bindings select per-section avals, including
+        // uneven and empty sections, instead of the legacy packed tensor aval.
+        let split = Equation {
+            primitive: Primitive::Split,
+            inputs: smallvec![Atom::Var(VarId(0))],
+            outputs: smallvec![VarId(1), VarId(2), VarId(3)],
+            params: BTreeMap::from([
+                ("axis".to_owned(), "-1".to_owned()),
+                ("sizes".to_owned(), "0,1,3".to_owned()),
+            ]),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        };
+        let section_avals = infer_equation_output_avals(
+            &split,
+            &[AbstractValue {
+                dtype: DType::F32,
+                shape: Shape { dims: vec![2, 4] },
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            section_avals
+                .iter()
+                .map(|aval| aval.shape.dims.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![2, 0], vec![2, 1], vec![2, 3]]
+        );
+        assert!(section_avals.iter().all(|aval| aval.dtype == DType::F32));
+
         // Guards the partial_eval residual-typing path (the two-layers class):
         // shape/dtype-changing ops must not fall through to the catch-all, which
         // returned the INPUT aval and silently mistyped staged residuals.

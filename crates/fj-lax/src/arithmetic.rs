@@ -10508,7 +10508,9 @@ pub(crate) fn eval_select(primitive: Primitive, inputs: &[Value]) -> Result<Valu
             let dtype = promote_dtype(inputs[1].dtype(), inputs[2].dtype());
             let literal_at = |value: &Value, index: usize| match value {
                 Value::Scalar(literal) => *literal,
-                Value::Tensor(tensor) => tensor.elements[if tensor.rank() == 0 { 0 } else { index }],
+                Value::Tensor(tensor) => {
+                    tensor.elements[if tensor.rank() == 0 { 0 } else { index }]
+                }
             };
             let scalar_condition = match &inputs[0] {
                 Value::Scalar(condition) => Some(select_bool_condition(primitive, *condition)?),

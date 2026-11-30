@@ -17671,7 +17671,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn select_scalar_branch_masks_nonfinite_tensor_without_widening() {
         let template = Value::Tensor(
@@ -17714,18 +17713,13 @@ mod tests {
             )
             .unwrap(),
         );
-        let scalar = Value::Tensor(
-            TensorValue::new_f32_values(Shape::scalar(), vec![5.0]).unwrap(),
-        );
+        let scalar =
+            Value::Tensor(TensorValue::new_f32_values(Shape::scalar(), vec![5.0]).unwrap());
         let other = Value::Tensor(
             TensorValue::new_f32_values(Shape::vector(3), vec![1.0, 2.0, 3.0]).unwrap(),
         );
-        let output = eval_primitive(
-            Primitive::Select,
-            &[condition, scalar, other],
-            &no_params(),
-        )
-        .unwrap();
+        let output =
+            eval_primitive(Primitive::Select, &[condition, scalar, other], &no_params()).unwrap();
         assert_eq!(output.dtype(), DType::F32);
         assert_eq!(
             output.as_tensor().unwrap().to_f64_vec().unwrap(),
@@ -17755,9 +17749,8 @@ mod tests {
 
     #[test]
     fn select_empty_tensor_keeps_shape_and_validates_predicate() {
-        let template = Value::Tensor(
-            TensorValue::new_f32_values(Shape { dims: vec![0, 3] }, vec![]).unwrap(),
-        );
+        let template =
+            Value::Tensor(TensorValue::new_f32_values(Shape { dims: vec![0, 3] }, vec![]).unwrap());
         let output = eval_primitive(
             Primitive::Select,
             &[
@@ -17819,8 +17812,7 @@ mod tests {
             DType::Complex128,
         ] {
             let template = Value::Tensor(
-                TensorValue::new(dtype, Shape::vector(2), vec![typed(dtype, 7.0); 2])
-                    .unwrap(),
+                TensorValue::new(dtype, Shape::vector(2), vec![typed(dtype, 7.0); 2]).unwrap(),
             );
             for flag in [false, true] {
                 let output = eval_primitive(
@@ -17845,12 +17837,15 @@ mod tests {
     #[test]
     fn select_mixed_branch_preserves_nan_payload_and_signed_zero() {
         let values = [Literal::F32Bits(0x7f80_0001), Literal::F32Bits(0x8000_0000)];
-        let template = Value::Tensor(
-            TensorValue::new(DType::F32, Shape::vector(2), values.to_vec()).unwrap(),
-        );
+        let template =
+            Value::Tensor(TensorValue::new(DType::F32, Shape::vector(2), values.to_vec()).unwrap());
         let output = eval_primitive(
             Primitive::Select,
-            &[Value::scalar_bool(false), Value::scalar_bool(false), template],
+            &[
+                Value::scalar_bool(false),
+                Value::scalar_bool(false),
+                template,
+            ],
             &no_params(),
         )
         .unwrap();
@@ -17872,7 +17867,11 @@ mod tests {
             });
             let error = eval_primitive(
                 Primitive::Select,
-                &[Value::scalar_bool(true), Value::scalar_bool(false), malformed],
+                &[
+                    Value::scalar_bool(true),
+                    Value::scalar_bool(false),
+                    malformed,
+                ],
                 &no_params(),
             )
             .unwrap_err();

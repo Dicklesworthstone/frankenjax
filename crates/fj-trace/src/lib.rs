@@ -804,6 +804,38 @@ impl SimpleTraceContext {
         inputs: &[ShapedArray],
         params: &BTreeMap<String, String>,
     ) -> Result<Vec<ShapedArray>, TraceError> {
+        Self::infer_primitive_output_avals_impl(primitive, inputs, params, None)
+    }
+
+    /// Infer outputs for an existing equation, including its result bindings.
+    /// Split uses one binding for its legacy packed form and multiple bindings
+    /// for separate sections, which can have different sizes.
+    pub fn infer_primitive_output_avals_with_arity(
+        primitive: Primitive,
+        inputs: &[ShapedArray],
+        params: &BTreeMap<String, String>,
+        output_arity: usize,
+    ) -> Result<Vec<ShapedArray>, TraceError> {
+        let outputs =
+            Self::infer_primitive_output_avals_impl(primitive, inputs, params, Some(output_arity))?;
+        if outputs.len() != output_arity {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive,
+                detail: format!(
+                    "inferred {} outputs but equation has {output_arity} bindings",
+                    outputs.len()
+                ),
+            });
+        }
+        Ok(outputs)
+    }
+
+    fn infer_primitive_output_avals_impl(
+        primitive: Primitive,
+        inputs: &[ShapedArray],
+        params: &BTreeMap<String, String>,
+        output_arity: Option<usize>,
+    ) -> Result<Vec<ShapedArray>, TraceError> {
         match primitive {
             // Binary elementwise: output shape = broadcast(lhs, rhs)
             Primitive::Add
@@ -1375,7 +1407,8 @@ impl SimpleTraceContext {
                 }])
             }
             Primitive::Split => {
-                // Split along axis: output has extra leading dim
+                // One output uses the legacy packed form; multiple outputs
+                // retain the input rank and have one shape per section.
                 if inputs.len() != 1 {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
@@ -1451,6 +1484,17 @@ impl SimpleTraceContext {
                             detail: "num_sections must be >= 1".to_owned(),
                         });
                     }
+                    if let Some(arity) = output_arity
+                        && arity != 1
+                        && num_sections != arity
+                    {
+                        return Err(TraceError::ShapeInferenceFailed {
+                            primitive,
+                            detail: format!(
+                                "split has {num_sections} sections but equation has {arity} bindings"
+                            ),
+                        });
+                    }
                     if !axis_size.is_multiple_of(num_sections) {
                         return Err(TraceError::ShapeInferenceFailed {
                             primitive,
@@ -1465,12 +1509,43 @@ impl SimpleTraceContext {
                     vec![axis_size]
                 };
 
-                let total: usize = sizes.iter().sum();
+                let total = sizes
+                    .iter()
+                    .try_fold(0usize, |sum, size| sum.checked_add(*size))
+                    .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                        primitive,
+                        detail: "split sizes sum overflows usize".to_owned(),
+                    })?;
                 if total != axis_size {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
                         detail: format!("split sizes sum to {total} but axis size is {axis_size}"),
                     });
+                }
+
+                if let Some(arity) = output_arity
+                    && arity != 1
+                {
+                    if sizes.len() != arity {
+                        return Err(TraceError::ShapeInferenceFailed {
+                            primitive,
+                            detail: format!(
+                                "split has {} sections but equation has {arity} bindings",
+                                sizes.len()
+                            ),
+                        });
+                    }
+                    return Ok(sizes
+                        .into_iter()
+                        .map(|size| {
+                            let mut shape = inputs[0].shape.clone();
+                            shape.dims[axis] = size as u32;
+                            ShapedArray {
+                                dtype: inputs[0].dtype,
+                                shape,
+                            }
+                        })
+                        .collect());
                 }
 
                 if sizes.windows(2).all(|w| w[0] == w[1]) || sizes.len() == 1 {
@@ -7330,6 +7405,24 @@ pub fn infer_output_avals(
     SimpleTraceContext::infer_primitive_output_avals(primitive, inputs, params)
 }
 
+/// Infer a primitive equation's outputs using its explicit result count.
+///
+/// Use this when inspecting an existing equation so multi-output Split sections
+/// are not confused with the legacy packed single-output representation.
+pub fn infer_output_avals_with_arity(
+    primitive: Primitive,
+    inputs: &[ShapedArray],
+    params: &BTreeMap<String, String>,
+    output_arity: usize,
+) -> Result<Vec<ShapedArray>, TraceError> {
+    SimpleTraceContext::infer_primitive_output_avals_with_arity(
+        primitive,
+        inputs,
+        params,
+        output_arity,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -7818,7 +7911,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn infer_select_broadcasts_scalar_predicates_and_branches() {
         let scalar_bool = ShapedArray {
@@ -8065,6 +8157,97 @@ mod tests {
                 Ok(Vec::new())
             },
         );
+    }
+
+    #[test]
+    fn infer_split_output_arity_tracks_uneven_empty_and_packed_sections() {
+        let aval = |dims: &[u32]| ShapedArray {
+            dtype: DType::F32,
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
+        };
+        let input = aval(&[2, 4]);
+        let uneven = BTreeMap::from([
+            ("axis".to_owned(), "-1".to_owned()),
+            ("sizes".to_owned(), "0,1,3".to_owned()),
+        ]);
+        assert_eq!(
+            super::infer_output_avals_with_arity(
+                Primitive::Split,
+                std::slice::from_ref(&input),
+                &uneven,
+                3,
+            )
+            .unwrap(),
+            vec![aval(&[2, 0]), aval(&[2, 1]), aval(&[2, 3])]
+        );
+
+        let even = BTreeMap::from([
+            ("axis".to_owned(), "-1".to_owned()),
+            ("num_sections".to_owned(), "2".to_owned()),
+        ]);
+        assert_eq!(
+            super::infer_output_avals_with_arity(
+                Primitive::Split,
+                std::slice::from_ref(&input),
+                &even,
+                2,
+            )
+            .unwrap(),
+            vec![aval(&[2, 2]), aval(&[2, 2])]
+        );
+        let packed = super::infer_output_avals_with_arity(
+            Primitive::Split,
+            std::slice::from_ref(&input),
+            &even,
+            1,
+        )
+        .unwrap();
+        assert_eq!(packed, vec![aval(&[2, 2, 2])]);
+        assert_eq!(
+            packed,
+            super::infer_output_avals(Primitive::Split, &[input], &even).unwrap()
+        );
+
+        let empty = BTreeMap::from([
+            ("axis".to_owned(), "1".to_owned()),
+            ("sizes".to_owned(), "0,0".to_owned()),
+        ]);
+        assert_eq!(
+            super::infer_output_avals_with_arity(Primitive::Split, &[aval(&[2, 0])], &empty, 2,)
+                .unwrap(),
+            vec![aval(&[2, 0]), aval(&[2, 0])]
+        );
+    }
+
+    #[test]
+    fn infer_split_output_arity_rejects_mismatched_bindings() {
+        let input = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(4),
+        };
+        for (key, value, expected_sections) in [
+            ("sizes", "0,1,3".to_owned(), 3usize),
+            ("num_sections", "4".to_owned(), 4usize),
+            ("num_sections", usize::MAX.to_string(), usize::MAX),
+        ] {
+            let params = BTreeMap::from([(key.to_owned(), value)]);
+            let error = super::infer_output_avals_with_arity(
+                Primitive::Split,
+                std::slice::from_ref(&input),
+                &params,
+                2,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                TraceError::ShapeInferenceFailed { primitive: Primitive::Split, detail }
+                    if detail == format!(
+                        "split has {expected_sections} sections but equation has 2 bindings"
+                    )
+            ));
+        }
     }
 
     #[test]

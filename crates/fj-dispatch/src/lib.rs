@@ -2972,8 +2972,12 @@ fn infer_jaxpr_var_avals(
         let Some(inputs) = inputs else {
             continue;
         };
-        if let Ok(outputs) = fj_trace::infer_output_avals(eqn.primitive, &inputs, &eqn.params)
-            && outputs.len() == eqn.outputs.len()
+        if let Ok(outputs) = fj_trace::infer_output_avals_with_arity(
+            eqn.primitive,
+            &inputs,
+            &eqn.params,
+            eqn.outputs.len(),
+        ) && outputs.len() == eqn.outputs.len()
         {
             avals.extend(eqn.outputs.iter().copied().zip(outputs));
         }
@@ -3836,8 +3840,13 @@ fn execute_empty_vmap(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let input_avals: Vec<_> = inputs.iter().map(|(aval, _, _)| aval.clone()).collect();
-        let output_avals = fj_trace::infer_output_avals(eqn.primitive, &input_avals, &eqn.params)
-            .map_err(|err| error(format!("empty vmap shape inference: {err}")))?;
+        let output_avals = fj_trace::infer_output_avals_with_arity(
+            eqn.primitive,
+            &input_avals,
+            &eqn.params,
+            eqn.outputs.len(),
+        )
+        .map_err(|err| error(format!("empty vmap shape inference: {err}")))?;
         if output_avals.len() != eqn.outputs.len() {
             return Err(error(format!(
                 "empty vmap {} inferred {} outputs for {} bindings",
@@ -3856,8 +3865,13 @@ fn execute_empty_vmap(
                 .ok_or_else(|| {
                     error("empty vmap cannot materialize an unbatched output".to_owned())
                 })?;
-            let values = fj_lax::eval_primitive_multi(eqn.primitive, &input_values, &eqn.params)
-                .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?;
+            let values = if eqn.primitive == Primitive::Split && eqn.outputs.len() == 1 {
+                fj_lax::eval_primitive(eqn.primitive, &input_values, &eqn.params)
+                    .map(|value| vec![value])
+            } else {
+                fj_lax::eval_primitive_multi(eqn.primitive, &input_values, &eqn.params)
+            }
+            .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?;
             if values.len() != output_avals.len() {
                 return Err(error("empty vmap unbatched output arity mismatch".to_owned()).into());
             }

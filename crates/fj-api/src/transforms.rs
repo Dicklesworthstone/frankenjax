@@ -742,7 +742,7 @@ fn eval_shape_with_consts_avals(
             .collect::<Result<Vec<_>, _>>()?;
 
         let output_shapes = if eqn.sub_jaxprs.is_empty() {
-            infer_primitive_shapes(eqn.primitive, &input_shapes, &eqn.params)?
+            infer_primitive_shapes(eqn.primitive, &input_shapes, &eqn.params, eqn.outputs.len())?
         } else {
             match eqn.primitive {
                 Primitive::Cond => {
@@ -1014,8 +1014,9 @@ fn infer_primitive_shapes(
     primitive: fj_core::Primitive,
     inputs: &[ShapedArray],
     params: &BTreeMap<String, String>,
+    output_arity: usize,
 ) -> Result<Vec<ShapedArray>, ApiError> {
-    fj_trace::SimpleTraceContext::infer_primitive_output_avals(primitive, inputs, params).map_err(
+    fj_trace::infer_output_avals_with_arity(primitive, inputs, params, output_arity).map_err(
         |err| ApiError::EvalError {
             detail: err.to_string(),
         },
