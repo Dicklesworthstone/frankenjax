@@ -3056,6 +3056,8 @@ fn complex_hermitian_eigh_via_real_embedding(
     let (w2, v2) = tridiag_ql_eigendecomposition(&big, n2);
     let mut idx: Vec<usize> = (0..n2).collect();
     idx.sort_by(|&x, &y| w2[x].total_cmp(&w2[y]));
+    let spectral_scale = w2.iter().fold(0.0_f64, |scale, w| scale.max(w.abs()));
+    let cluster_tol = (16.0 * f64::EPSILON * n2 as f64) * spectral_scale;
 
     let mut eigenvalues: Vec<f64> = Vec::with_capacity(m);
     let mut eigenvectors = vec![(0.0f64, 0.0f64); m * m]; // row*m + col
@@ -3063,17 +3065,21 @@ fn complex_hermitian_eigh_via_real_embedding(
     let mut gi = 0usize;
     while gi < n2 && out_col < m {
         let lam = w2[idx[gi]];
-        let mut gj = gi + 1;
-        while gj < n2 && (w2[idx[gj]] - lam).abs() <= 1e-9 * (1.0 + lam.abs()) {
-            gj += 1;
+        // The real embedding doubles every eigenvalue. Keep its two copies
+        // together even when the real eigensolver separates them by roundoff.
+        let mut gj = gi + 2;
+        while gj < n2 && (w2[idx[gj]] - lam).abs() <= cluster_tol {
+            gj += 2;
         }
         // Complex modified Gram-Schmidt over the candidate v = x + iy in this group.
-        let mut basis: Vec<Vec<(f64, f64)>> = Vec::new();
+        // A cluster can contain distinct eigenvalues. Keep each accepted
+        // vector paired with its eigenvalue throughout orthogonalization.
+        let mut basis: Vec<(f64, ComplexVector)> = Vec::new();
         for &col in &idx[gi..gj] {
             let mut cv: Vec<(f64, f64)> = (0..m)
                 .map(|row| (v2[row * n2 + col], v2[(row + m) * n2 + col]))
                 .collect();
-            for b in &basis {
+            for (_, b) in &basis {
                 let mut dot = (0.0f64, 0.0f64);
                 for r in 0..m {
                     dot = complex_add(dot, complex_mul(complex_conj(b[r]), cv[r]));
@@ -3091,14 +3097,19 @@ fn complex_hermitian_eigh_via_real_embedding(
                 for c in cv.iter_mut() {
                     *c = (c.0 / norm, c.1 / norm);
                 }
-                basis.push(cv);
+                basis.push((w2[col], cv));
+                if basis.len() == (gj - gi) / 2 {
+                    break;
+                }
             }
         }
-        for b in basis {
-            if out_col >= m {
-                break;
-            }
-            eigenvalues.push(lam);
+        // A failed numerical decomposition must still have the requested
+        // output dimensions, including when NaNs made every candidate invalid.
+        if basis.len() != (gj - gi) / 2 {
+            return (vec![f64::NAN; m], vec![(f64::NAN, f64::NAN); m * m]);
+        }
+        for (eigenvalue, b) in basis {
+            eigenvalues.push(eigenvalue);
             for row in 0..m {
                 eigenvectors[row * m + out_col] = b[row];
             }
@@ -11356,6 +11367,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn complex_eigh_retains_small_spectral_gaps() {
+        for (center, split) in [(1.0, 1e-11), (0.0, 1e-12)] {
+            // A 2x2 Hermitian block with eigenvalues center +/- split, and
+            // an independent third direction.
+            let h = [
+                (center, 0.0),
+                (0.0, split),
+                (0.0, 0.0),
+                (0.0, -split),
+                (center, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (center + 3.0 * split, 0.0),
+            ];
+            let input = complex_matrix_to_value(3, 3, &h, DType::Complex128).unwrap();
+            let out = eval_eigh(&[input], &BTreeMap::new()).unwrap();
+            let w = extract_f64_elements(&out[0]);
+            let expected = [center - split, center + split, center + 3.0 * split];
+            for (&actual, expected) in w.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 32.0 * f64::EPSILON * center.abs().max(split),
+                    "got {w:?}"
+                );
+            }
+        }
+
+        // Even within a roundoff-sized cluster, a diagonal matrix's
+        // representably different eigenvalues stay paired with their basis.
+        let expected = [1.0, 1.0 + 2.0 * f64::EPSILON, 1.0 + 4.0 * f64::EPSILON];
+        let mut h = [(0.0, 0.0); 9];
+        for i in 0..3 {
+            h[4 * i] = (expected[i], 0.0);
+        }
+        let input = complex_matrix_to_value(3, 3, &h, DType::Complex128).unwrap();
+        let out = eval_eigh(&[input], &BTreeMap::new()).unwrap();
+        assert_eq!(extract_f64_elements(&out[0]), expected);
     }
 
     #[test]
