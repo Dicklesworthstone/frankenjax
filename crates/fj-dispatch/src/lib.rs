@@ -5,7 +5,9 @@
 )]
 
 pub mod batching;
+mod empty_batch;
 
+use empty_batch::execute_empty_vmap;
 use fj_cache::{CacheKey, CacheKeyError, CacheKeyInputRef, build_cache_key_ref};
 use fj_core::{
     AbstractValue, Atom, CompatibilityMode, DType, GradWitness, Jaxpr, JitWitness, Literal,
@@ -1781,6 +1783,32 @@ fn insert_aval_dim(aval: &AbstractValue, axis: usize, dim: u32) -> AbstractValue
     }
 }
 
+/// Infer the actual result types of a program, including captured branches.
+/// Gradient output dtypes need not equal the primal result dtype.
+fn infer_abstract_outputs(
+    jaxpr: &Jaxpr,
+    input_avals: &[AbstractValue],
+) -> Option<Vec<AbstractValue>> {
+    let inputs: Vec<_> = input_avals
+        .iter()
+        .map(|aval| fj_trace::ShapedArray {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect();
+    let variables = fj_trace::infer_jaxpr_var_avals(jaxpr, &inputs).ok()?;
+    jaxpr
+        .outvars
+        .iter()
+        .map(|var| {
+            variables.get(var).map(|aval| AbstractValue {
+                dtype: aval.dtype,
+                shape: aval.shape.clone(),
+            })
+        })
+        .collect()
+}
+
 fn build_lowered_composition_proof(
     request: &DispatchRequestRef<'_>,
     plan: &CachedDispatchPlan,
@@ -1915,15 +1943,7 @@ fn build_lowered_composition_proof(
     // Determine root_output_avals.
     let has_grad = request.transform_stack.contains(&Transform::Grad);
     let root_out_avals = if has_grad {
-        let dtype = outputs
-            .first()
-            .map(Value::dtype)
-            .or_else(|| root_in_avals.first().map(|aval| aval.dtype))
-            .unwrap_or(DType::F64);
-        vec![AbstractValue {
-            dtype,
-            shape: Shape::scalar(),
-        }]
+        infer_abstract_outputs(request.root_jaxpr, &root_in_avals)?
     } else {
         let mut current_peeled_out = outer_out_avals;
         for (stack_idx, &transform) in request.transform_stack.iter().enumerate() {
@@ -2095,23 +2115,7 @@ fn build_lowered_composition_proof(
                     (primal_eqn_count.saturating_mul(2)).saturating_sub(total_eqn_count);
                 let output_sha256 = jaxpr_fingerprint_sha256(&grad_jaxpr);
                 let next_in_avals = current_in_avals.clone();
-                let next_out_avals: Vec<AbstractValue> = if inner_tensor_reduced {
-                    vec![AbstractValue {
-                        dtype: current_out_avals[0].dtype,
-                        shape: Shape::scalar(),
-                    }]
-                } else {
-                    let mut out_avals = Vec::with_capacity(
-                        usize::from(is_outer_value_and_grad) + effective_argnums.len(),
-                    );
-                    if is_outer_value_and_grad {
-                        out_avals.push(current_out_avals[0].clone());
-                    }
-                    for &idx in &effective_argnums {
-                        out_avals.push(current_in_avals.get(idx)?.clone());
-                    }
-                    out_avals
-                };
+                let next_out_avals = infer_abstract_outputs(&grad_jaxpr, &next_in_avals)?;
                 let witness = TransformRewriteWitness::Grad(GradWitness {
                     argnums: effective_argnums,
                     primal_eqn_count,
@@ -3127,12 +3131,9 @@ fn vmap_per_slice_output_guaranteed_scalar(
         return true;
     }
     if root_jaxpr.constvars.is_empty()
-        && root_jaxpr
-            .equations
-            .iter()
-            .all(|eqn| eqn.sub_jaxprs.is_empty())
         && let Some(slice_avals) = grad_input_avals(args, Some(in_axes))
-        && let Some(out_aval) = infer_jaxpr_var_avals(root_jaxpr, &slice_avals).get(&out_var)
+        && let Ok(avals) = fj_trace::infer_jaxpr_var_avals(root_jaxpr, &slice_avals)
+        && let Some(out_aval) = avals.get(&out_var)
     {
         return out_aval.shape.rank() == 0;
     }
@@ -3769,150 +3770,6 @@ fn finish_vmap_batch_results(
     }
 
     Ok(outputs)
-}
-
-/// Infer an empty mapped result without fabricating a slice or invoking any
-/// mapped kernel. The value slot is used only for genuinely unbatched outputs
-/// requested with out_axes=None; all ordinary empty outputs are shape-only.
-fn execute_empty_vmap(
-    jaxpr: &Jaxpr,
-    args: &[Value],
-    in_axes: &[AxisSpec],
-    out_axes: Option<&[AxisSpec]>,
-) -> Result<Vec<Value>, DispatchError> {
-    let error = |detail: String| TransformExecutionError::TensorBuild(detail);
-    if jaxpr.invars.len() != args.len() || !jaxpr.constvars.is_empty() {
-        return Err(
-            error("empty vmap requires a closed Jaxpr with matching inputs".to_owned()).into(),
-        );
-    }
-    if let Some(specs) = out_axes
-        && specs.len() != jaxpr.outvars.len()
-    {
-        return Err(TransformExecutionError::VmapAxesCountMismatch {
-            expected: jaxpr.outvars.len(),
-            actual: specs.len(),
-        }
-        .into());
-    }
-    if !jaxpr.effects.is_empty() || jaxpr.equations.iter().any(|eqn| !eqn.effects.is_empty()) {
-        return Err(error("empty vmap does not execute effectful bodies".to_owned()).into());
-    }
-    let need_unbatched_values = out_axes.is_some_and(|specs| specs.contains(&AxisSpec::NotBatched));
-    let mut env: BTreeMap<VarId, (fj_trace::ShapedArray, bool, Option<Value>)> = BTreeMap::new();
-    for ((var, arg), axis) in jaxpr.invars.iter().zip(args).zip(in_axes) {
-        let aval = per_slice_aval(arg, axis)
-            .ok_or_else(|| error("empty vmap input axis is out of bounds".to_owned()))?;
-        let batched = matches!(axis, AxisSpec::Batched(_));
-        env.insert(*var, (aval, batched, (!batched).then(|| arg.clone())));
-    }
-    for eqn in &jaxpr.equations {
-        if !eqn.sub_jaxprs.is_empty() {
-            return Err(error(format!(
-                "empty vmap cannot infer {} with sub-Jaxprs without executing its body",
-                eqn.primitive.as_str(),
-            ))
-            .into());
-        }
-        let inputs = eqn
-            .inputs
-            .iter()
-            .map(|atom| match atom {
-                Atom::Var(var) => env.get(var).cloned().ok_or_else(|| {
-                    error(format!(
-                        "empty vmap references undefined variable v{}",
-                        var.0
-                    ))
-                }),
-                Atom::Lit(lit) => {
-                    let value = Value::Scalar(*lit);
-                    Ok((
-                        fj_trace::ShapedArray::from_value(&value),
-                        false,
-                        Some(value),
-                    ))
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let input_avals: Vec<_> = inputs.iter().map(|(aval, _, _)| aval.clone()).collect();
-        let output_avals = fj_trace::infer_output_avals_with_arity(
-            eqn.primitive,
-            &input_avals,
-            &eqn.params,
-            eqn.outputs.len(),
-        )
-        .map_err(|err| error(format!("empty vmap shape inference: {err}")))?;
-        if output_avals.len() != eqn.outputs.len() {
-            return Err(error(format!(
-                "empty vmap {} inferred {} outputs for {} bindings",
-                eqn.primitive.as_str(),
-                output_avals.len(),
-                eqn.outputs.len(),
-            ))
-            .into());
-        }
-        let batched = inputs.iter().any(|(_, batched, _)| *batched);
-        let output_values = if need_unbatched_values && !batched {
-            let input_values = inputs
-                .iter()
-                .map(|(_, _, value)| value.clone())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    error("empty vmap cannot materialize an unbatched output".to_owned())
-                })?;
-            let values = if eqn.primitive == Primitive::Split && eqn.outputs.len() == 1 {
-                fj_lax::eval_primitive(eqn.primitive, &input_values, &eqn.params)
-                    .map(|value| vec![value])
-            } else {
-                fj_lax::eval_primitive_multi(eqn.primitive, &input_values, &eqn.params)
-            }
-            .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?;
-            if values.len() != output_avals.len() {
-                return Err(error("empty vmap unbatched output arity mismatch".to_owned()).into());
-            }
-            Some(values)
-        } else {
-            None
-        };
-        for (index, (var, aval)) in eqn.outputs.iter().zip(output_avals).enumerate() {
-            let value = output_values.as_ref().map(|values| values[index].clone());
-            env.insert(*var, (aval, batched, value));
-        }
-    }
-
-    jaxpr
-        .outvars
-        .iter()
-        .enumerate()
-        .map(|(index, var)| {
-            let (aval, batched, value) = env
-                .get(var)
-                .ok_or_else(|| error(format!("empty vmap output v{} is undefined", var.0)))?;
-            let spec = out_axes.map_or(AxisSpec::Batched(0), |specs| specs[index]);
-            match spec {
-                AxisSpec::NotBatched => {
-                    if *batched {
-                        return Err(TransformExecutionError::VmapUnmappedOutputMismatch.into());
-                    }
-                    value.clone().ok_or_else(|| {
-                        error("empty vmap unbatched output has no value".to_owned()).into()
-                    })
-                }
-                AxisSpec::Batched(axis) => {
-                    let rank = aval.shape.rank() + 1;
-                    let resolved = spec
-                        .resolve(rank)
-                        .filter(|&axis| axis < rank)
-                        .ok_or(TransformExecutionError::VmapAxesOutOfBounds { axis, ndim: rank })?;
-                    let mut dims = aval.shape.dims.clone();
-                    dims.insert(resolved, 0);
-                    TensorValue::new(aval.dtype, Shape { dims }, Vec::new())
-                        .map(Value::Tensor)
-                        .map_err(|err| error(err.to_string()).into())
-                }
-            }
-        })
-        .collect()
 }
 
 fn map_vmap_args_at_index(

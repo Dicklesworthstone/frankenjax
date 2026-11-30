@@ -56,7 +56,7 @@ jobs:
           toolchain=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')
           rustup toolchain install "$toolchain" --profile minimal
       - name: Test public transform composition
-        run: cargo test --locked -p fj-api --test api_transform_suite --test api_shape_ad_suite
+        run: cargo test --locked -p fj-api --test api_transform_suite --test api_shape_ad_suite --test api_empty_control_flow_suite
       - name: Test differentiation, tracing, and primitives
         if: success() || failure()
         run: cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib

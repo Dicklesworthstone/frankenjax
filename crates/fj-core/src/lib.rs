@@ -6881,9 +6881,11 @@ fn verify_step_abstract_signature(
             let is_value_and_grad = step.output_avals.len() == 1 + expected_grad_outputs.len()
                 && step.output_avals[0] == target_out_avals[0]
                 && step.output_avals[1..] == expected_grad_outputs[..];
-            let is_scalar_summed_inner_grad = step.output_avals.len() == 1
+            let is_scalar_summed_inner_grad = expected_grad_outputs.len() == 1
+                && expected_grad_outputs[0].shape.rank() > 0
+                && step.output_avals.len() == 1
                 && step.output_avals[0].shape.rank() == 0
-                && step.output_avals[0].dtype == target_out_avals[0].dtype;
+                && step.output_avals[0].dtype == expected_grad_outputs[0].dtype;
             if step.output_avals != expected_grad_outputs
                 && !is_value_and_grad
                 && !is_scalar_summed_inner_grad
@@ -11963,5 +11965,77 @@ mod tests {
             }
 
         }
+    }
+}
+
+#[cfg(test)]
+mod mixed_precision_grad_proof_tests {
+    use super::{
+        AbstractValue, DType, GradWitness, Shape, Transform, TransformCompositionError,
+        TransformProofStep, TransformRewriteWitness, verify_step_abstract_signature,
+    };
+
+    #[test]
+    fn summed_gradient_proof_preserves_the_single_differentiated_input_dtype() {
+        let input = AbstractValue {
+            dtype: DType::F32,
+            shape: Shape { dims: vec![3] },
+        };
+        let loss = AbstractValue {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let mut step = TransformProofStep {
+            step_index: 0,
+            transform: Transform::Grad,
+            evidence: "grad".to_owned(),
+            input_jaxpr_fingerprint_sha256: [0; 32],
+            output_jaxpr_fingerprint_sha256: [1; 32],
+            input_avals: vec![input.clone()],
+            output_avals: vec![AbstractValue {
+                dtype: DType::F32,
+                shape: Shape::scalar(),
+            }],
+            witness: TransformRewriteWitness::Grad(GradWitness {
+                argnums: vec![0],
+                primal_eqn_count: 1,
+                adjoint_eqn_count: 1,
+                pruned_dead_cotangents: 0,
+            }),
+        };
+        verify_step_abstract_signature(
+            0,
+            &step,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&loss),
+        )
+        .expect("summing an F32 cotangent remains F32 despite an F64 primal loss");
+
+        step.output_avals[0].dtype = DType::F64;
+        assert!(matches!(
+            verify_step_abstract_signature(
+                0,
+                &step,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&loss),
+            ),
+            Err(TransformCompositionError::InvalidStepSignature { .. }),
+        ));
+
+        step.output_avals[0].dtype = DType::F32;
+        step.input_avals.push(input.clone());
+        let TransformRewriteWitness::Grad(witness) = &mut step.witness else {
+            unreachable!();
+        };
+        witness.argnums.push(1);
+        assert!(matches!(
+            verify_step_abstract_signature(
+                0,
+                &step,
+                &[input.clone(), input],
+                &[loss],
+            ),
+            Err(TransformCompositionError::InvalidStepSignature { .. }),
+        ));
     }
 }
