@@ -345,6 +345,140 @@ fn broadcast_gradient_of_empty_tensor_returns_typed_zero_scalar() {
 }
 
 #[test]
+fn compiled_typed_jvp_preserves_f32_through_square_and_concatenation() {
+    let mut concatenate = equation(Primitive::Concatenate, &[2, 1], 3);
+    concatenate.params.insert("dimension".into(), "0".into());
+    let function = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3)],
+        vec![equation(Primitive::Square, &[0], 2), concatenate],
+    );
+    let primals = vec![
+        tensor(DType::F32, &[2], &[1.0, 2.0]),
+        tensor(DType::F32, &[2], &[-2.0, 4.0]),
+    ];
+    let program =
+        fj_api::build_jvp_jaxpr_with_avals(&function, &input_avals(&primals)).unwrap();
+    let mut inputs = primals;
+    inputs.extend([
+        tensor(DType::F32, &[2], &[0.25, -0.5]),
+        tensor(DType::F32, &[2], &[3.0, -4.0]),
+    ]);
+    let output = jit(program).call(inputs).unwrap();
+    assert_eq!(output.len(), 2);
+    for value in &output {
+        assert_eq!(value.dtype(), DType::F32);
+        assert_eq!(value.as_tensor().unwrap().shape.dims, [4]);
+    }
+    assert_values(&output[0], &[1.0, 4.0, -2.0, 4.0]);
+    assert_values(&output[1], &[0.5, -2.0, 3.0, -4.0]);
+}
+
+#[test]
+fn compiled_typed_hvp_preserves_each_broadcast_input_precision() {
+    for bias_dtype in [DType::F32, DType::F64] {
+        let scalar = |value: f64| {
+            Value::Scalar(match bias_dtype {
+                DType::F32 => Literal::from_f32(value as f32),
+                DType::F64 => Literal::from_f64(value),
+                _ => unreachable!(),
+            })
+        };
+        let primals = vec![
+            tensor(DType::F32, &[3], &[1.0, 2.0, 3.0]),
+            scalar(2.0),
+        ];
+        let avals = input_avals(&primals);
+        let program = hessian(bias_loss())
+            .to_hvp_jaxpr_with_avals(&avals)
+            .unwrap();
+        let mut inputs = primals.clone();
+        inputs.extend([
+            tensor(DType::F32, &[3], &[1.0, -2.0, 0.5]),
+            scalar(3.0),
+        ]);
+        let output_avals = fj_api::eval_shape(&program, &inputs).unwrap();
+        assert_eq!(output_avals[0].dtype, DType::F32);
+        assert_eq!(output_avals[0].shape.dims, [3]);
+        assert_eq!(output_avals[1].dtype, bias_dtype);
+        assert_eq!(output_avals[1].shape, Shape::scalar());
+        let outputs = jit(program).call(inputs.clone()).unwrap();
+        assert_eq!(outputs[0].dtype(), DType::F32);
+        assert_eq!(outputs[1].dtype(), bias_dtype);
+        assert_values(&outputs[0], &[8.0, 2.0, 7.0]);
+        assert_values(&outputs[1], &[17.0]);
+
+        let reordered =
+            fj_api::build_hvp_jaxpr_with_avals(&bias_loss(), &[1, 0, 1], &avals).unwrap();
+        let outputs = jit(reordered).call(inputs).unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].dtype(), bias_dtype);
+        assert_eq!(outputs[1].dtype(), DType::F32);
+        assert_eq!(outputs[2].dtype(), bias_dtype);
+        assert_values(&outputs[0], &[17.0]);
+        assert_values(&outputs[1], &[8.0, 2.0, 7.0]);
+        assert_values(&outputs[2], &[17.0]);
+
+        let second = compose(
+            bias_loss(),
+            vec![Transform::Jit, Transform::Grad, Transform::Grad],
+        )
+        .with_compile_option("grad_argnums", "0")
+        .with_compile_option("allow_finite_diff_grad_fallback", "false")
+        .call(primals)
+        .expect("exact reverse-over-reverse differentiates generated precision casts");
+        assert_eq!(second[0].dtype(), DType::F32);
+        assert_values(&second[0], &[2.0, 2.0, 2.0]);
+    }
+}
+
+#[test]
+fn compiled_typed_hvp_differentiates_captured_conditional_coefficients() {
+    let positive = Jaxpr::new(
+        vec![VarId(11)],
+        vec![VarId(10)],
+        vec![VarId(14)],
+        vec![
+            equation(Primitive::Square, &[11], 12),
+            equation(Primitive::ReduceSum, &[12], 13),
+            equation(Primitive::Mul, &[10, 13], 14),
+        ],
+    );
+    let mut negative = positive.clone();
+    negative.equations.push(equation(Primitive::Neg, &[14], 15));
+    negative.outvars = vec![VarId(15)];
+    let mut conditional = equation(Primitive::Cond, &[0, 1, 2], 3);
+    conditional.sub_jaxprs = vec![positive, negative];
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1), VarId(2)],
+        vec![],
+        vec![VarId(3)],
+        vec![conditional],
+    );
+    for (predicate, sign) in [(true, 1.0), (false, -1.0)] {
+        let primals = vec![
+            Value::scalar_bool(predicate),
+            Value::Scalar(Literal::from_f32(3.0)),
+            tensor(DType::F32, &[2], &[2.0, -3.0]),
+        ];
+        let program =
+            fj_api::build_hvp_jaxpr_with_avals(&loss, &[1, 2], &input_avals(&primals))
+                .unwrap();
+        let mut inputs = primals;
+        inputs.extend([
+            Value::scalar_bool(false),
+            Value::Scalar(Literal::from_f32(1.0)),
+            tensor(DType::F32, &[2], &[0.5, -1.0]),
+        ]);
+        let outputs = jit(program).call(inputs).unwrap();
+        assert!(outputs.iter().all(|output| output.dtype() == DType::F32));
+        assert_values(&outputs[0], &[sign * 8.0]);
+        assert_values(&outputs[1], &[sign * 7.0, sign * -12.0]);
+    }
+}
+
+#[test]
 fn shape_aware_conditional_pullback_reduces_captured_scalar_cotangents() {
     let branch = |primitive| {
         Jaxpr::new(

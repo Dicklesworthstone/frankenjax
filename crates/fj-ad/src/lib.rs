@@ -13551,9 +13551,9 @@ impl SymbolicShapeContext {
 struct SymbolicJaxprBuilder {
     next_var: u32,
     equations: Vec<fj_core::Equation>,
-    /// Dtype of the cotangent whose VJP is being emitted, when known. AD-internal
-    /// constants take this dtype so an F32 backward pass is not widened to F64
-    /// by its own literals (JAX creates these constants in the cotangent dtype).
+    /// Dtype of the derivative being emitted, when known. AD-internal constants
+    /// use its precision so an F32 forward or backward pass is not widened to
+    /// F64 by its own literals.
     const_dtype: Option<DType>,
 }
 
@@ -13975,6 +13975,7 @@ fn emit_symbolic_jvp_equation(
     builder: &mut SymbolicJaxprBuilder,
     eqn: &fj_core::Equation,
     tangent_of_atom: &dyn Fn(&mut SymbolicJaxprBuilder, Atom) -> Atom,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Vec<VarId>, AdError> {
     let p_in = &eqn.inputs;
     let t_in: Vec<Atom> = p_in
@@ -14000,7 +14001,15 @@ fn emit_symbolic_jvp_equation(
                         "conditional JVP branch input/output arity mismatch".to_owned(),
                     ));
                 }
-                build_jvp_jaxpr(&branch)
+                if let Some(avals) = var_avals {
+                    let branch_inputs = p_in[1..]
+                        .iter()
+                        .map(|atom| symbolic_atom_aval(atom, avals))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    build_jvp_jaxpr_with_avals(&branch, &branch_inputs)
+                } else {
+                    build_jvp_jaxpr(&branch)
+                }
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut branch_inputs = SmallVec::<[Atom; 4]>::with_capacity(1 + 2 * (p_in.len() - 1));
@@ -14038,7 +14047,15 @@ fn emit_symbolic_jvp_equation(
         if !cond_jaxpr.constvars.is_empty() || !body_jaxpr.constvars.is_empty() {
             return Err(AdError::UnsupportedPrimitive(Primitive::While));
         }
-        let jvp_body = build_jvp_jaxpr(body_jaxpr)?;
+        let jvp_body = if let Some(avals) = var_avals {
+            let body_inputs = p_in
+                .iter()
+                .map(|atom| symbolic_atom_aval(atom, avals))
+                .collect::<Result<Vec<_>, _>>()?;
+            build_jvp_jaxpr_with_avals(body_jaxpr, &body_inputs)?
+        } else {
+            build_jvp_jaxpr(body_jaxpr)?
+        };
         let mut jvp_cond = cond_jaxpr.clone();
         for cond_next_var in (max_var_id_in_jaxpr(&jvp_cond) + 1..).take(p_in.len()) {
             jvp_cond.invars.push(VarId(cond_next_var));
@@ -14099,7 +14116,7 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary(Primitive::Sub, t(0), Atom::Var(rhs))
         }
         Primitive::Pow => {
-            let one = Atom::Lit(Literal::from_f64(1.0));
+            let one = builder.const_atom(1.0);
             let bm1 = builder.emit_binary(Primitive::Sub, p(1), one);
             let a_bm1 = builder.emit_binary(Primitive::Pow, p(0), Atom::Var(bm1));
             let b_abm1 = builder.emit_binary(Primitive::Mul, p(1), Atom::Var(a_bm1));
@@ -14111,7 +14128,7 @@ fn emit_symbolic_jvp_equation(
                 let safe_a = builder.emit_binary(
                     Primitive::Max,
                     Atom::Var(abs_a),
-                    Atom::Lit(Literal::from_f64(1e-30)),
+                    builder.const_atom(1e-30),
                 );
                 let ln_a = builder.emit_unary(Primitive::Log, Atom::Var(safe_a));
                 let out_lna =
@@ -14149,14 +14166,13 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary(Primitive::Mul, Atom::Var(s), t(0))
         }
         Primitive::Square => {
-            let two_x =
-                builder.emit_binary(Primitive::Mul, Atom::Lit(Literal::from_f64(2.0)), p(0));
+            let two_x = builder.emit_binary(Primitive::Mul, builder.const_atom(2.0), p(0));
             builder.emit_binary(Primitive::Mul, Atom::Var(two_x), t(0))
         }
         Primitive::Sqrt => {
             let two_y = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(2.0)),
+                builder.const_atom(2.0),
                 Atom::Var(p_out[0]),
             );
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(two_y))
@@ -14166,7 +14182,7 @@ fn emit_symbolic_jvp_equation(
             let y3 = builder.emit_binary(Primitive::Mul, Atom::Var(y2), Atom::Var(p_out[0]));
             let half_y3 = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(-0.5)),
+                builder.const_atom(-0.5),
                 Atom::Var(y3),
             );
             builder.emit_binary(Primitive::Mul, t(0), Atom::Var(half_y3))
@@ -14175,7 +14191,7 @@ fn emit_symbolic_jvp_equation(
             let y2 = builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), Atom::Var(p_out[0]));
             let three_y2 = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(3.0)),
+                builder.const_atom(3.0),
                 Atom::Var(y2),
             );
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(three_y2))
@@ -14191,13 +14207,13 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary(Primitive::Mul, Atom::Var(ex), t(0))
         }
         Primitive::Exp2 => {
-            let ln2 = Atom::Lit(Literal::from_f64(std::f64::consts::LN_2));
+            let ln2 = builder.const_atom(std::f64::consts::LN_2);
             let y_ln2 = builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), ln2);
             builder.emit_binary(Primitive::Mul, Atom::Var(y_ln2), t(0))
         }
         Primitive::Log => builder.emit_binary(Primitive::Div, t(0), p(0)),
         Primitive::Log1p => {
-            let xp1 = builder.emit_binary(Primitive::Add, p(0), Atom::Lit(Literal::from_f64(1.0)));
+            let xp1 = builder.emit_binary(Primitive::Add, p(0), builder.const_atom(1.0));
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(xp1))
         }
         Primitive::Log2 => {
@@ -14205,7 +14221,7 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary(
                 Primitive::Mul,
                 Atom::Var(dx_x),
-                Atom::Lit(Literal::from_f64(1.0 / std::f64::consts::LN_2)),
+                builder.const_atom(1.0 / std::f64::consts::LN_2),
             )
         }
         Primitive::Sin => {
@@ -14234,7 +14250,7 @@ fn emit_symbolic_jvp_equation(
             let y2 = builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), Atom::Var(p_out[0]));
             let one_m_y2 = builder.emit_binary(
                 Primitive::Sub,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(y2),
             );
             builder.emit_binary(Primitive::Mul, Atom::Var(one_m_y2), t(0))
@@ -14243,7 +14259,7 @@ fn emit_symbolic_jvp_equation(
             let x2 = builder.emit_binary(Primitive::Mul, p(0), p(0));
             let omx2 = builder.emit_binary(
                 Primitive::Sub,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(x2),
             );
             let denom = builder.emit_unary(Primitive::Sqrt, Atom::Var(omx2));
@@ -14253,7 +14269,7 @@ fn emit_symbolic_jvp_equation(
             let x2 = builder.emit_binary(Primitive::Mul, p(0), p(0));
             let omx2 = builder.emit_binary(
                 Primitive::Sub,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(x2),
             );
             let denom = builder.emit_unary(Primitive::Sqrt, Atom::Var(omx2));
@@ -14264,7 +14280,7 @@ fn emit_symbolic_jvp_equation(
             let x2 = builder.emit_binary(Primitive::Mul, p(0), p(0));
             let denom = builder.emit_binary(
                 Primitive::Add,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(x2),
             );
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(denom))
@@ -14274,7 +14290,7 @@ fn emit_symbolic_jvp_equation(
             let x2p1 = builder.emit_binary(
                 Primitive::Add,
                 Atom::Var(x2),
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
             );
             let denom = builder.emit_unary(Primitive::Sqrt, Atom::Var(x2p1));
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(denom))
@@ -14284,7 +14300,7 @@ fn emit_symbolic_jvp_equation(
             let x2m1 = builder.emit_binary(
                 Primitive::Sub,
                 Atom::Var(x2),
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
             );
             let denom = builder.emit_unary(Primitive::Sqrt, Atom::Var(x2m1));
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(denom))
@@ -14293,7 +14309,7 @@ fn emit_symbolic_jvp_equation(
             let x2 = builder.emit_binary(Primitive::Mul, p(0), p(0));
             let denom = builder.emit_binary(
                 Primitive::Sub,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(x2),
             );
             builder.emit_binary(Primitive::Div, t(0), Atom::Var(denom))
@@ -14301,7 +14317,7 @@ fn emit_symbolic_jvp_equation(
         Primitive::Logistic => {
             let one_m_y = builder.emit_binary(
                 Primitive::Sub,
-                Atom::Lit(Literal::from_f64(1.0)),
+                builder.const_atom(1.0),
                 Atom::Var(p_out[0]),
             );
             let y_omy =
@@ -14319,7 +14335,7 @@ fn emit_symbolic_jvp_equation(
             };
             let d = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(coef)),
+                builder.const_atom(coef),
                 Atom::Var(ex),
             );
             builder.emit_binary(Primitive::Mul, Atom::Var(d), t(0))
@@ -14404,6 +14420,21 @@ fn emit_symbolic_jvp_equation(
                 builder.emit_binary_params(Primitive::Reshape, t(0), p(1), params.clone())
             } else {
                 builder.emit_unary_params(Primitive::Reshape, t(0), params.clone())
+            }
+        }
+        Primitive::ConvertElementType => {
+            let avals =
+                var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::ConvertElementType))?;
+            let input = symbolic_atom_aval(&p(0), avals)?;
+            let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
+            // Integer and boolean casts have zero tangent spaces; do not
+            // truncate a floating derivative into a spurious integer tangent.
+            if is_non_differentiable_dtype(input.dtype)
+                || is_non_differentiable_dtype(output.dtype)
+            {
+                builder.emit_zeros_like(Atom::Var(p_out[0]))
+            } else {
+                builder.emit_unary_params(Primitive::ConvertElementType, t(0), params.clone())
             }
         }
         Primitive::Split => {
@@ -14570,12 +14601,12 @@ fn emit_symbolic_jvp_equation(
         Primitive::Deg2Rad => builder.emit_binary(
             Primitive::Mul,
             t(0),
-            Atom::Lit(Literal::from_f64(std::f64::consts::PI / 180.0)),
+            builder.const_atom(std::f64::consts::PI / 180.0),
         ),
         Primitive::Rad2Deg => builder.emit_binary(
             Primitive::Mul,
             t(0),
-            Atom::Lit(Literal::from_f64(180.0 / std::f64::consts::PI)),
+            builder.const_atom(180.0 / std::f64::consts::PI),
         ),
         Primitive::Lgamma => {
             let dig = builder.emit_unary(Primitive::Digamma, p(0));
@@ -14598,7 +14629,7 @@ fn emit_symbolic_jvp_equation(
                 builder.emit_ternary(Primitive::Select, Atom::Var(is_zero), Atom::Var(one), p(0));
             let pi_x = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(std::f64::consts::PI)),
+                builder.const_atom(std::f64::consts::PI),
                 p(0),
             );
             let cos_pi_x = builder.emit_unary(Primitive::Cos, Atom::Var(pi_x));
@@ -14612,7 +14643,7 @@ fn emit_symbolic_jvp_equation(
             let exp_y2 = builder.emit_unary(Primitive::Exp, Atom::Var(y2));
             let deriv = builder.emit_binary(
                 Primitive::Mul,
-                Atom::Lit(Literal::from_f64(std::f64::consts::PI.sqrt() / 2.0)),
+                builder.const_atom(std::f64::consts::PI.sqrt() / 2.0),
                 Atom::Var(exp_y2),
             );
             builder.emit_binary(Primitive::Mul, Atom::Var(deriv), t(0))
@@ -14629,12 +14660,12 @@ fn emit_symbolic_jvp_equation(
             let eps = builder.emit_binary(
                 Primitive::Mul,
                 Atom::Var(ones),
-                Atom::Lit(Literal::from_f64(f64::EPSILON)),
+                builder.const_atom(f64::EPSILON),
             );
             let half = builder.emit_binary(
                 Primitive::Mul,
                 Atom::Var(ones),
-                Atom::Lit(Literal::from_f64(0.5)),
+                builder.const_atom(0.5),
             );
             let abs_x = builder.emit_unary(Primitive::Abs, p(0));
             let not_tiny = builder.emit_binary(Primitive::Gt, Atom::Var(abs_x), Atom::Var(eps));
@@ -14691,7 +14722,7 @@ fn emit_symbolic_jvp_equation(
             let log1p_y = builder.emit_unary(Primitive::Log1p, p(1));
             let dx = builder.emit_binary(Primitive::Mul, t(0), Atom::Var(log1p_y));
             let one_plus_y =
-                builder.emit_binary(Primitive::Add, Atom::Lit(Literal::from_f64(1.0)), p(1));
+                builder.emit_binary(Primitive::Add, builder.const_atom(1.0), p(1));
             let x_over_1py = builder.emit_binary(Primitive::Div, p(0), Atom::Var(one_plus_y));
             let dy = builder.emit_binary(Primitive::Mul, Atom::Var(x_over_1py), t(1));
             builder.emit_binary(Primitive::Add, Atom::Var(dx), Atom::Var(dy))
@@ -14719,7 +14750,7 @@ fn emit_symbolic_jvp_equation(
                 let x_nm1 = builder.emit_unary_params(Primitive::IntegerPow, p(0), nm1_params);
                 let n_x_nm1 = builder.emit_binary(
                     Primitive::Mul,
-                    Atom::Lit(Literal::from_f64(f64::from(n))),
+                    builder.const_atom(f64::from(n)),
                     Atom::Var(x_nm1),
                 );
                 builder.emit_binary(Primitive::Mul, Atom::Var(n_x_nm1), t(0))
@@ -14737,6 +14768,33 @@ fn emit_symbolic_jvp_equation(
 /// - `2n` `invars`: `[primals..., tangents...]`
 /// - `2m` `outvars`: `[primal_outputs..., tangent_outputs...]`
 pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
+    build_jvp_jaxpr_internal(jaxpr, None)
+}
+
+/// Build a forward-mode JVP with known primal shapes and dtypes.
+///
+/// The avals describe the original primal inputs only, in input order. The
+/// returned program accepts `[primals..., tangents...]`; each tangent must have
+/// its corresponding primal's shape and dtype. Its outputs are ordered as
+/// `[primal_outputs..., tangent_outputs...]`.
+///
+/// Floating-point derivative constants use the primal result's precision, and
+/// each floating-point tangent is restored to that result's dtype before it
+/// feeds another equation. Captured conditional branches are transformed with
+/// the same shape and dtype information. Missing or inconsistent shapes fail
+/// explicitly instead of guessing scalar intermediates.
+pub fn build_jvp_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    let var_avals = infer_symbolic_primal_avals(jaxpr, input_avals)?;
+    build_jvp_jaxpr_internal(jaxpr, Some(&var_avals))
+}
+
+fn build_jvp_jaxpr_internal(
+    jaxpr: &Jaxpr,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Jaxpr, AdError> {
     if lookup_custom_jaxpr_jvp(jaxpr).is_some()
         || jaxpr
             .equations
@@ -14750,6 +14808,10 @@ pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
     let mut builder = SymbolicJaxprBuilder::new(max_var_id_in_jaxpr(jaxpr) + 1);
     let mut tangent_map: std::collections::BTreeMap<VarId, VarId> =
         std::collections::BTreeMap::new();
+    let mut shape_context = var_avals.map(|avals| SymbolicShapeContext {
+        avals: avals.clone(),
+        inferred_equations: 0,
+    });
 
     let mut invars = Vec::with_capacity(2 * jaxpr.invars.len());
     invars.extend_from_slice(&jaxpr.invars);
@@ -14757,6 +14819,10 @@ pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
         let dinvar = builder.fresh_var();
         invars.push(dinvar);
         tangent_map.insert(invar, dinvar);
+        if let Some(context) = &mut shape_context {
+            let aval = symbolic_atom_aval(&Atom::Var(invar), &context.avals)?;
+            context.avals.insert(dinvar, aval);
+        }
     }
 
     for &cvar in &jaxpr.constvars {
@@ -14766,17 +14832,70 @@ pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
 
     for eqn in &jaxpr.equations {
         builder.equations.push(eqn.clone());
-        let tangent_outs = emit_symbolic_jvp_equation(&mut builder, eqn, &|b, atom| match atom {
-            Atom::Var(v) => {
-                if let Some(&tv) = tangent_map.get(&v) {
-                    Atom::Var(tv)
-                } else {
-                    Atom::Var(b.emit_zeros_like(Atom::Var(v)))
+        builder.const_dtype = var_avals.and_then(|avals| {
+            eqn.outputs
+                .first()
+                .and_then(|out| avals.get(out))
+                .map(|aval| aval.dtype)
+        });
+        let tangent_outs = emit_symbolic_jvp_equation(
+            &mut builder,
+            eqn,
+            &|b, atom| match atom {
+                Atom::Var(v) => {
+                    if let Some(&tv) = tangent_map.get(&v) {
+                        Atom::Var(tv)
+                    } else {
+                        Atom::Var(b.emit_zeros_like(Atom::Var(v)))
+                    }
+                }
+                Atom::Lit(lit) => Atom::Var(b.emit_zeros_like(Atom::Lit(lit))),
+            },
+            var_avals,
+        )?;
+        if tangent_outs.len() != eqn.outputs.len() {
+            return Err(AdError::PrimitiveOutputArity {
+                primitive: eqn.primitive,
+                expected: eqn.outputs.len(),
+                actual: tangent_outs.len(),
+            });
+        }
+        if let Some(context) = &mut shape_context {
+            context.infer_pending(&builder)?;
+        }
+        for (&p_var, mut t_var) in eqn.outputs.iter().zip(tangent_outs) {
+            if let Some(context) = &mut shape_context {
+                let primal = symbolic_atom_aval(&Atom::Var(p_var), &context.avals)?;
+                let tangent = symbolic_atom_aval(&Atom::Var(t_var), &context.avals)?;
+                if tangent.shape != primal.shape {
+                    return Err(AdError::EvalFailed(format!(
+                        "symbolic JVP of {} produced tangent shape {:?}, expected {:?}",
+                        eqn.primitive.as_str(),
+                        tangent.shape.dims,
+                        primal.shape.dims
+                    )));
+                }
+                if tangent.dtype != primal.dtype {
+                    if same_float_family(tangent.dtype, primal.dtype) {
+                        t_var = builder.emit_unary_params(
+                            Primitive::ConvertElementType,
+                            Atom::Var(t_var),
+                            BTreeMap::from([(
+                                "new_dtype".to_owned(),
+                                format!("{:?}", primal.dtype),
+                            )]),
+                        );
+                        context.avals.insert(t_var, primal);
+                    } else if is_real_float_dtype(primal.dtype) || is_complex_dtype(primal.dtype) {
+                        return Err(AdError::EvalFailed(format!(
+                            "symbolic JVP of {} produced tangent dtype {:?}, expected {:?}",
+                            eqn.primitive.as_str(),
+                            tangent.dtype,
+                            primal.dtype
+                        )));
+                    }
                 }
             }
-            Atom::Lit(lit) => Atom::Var(b.emit_zeros_like(Atom::Lit(lit))),
-        })?;
-        for (&p_var, t_var) in eqn.outputs.iter().zip(tangent_outs) {
             tangent_map.insert(p_var, t_var);
         }
     }
@@ -14794,6 +14913,9 @@ pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
 
     let outvars =
         canonicalize_symbolic_outvars(&mut builder, &invars, &jaxpr.constvars, raw_outvars);
+    if let Some(context) = &mut shape_context {
+        context.infer_pending(&builder)?;
+    }
     let equations = dce_equations(builder.equations, &outvars);
 
     Ok(Jaxpr::new(
@@ -14942,6 +15064,37 @@ fn emit_symbolic_vjp_outputs(
             Primitive::Concatenate,
             cotangents,
             concat_params,
+        ))]);
+    }
+
+    if eqn.primitive == Primitive::ConvertElementType {
+        if p_in.len() != 1 || p_out.len() != 1 {
+            return Err(AdError::UnsupportedPrimitive(Primitive::ConvertElementType));
+        }
+        if !need_input[0] {
+            return Ok(vec![None]);
+        }
+        let Some(cotangent) = output_cotangents[0] else {
+            return Ok(vec![None]);
+        };
+        let input_dtype = match p_in[0] {
+            Atom::Var(var) => var_dtypes.get(&var).copied(),
+            Atom::Lit(literal) => Some(Value::Scalar(literal).dtype()),
+        }
+        .ok_or(AdError::UnsupportedPrimitive(Primitive::ConvertElementType))?;
+        let output_dtype = var_dtypes
+            .get(&p_out[0])
+            .copied()
+            .ok_or(AdError::UnsupportedPrimitive(Primitive::ConvertElementType))?;
+        if is_non_differentiable_dtype(input_dtype)
+            || is_non_differentiable_dtype(output_dtype)
+        {
+            return Ok(vec![Some(builder.emit_zeros_like(p_in[0].clone()))]);
+        }
+        return Ok(vec![Some(builder.emit_unary_params(
+            Primitive::ConvertElementType,
+            Atom::Var(cotangent),
+            BTreeMap::from([("new_dtype".to_owned(), format!("{input_dtype:?}"))]),
         ))]);
     }
 
@@ -16427,6 +16580,30 @@ pub fn build_hvp_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdErro
     let jvp_of_grad = build_jvp_jaxpr(&grad_ir)?;
     let k = argnums.len();
     let hvp_outvars = jvp_of_grad.outvars[k..].to_vec();
+    let hvp_equations = dce_equations(jvp_of_grad.equations.to_vec(), &hvp_outvars);
+    Ok(Jaxpr::new(
+        jvp_of_grad.invars,
+        jvp_of_grad.constvars,
+        hvp_outvars,
+        hvp_equations,
+    ))
+}
+
+/// Build an HVP program with known primal shapes and dtypes.
+///
+/// The input avals describe the original inputs only. The result accepts
+/// `[primals..., tangents...]` and returns the directional derivatives of the
+/// gradients selected by `argnums`, in that order. Broadcast reductions and
+/// concatenation transposes remain explicit differentiable operations, and
+/// each result preserves its differentiated input's floating-point dtype.
+pub fn build_hvp_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    let grad_ir = build_grad_jaxpr_with_avals(jaxpr, argnums, input_avals)?;
+    let jvp_of_grad = build_jvp_jaxpr_with_avals(&grad_ir, input_avals)?;
+    let hvp_outvars = jvp_of_grad.outvars[argnums.len()..].to_vec();
     let hvp_equations = dce_equations(jvp_of_grad.equations.to_vec(), &hvp_outvars);
     Ok(Jaxpr::new(
         jvp_of_grad.invars,
@@ -18985,6 +19162,384 @@ mod tests {
         assert_eq!(jvp(&f, &inputs, &direction).unwrap().tangents, expected);
         let (_, linearized) = linearize_jaxpr(&f, &inputs).unwrap();
         assert_eq!(linearized.pushforward(&direction).unwrap(), expected);
+    }
+
+    #[test]
+    fn symbolic_typed_jvp_preserves_f32_and_complex64_concatenation() {
+        let mut square_shape = multi_ad_equation(Primitive::Reshape, &[3], &[4]);
+        square_shape
+            .params
+            .insert("new_shape".to_owned(), "1".to_owned());
+        let mut linear_shape = multi_ad_equation(Primitive::Reshape, &[2], &[5]);
+        linear_shape
+            .params
+            .insert("new_shape".to_owned(), "1".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(6)],
+            vec![
+                multi_ad_equation(Primitive::Square, &[1], &[3]),
+                square_shape,
+                linear_shape,
+                multi_ad_equation(Primitive::Concatenate, &[4, 5], &[6]),
+            ],
+        );
+        let complex = |real, imaginary| Value::Scalar(Literal::from_complex64(real, imaginary));
+        let complex_vector = |elements: &[(f32, f32)]| {
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Complex64,
+                    Shape::vector(elements.len() as u32),
+                    elements
+                        .iter()
+                        .map(|&(real, imaginary)| Literal::from_complex64(real, imaginary))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        for (inputs, tangents, primal, tangent) in [
+            (
+                [Value::scalar_f32(2.0), Value::scalar_f32(3.0)],
+                [Value::scalar_f32(1.0), Value::scalar_f32(2.0)],
+                shaped_ad_value(DType::F32, &[2], &[4.0, 3.0]),
+                shaped_ad_value(DType::F32, &[2], &[4.0, 2.0]),
+            ),
+            (
+                [complex(1.0, 2.0), complex(3.0, -1.0)],
+                [complex(2.0, -1.0), complex(-1.0, 4.0)],
+                complex_vector(&[(-3.0, 4.0), (3.0, -1.0)]),
+                complex_vector(&[(8.0, 6.0), (-1.0, 4.0)]),
+            ),
+        ] {
+            let typed = build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+            typed.validate_well_formed().unwrap();
+            let args = [inputs.to_vec(), tangents.to_vec()].concat();
+            let output_avals = infer_symbolic_primal_avals(&typed, &symbolic_input_avals(&args))
+                .unwrap();
+            assert_eq!(output_avals[&typed.outvars[0]].dtype, primal.dtype());
+            assert_eq!(output_avals[&typed.outvars[1]].dtype, tangent.dtype());
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&typed, &args).unwrap(),
+                vec![primal, tangent.clone()]
+            );
+            assert_eq!(jvp(&f, &inputs, &tangents).unwrap().tangents, vec![tangent]);
+        }
+        assert!(matches!(
+            build_jvp_jaxpr_with_avals(&f, &[]),
+            Err(AdError::InputArity { expected: 2, actual: 0 })
+        ));
+    }
+
+    #[test]
+    fn symbolic_typed_hvp_preserves_mixed_precision_broadcast_gradients() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Add, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        for bias_dtype in [DType::F32, DType::F64] {
+            let bias = |value: f64| match bias_dtype {
+                DType::F32 => Value::scalar_f32(value as f32),
+                _ => Value::scalar_f64(value),
+            };
+            let inputs = [
+                shaped_ad_value(DType::F32, &[3], &[1.0, 2.0, 3.0]),
+                bias(2.0),
+            ];
+            let directions = [
+                shaped_ad_value(DType::F32, &[3], &[1.0, -2.0, 0.5]),
+                bias(3.0),
+            ];
+            // Reordered, repeated argnums exercise output aliases as well as
+            // restoring every result to its own primal dtype.
+            let hessian_vector = build_hvp_jaxpr_with_avals(
+                &f,
+                &[1, 0, 1],
+                &symbolic_input_avals(&inputs),
+            )
+            .unwrap();
+            hessian_vector.validate_well_formed().unwrap();
+            let args = [inputs.to_vec(), directions.to_vec()].concat();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hessian_vector, &args).unwrap(),
+                vec![
+                    bias(17.0),
+                    shaped_ad_value(DType::F32, &[3], &[8.0, 2.0, 7.0]),
+                    bias(17.0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_typed_casts_compose_in_reverse_over_reverse() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Add, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let inputs = [
+            shaped_ad_value(DType::F32, &[3], &[1.0, 2.0, 3.0]),
+            Value::scalar_f64(2.0),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let mut grad_sum = build_grad_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+        let next = max_var_id_in_jaxpr(&grad_sum) + 1;
+        grad_sum.equations.push(multi_ad_equation(
+            Primitive::ReduceSum,
+            &[grad_sum.outvars[0].0],
+            &[next],
+        ));
+        grad_sum.equations.push(multi_ad_equation(
+            Primitive::Add,
+            &[next, grad_sum.outvars[1].0],
+            &[next + 1],
+        ));
+        grad_sum.outvars = vec![VarId(next + 1)];
+        let second = build_grad_jaxpr_with_avals(&grad_sum, &[0, 1], &avals).unwrap();
+        second.validate_well_formed().unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&second, &inputs).unwrap(),
+            vec![
+                shaped_ad_value(DType::F32, &[3], &[4.0, 4.0, 4.0]),
+                Value::scalar_f64(12.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbolic_typed_casts_zero_discrete_tangent_and_cotangent_paths() {
+        let mut to_integer = multi_ad_equation(Primitive::ConvertElementType, &[1], &[2]);
+        to_integer
+            .params
+            .insert("new_dtype".to_owned(), "I32".to_owned());
+        let mut to_float = multi_ad_equation(Primitive::ConvertElementType, &[2], &[3]);
+        to_float
+            .params
+            .insert("new_dtype".to_owned(), "F32".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                to_integer,
+                to_float,
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+            ],
+        );
+        let inputs = [Value::scalar_f32(2.75)];
+        let avals = symbolic_input_avals(&inputs);
+        let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&forward, &[inputs[0].clone(), Value::scalar_f32(3.5)])
+                .unwrap(),
+            vec![Value::scalar_f32(4.0), Value::scalar_f32(0.0)]
+        );
+        let reverse = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&reverse, &inputs).unwrap(),
+            vec![Value::scalar_f32(0.0)]
+        );
+        assert!(matches!(
+            build_jvp_jaxpr(&f),
+            Err(AdError::UnsupportedPrimitive(Primitive::ConvertElementType))
+        ));
+    }
+
+    #[test]
+    fn symbolic_typed_hvp_preserves_split_zeros_with_nonfinite_inactive_data() {
+        let mut split = multi_ad_equation(Primitive::Split, &[1], &[2, 3, 4]);
+        split.params.insert("axis".to_owned(), "-1".to_owned());
+        split.params.insert("sizes".to_owned(), "0,1,3".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(6)],
+            vec![
+                split,
+                multi_ad_equation(Primitive::Square, &[4], &[5]),
+                multi_ad_equation(Primitive::ReduceSum, &[5], &[6]),
+            ],
+        );
+        let x = shaped_ad_value(
+            DType::F32,
+            &[2, 4],
+            &[f64::NAN, 2.0, 3.0, 4.0, f64::INFINITY, 6.0, 7.0, 8.0],
+        );
+        let tangent = shaped_ad_value(
+            DType::F32,
+            &[2, 4],
+            &[f64::INFINITY, 2.0, 3.0, 4.0, f64::NAN, 6.0, 7.0, 8.0],
+        );
+        let expected = shaped_ad_value(
+            DType::F32,
+            &[2, 4],
+            &[0.0, 4.0, 6.0, 8.0, 0.0, 12.0, 14.0, 16.0],
+        );
+        let avals = symbolic_input_avals(std::slice::from_ref(&x));
+        let hessian_vector = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+        hessian_vector.validate_well_formed().unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&hessian_vector, &[x.clone(), tangent.clone()]).unwrap(),
+            vec![expected]
+        );
+        let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&forward, &[x, tangent]).unwrap(),
+            vec![Value::scalar_f32(178.0), Value::scalar_f32(356.0)]
+        );
+    }
+
+    #[test]
+    fn symbolic_typed_hvp_differentiates_captured_cond_and_switch() {
+        for primitive in [Primitive::Cond, Primitive::Switch] {
+            for square_branch in [true, false] {
+                let mut f = captured_multi_cond(square_branch);
+                if primitive == Primitive::Switch {
+                    f.equations[0].primitive = Primitive::Switch;
+                    f.equations[0].inputs[0] =
+                        Atom::Lit(Literal::I64(if square_branch { -7 } else { 8 }));
+                }
+                f.equations
+                    .push(multi_ad_equation(Primitive::ReduceSum, &[4], &[5]));
+                f.outvars = vec![VarId(5)];
+                let inputs = [
+                    Value::scalar_f32(3.0),
+                    shaped_ad_value(DType::F32, &[2], &[2.0, -3.0]),
+                ];
+                let direction = [
+                    Value::scalar_f32(1.0),
+                    shaped_ad_value(DType::F32, &[2], &[0.5, -1.0]),
+                ];
+                let avals = symbolic_input_avals(&inputs);
+                let hessian_vector = build_hvp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+                hessian_vector.validate_well_formed().unwrap();
+                let expected = if square_branch {
+                    vec![
+                        Value::scalar_f32(8.0),
+                        shaped_ad_value(DType::F32, &[2], &[7.0, -12.0]),
+                    ]
+                } else {
+                    vec![
+                        Value::scalar_f32(-21.0),
+                        shaped_ad_value(DType::F32, &[2], &[30.0, 81.0]),
+                    ]
+                };
+                let args = [inputs.to_vec(), direction.to_vec()].concat();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&hessian_vector, &args).unwrap(),
+                    expected
+                );
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let expected_forward = if square_branch {
+                    [39.0, 37.0]
+                } else {
+                    [-57.0, -82.0]
+                };
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&forward, &args).unwrap(),
+                    expected_forward.map(Value::scalar_f32)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_typed_jvp_preserves_f32_while_carries() {
+        let mut predicate = multi_ad_equation(Primitive::Lt, &[11], &[13]);
+        predicate.inputs.push(Atom::Lit(Literal::I64(2)));
+        let condition = Jaxpr::new(
+            vec![VarId(11), VarId(12)],
+            vec![],
+            vec![VarId(13)],
+            vec![predicate],
+        );
+        let mut increment = multi_ad_equation(Primitive::Add, &[21], &[23]);
+        increment.inputs.push(Atom::Lit(Literal::I64(1)));
+        let body = Jaxpr::new(
+            vec![VarId(21), VarId(22)],
+            vec![],
+            vec![VarId(23), VarId(24)],
+            vec![
+                increment,
+                multi_ad_equation(Primitive::Square, &[22], &[24]),
+            ],
+        );
+        let mut iteration = multi_ad_equation(Primitive::While, &[1, 2], &[3, 4]);
+        iteration.sub_jaxprs = vec![condition, body];
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(4)],
+            vec![iteration],
+        );
+        let inputs = [Value::scalar_i64(0), Value::scalar_f32(2.0)];
+        let forward = build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+        forward.validate_well_formed().unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(
+                &forward,
+                &[
+                    inputs[0].clone(),
+                    inputs[1].clone(),
+                    Value::scalar_i64(0),
+                    Value::scalar_f32(1.0),
+                ],
+            )
+            .unwrap(),
+            vec![Value::scalar_f32(16.0), Value::scalar_f32(32.0)]
+        );
+    }
+
+    #[test]
+    fn symbolic_typed_hvp_preserves_empty_broadcast_shapes() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Add, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let inputs = [
+            shaped_ad_value(DType::F32, &[0, 3], &[]),
+            shaped_ad_value(DType::F32, &[1, 3], &[f64::INFINITY; 3]),
+        ];
+        let direction = [
+            shaped_ad_value(DType::F32, &[0, 3], &[]),
+            shaped_ad_value(DType::F32, &[1, 3], &[f64::NAN; 3]),
+        ];
+        let hessian_vector = build_hvp_jaxpr_with_avals(
+            &f,
+            &[0, 1],
+            &symbolic_input_avals(&inputs),
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(
+                &hessian_vector,
+                &[inputs.to_vec(), direction.to_vec()].concat(),
+            )
+            .unwrap(),
+            vec![
+                shaped_ad_value(DType::F32, &[0, 3], &[]),
+                shaped_ad_value(DType::F32, &[1, 3], &[0.0; 3]),
+            ]
+        );
     }
 
     #[test]

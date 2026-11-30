@@ -2809,6 +2809,20 @@ impl HessianWrapped {
     pub fn to_hvp_jaxpr(&self) -> Result<Jaxpr, ApiError> {
         fj_ad::hvp_to_jaxpr(&self.jaxpr).map_err(ApiError::from)
     }
+
+    /// Lower an exact HVP using the primal input shapes and dtypes.
+    ///
+    /// The generated program takes all primals followed by matching tangents,
+    /// and returns one Hessian-vector product component per primal input.
+    /// This supports broadcast operands and preserves each component's dtype.
+    pub fn to_hvp_jaxpr_with_avals(
+        &self,
+        input_avals: &[AbstractValue],
+    ) -> Result<Jaxpr, ApiError> {
+        let argnums: Vec<_> = (0..self.jaxpr.invars.len()).collect();
+        fj_ad::build_hvp_jaxpr_with_avals(&self.jaxpr, &argnums, input_avals)
+            .map_err(ApiError::from)
+    }
 }
 
 impl CheckpointWrapped {

@@ -10,7 +10,8 @@ pub mod transforms;
 pub use errors::ApiError;
 pub use fj_ad::{
     AdError, JvpResult, LinearizedTape, VjpTape, build_grad_jaxpr, build_grad_jaxpr_with_avals,
-    build_hessian_jaxpr, build_hvp_jaxpr, build_jvp_jaxpr, build_value_and_grad_jaxpr,
+    build_hessian_jaxpr, build_hvp_jaxpr, build_hvp_jaxpr_with_avals, build_jvp_jaxpr,
+    build_jvp_jaxpr_with_avals, build_value_and_grad_jaxpr,
     build_value_and_grad_jaxpr_with_avals, build_vjp_jaxpr, build_vjp_jaxpr_with_avals,
     build_vjp_jaxpr_with_dtypes, clear_custom_derivative_rules, grad_jaxpr_with_cotangent,
     grad_to_jaxpr, hessian_to_jaxpr, hvp_to_jaxpr, jacfwd_jaxpr, jacrev_jaxpr, jvp_to_jaxpr,
