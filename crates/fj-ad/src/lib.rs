@@ -6494,7 +6494,7 @@ pub fn vjp(
         // A X = B => X = A^{-1} B (general matrix, LU-based)
         // dA = -g_x @ X^T
         // dB = A^{-T} g_x
-        Primitive::Solve => solve_vjp(inputs, g, params),
+        Primitive::Solve => solve_vjp(inputs, g, output_values, params),
         // ── Det VJP ──
         // det(A) is a scalar function
         // d det / d A = det(A) * A^{-T}
@@ -10562,30 +10562,6 @@ fn tensor_value<'a>(value: &'a Value, context: &'static str) -> Result<&'a Tenso
 // ── Linear algebra matrix helpers ──────────────────────────────────
 
 /// Extract row-major f64 matrix data from a rank-2 tensor Value.
-/// Like [`extract_matrix_f64`] but also accepts a rank-1 vector, treated as an
-/// `n×1` column. Used by the `solve` VJP so a vector right-hand side
-/// (`jnp.linalg.solve(A, b)` with 1-D `b`) is differentiable, not just a matrix
-/// `B`. Returns `(rows, cols, row-major data)`.
-fn extract_rhs_f64(v: &Value) -> Result<(usize, usize, Vec<f64>), AdError> {
-    let t = v
-        .as_tensor()
-        .ok_or_else(|| AdError::EvalFailed("expected tensor, got scalar".to_owned()))?;
-    let data: Vec<f64> = t
-        .elements
-        .iter()
-        .map(|lit| {
-            lit.as_f64()
-                .ok_or_else(|| AdError::EvalFailed("non-numeric element".to_owned()))
-        })
-        .collect::<Result<_, _>>()?;
-    match t.rank() {
-        1 => Ok((t.shape.dims[0] as usize, 1, data)),
-        2 => Ok((t.shape.dims[0] as usize, t.shape.dims[1] as usize, data)),
-        r => Err(AdError::EvalFailed(format!(
-            "solve operand must be rank-1 or rank-2, got rank-{r}"
-        ))),
-    }
-}
 
 fn extract_matrix_f64(v: &Value) -> Result<(usize, usize, Vec<f64>), AdError> {
     let t = v
@@ -10822,52 +10798,73 @@ fn triangular_solve_vjp(
     Ok(vec![build_matrix_f64(n, n, &da_masked)?, z])
 }
 
-/// Solve VJP: for A X = B (general matrix via LU),
-/// dA = -g_x @ X^T, dB = A^{-T} g_x.
+/// Z and X are both vectors, or matrices sharing a right-hand-side column axis.
+/// Their outer product for a vector RHS is the same contraction with no summed axes.
+fn solve_outer_product_dims(rhs_rank: usize) -> BTreeMap<String, String> {
+    if rhs_rank == 2 {
+        BTreeMap::from([
+            ("lhs_contracting_dims".to_owned(), "1".to_owned()),
+            ("rhs_contracting_dims".to_owned(), "1".to_owned()),
+        ])
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// For A X = B, Z = solve(A^T, G), dB = Z and dA = -Z X^T.
+/// JAX pairs complex cotangents using Re(sum(g * dx)), hence ordinary transposes.
 fn solve_vjp(
     inputs: &[Value],
     g: &Value,
+    output_values: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, AdError> {
-    // Recompute X = A\B
-    let x = eval_primitive(Primitive::Solve, inputs, params)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    // `extract_rhs_f64` accepts a rank-1 vector (n×1), so the common
-    // `solve(A, b)` with a 1-D `b` is differentiable (previously errored).
-    let (n, nx, x_data) = extract_rhs_f64(&x)?;
-    // Only the cotangent's dimensions are needed for the shape check; the data
-    // itself is fed to the adjoint solve via `g.clone()` below, so the matrix
-    // payload is intentionally dropped here.
-    let (gm, gn, _) = extract_rhs_f64(g)?;
-    if gm != n || gn != nx {
+    require_input_arity(inputs, 2)?;
+    let recomputed;
+    let x = match output_values.first() {
+        Some(output) => output,
+        None => {
+            recomputed = eval_primitive(Primitive::Solve, inputs, params)
+                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+            &recomputed
+        }
+    };
+    let x_shape = &tensor_value(x, "solve VJP output")?.shape;
+    if &tensor_value(g, "solve VJP cotangent")?.shape != x_shape {
         return Err(AdError::EvalFailed(
             "gradient shape doesn't match solve output".to_owned(),
         ));
     }
-
-    // Extract A and transpose it for solving A^T z = g
-    let (na, _, a_data) = extract_matrix_f64(&inputs[0])?;
-    if na != n {
-        return Err(AdError::EvalFailed(
-            "A dimension doesn't match solve output".to_owned(),
-        ));
-    }
-
-    // Transpose A for the adjoint solve
-    let at = transpose_f64(n, n, &a_data);
-    let at_val = build_matrix_f64(n, n, &at)?;
-
-    // Solve A^T z = g for z (this gives dB = z)
-    let z = eval_primitive(Primitive::Solve, &[at_val, g.clone()], params)
+    let at = eval_primitive(Primitive::Transpose, &inputs[..1], &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let (_, _, z_data) = extract_rhs_f64(&z)?;
-
-    // dA = -z @ x^T
-    let xt = transpose_f64(n, nx, &x_data);
-    let neg_z_xt = matmul_f64(n, nx, n, &z_data, &xt);
-    let da: Vec<f64> = neg_z_xt.iter().map(|&v| -v).collect();
-
-    Ok(vec![build_matrix_f64(n, n, &da)?, z])
+    let z = eval_primitive(Primitive::Solve, &[at, g.clone()], params)
+        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+    let zx = eval_primitive(
+        Primitive::DotGeneral,
+        &[z.clone(), x.clone()],
+        &solve_outer_product_dims(x_shape.rank()),
+    )
+    .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+    let mut db = z;
+    if inputs[1].as_tensor().is_none_or(|b| b.rank() == 0) {
+        db = unbroadcast_cotangent_to(db, &Shape::scalar())?;
+    }
+    let project = |value: Value, target: DType| {
+        if is_complex_dtype(value.dtype()) && is_real_float_dtype(target) {
+            eval_primitive(
+                Primitive::ConvertElementType,
+                &[value],
+                &BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]),
+            )
+            .map_err(|e| AdError::EvalFailed(e.to_string()))
+        } else {
+            unpromote_cotangent_to(value, target)
+        }
+    };
+    Ok(vec![
+        project(value_neg(&zx)?, inputs[0].dtype())?,
+        project(db, inputs[1].dtype())?,
+    ])
 }
 
 // ── Cholesky JVP ───────────────────────────────────────────────────
@@ -10992,45 +10989,21 @@ fn solve_jvp(
     tangents: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Value, AdError> {
-    // X = A\B
+    require_input_arity(primals, 2)?;
+    require_input_arity(tangents, 2)?;
+    if primals
+        .iter()
+        .zip(tangents)
+        .any(|(p, t)| p.as_tensor().map(|v| &v.shape) != t.as_tensor().map(|v| &v.shape))
+    {
+        return Err(AdError::EvalFailed(
+            "solve tangent shape doesn't match primal".to_owned(),
+        ));
+    }
     let x = eval_primitive(Primitive::Solve, primals, params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-    // `extract_rhs_f64` accepts a rank-1 vector (n×1), so `solve(A, b)` with a 1-D
-    // `b` is differentiable in forward mode too (previously errored).
-    let (_, _, da_data) = extract_matrix_f64(&tangents[0])?;
-    let (_, _, x_data) = extract_rhs_f64(&x)?;
-    let (n, nx, _) = extract_rhs_f64(&primals[1])?;
-    let (_, _, db_data) = extract_rhs_f64(&tangents[1])?;
-
-    // dA @ X
-    let da_x = matmul_f64(n, n, nx, &da_data, &x_data);
-
-    // rhs = dB - dA @ X
-    let rhs: Vec<f64> = db_data
-        .iter()
-        .zip(da_x.iter())
-        .map(|(&db, &dax)| db - dax)
-        .collect();
-
-    // Build rhs with `b`'s own shape (rank-1 vector or rank-2 matrix) so the
-    // forward-mode tangent dX matches the primal output X's shape.
-    let b_shape = primals[1]
-        .as_tensor()
-        .ok_or_else(|| AdError::EvalFailed("solve b must be a tensor".to_owned()))?
-        .shape
-        .clone();
-    let rhs_val = Value::Tensor(
-        TensorValue::new(
-            DType::F64,
-            b_shape,
-            rhs.iter().map(|&v| Literal::from_f64(v)).collect(),
-        )
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-    );
-
-    // dX = A \ rhs
-    eval_primitive(Primitive::Solve, &[primals[0].clone(), rhs_val], params)
+    let rhs = value_sub(&tangents[1], &matrix_multiply(&tangents[0], &x)?)?;
+    eval_primitive(Primitive::Solve, &[primals[0].clone(), rhs], params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
@@ -15335,7 +15308,9 @@ fn emit_symbolic_vjp_outputs(
         return Ok(grads);
     }
     match output_cotangents[0] {
-        Some(cotangent) => emit_symbolic_vjp_equation(builder, eqn, cotangent, need_input),
+        Some(cotangent) => {
+            emit_symbolic_vjp_equation(builder, eqn, cotangent, need_input, var_avals)
+        }
         None => Ok(vec![None; p_in.len()]),
     }
 }
@@ -15345,6 +15320,7 @@ fn emit_symbolic_vjp_equation(
     eqn: &fj_core::Equation,
     g_var: VarId,
     need_input: &[bool],
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Vec<Option<VarId>>, AdError> {
     let p_in = &eqn.inputs;
     let p_out = &eqn.outputs;
@@ -15653,8 +15629,16 @@ fn emit_symbolic_vjp_equation(
             let z =
                 builder.emit_binary_params(Primitive::Solve, Atom::Var(at), g(), params.clone());
             let g0 = need_input[0].then(|| {
-                let z_xt =
-                    builder.emit_solve_outer_product(Atom::Var(z), Atom::Var(p_out[0]), p(0));
+                let z_xt = if let Some(output) = var_avals.and_then(|avals| avals.get(&p_out[0])) {
+                    builder.emit_binary_params(
+                        Primitive::DotGeneral,
+                        Atom::Var(z),
+                        Atom::Var(p_out[0]),
+                        solve_outer_product_dims(output.shape.rank()),
+                    )
+                } else {
+                    builder.emit_solve_outer_product(Atom::Var(z), Atom::Var(p_out[0]), p(0))
+                };
                 builder.emit_unary(Primitive::Neg, Atom::Var(z_xt))
             });
             let g1 = need_input[1].then_some(z);
@@ -16474,7 +16458,9 @@ fn build_reverse_jaxpr_internal(
                             in_dtype,
                             out_dtype,
                             !eqn.sub_jaxprs.is_empty(),
-                        ) =>
+                        ) || (eqn.primitive == Primitive::Solve
+                            && is_real_float_dtype(in_dtype)
+                            && out_dtype.is_some_and(is_complex_dtype)) =>
                     {
                         let mut convert = BTreeMap::new();
                         convert.insert("new_dtype".to_owned(), format!("{in_dtype:?}"));
@@ -21033,6 +21019,123 @@ mod tests {
                         .sum::<f64>();
                     assert_eq!(entry, expected, "{primitive:?} arg {k} coord {i}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_derivatives_preserve_complex_duality_and_operand_precision() {
+        fn tensor(dtype: DType, dims: &[u32], pairs: &[(f64, f64)]) -> Value {
+            let n = dims.iter().map(|&d| d as usize).product::<usize>();
+            if is_complex_dtype(dtype) {
+                Value::Tensor(
+                    TensorValue::new_complex_values(
+                        dtype,
+                        Shape {
+                            dims: dims.to_vec(),
+                        },
+                        pairs[..n].to_vec(),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                let real: Vec<_> = pairs[..n].iter().map(|p| p.0).collect();
+                shaped_ad_value(dtype, dims, &real)
+            }
+        }
+        fn pairing(g: &Value, dx: &Value) -> f64 {
+            let g = extract_complex_elems(g).unwrap();
+            let dx = extract_complex_elems(dx).unwrap();
+            assert_eq!(g.len(), dx.len());
+            g.into_iter().zip(dx).map(|(a, b)| cmul(a, b).0).sum()
+        }
+
+        let f = Jaxpr::new(
+            vec![VarId(0), VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Solve, &[0, 1], &[2])],
+        );
+        use DType::{Complex64, Complex128, F32, F64};
+        for (a_type, b_type, out_type) in [
+            (F32, F32, F32),
+            (F64, F32, F64),
+            (Complex64, Complex64, Complex64),
+            (Complex128, Complex128, Complex128),
+            (Complex64, F64, Complex128),
+            (F64, Complex64, Complex128),
+            (F32, Complex64, Complex64),
+        ] {
+            for dims in [&[2][..], &[2, 1], &[2, 2]] {
+                let args = [
+                    tensor(
+                        a_type,
+                        &[2, 2],
+                        &[(3.0, 1.0), (1.0, -2.0), (-2.0, 1.0), (4.0, -1.0)],
+                    ),
+                    tensor(
+                        b_type,
+                        dims,
+                        &[(2.0, -1.0), (-1.0, 3.0), (1.5, 0.5), (0.5, -2.0)],
+                    ),
+                ];
+                let tangents = [
+                    tensor(
+                        a_type,
+                        &[2, 2],
+                        &[(0.5, -1.0), (2.0, 0.5), (-1.0, 0.5), (0.25, 0.0)],
+                    ),
+                    tensor(
+                        b_type,
+                        dims,
+                        &[(1.0, 1.0), (-0.5, -2.0), (0.5, 0.25), (0.0, -1.0)],
+                    ),
+                ];
+                let g = tensor(
+                    out_type,
+                    dims,
+                    &[(-1.0, 0.5), (2.0, -3.0), (0.0, 1.0), (-0.5, -2.0)],
+                );
+                let forward = jvp(&f, &args, &tangents).unwrap();
+                let x = &forward.primals[0];
+                let dx = &forward.tangents[0];
+                assert_eq!(dx.dtype(), out_type);
+                assert_eq!(dx.as_tensor().unwrap().shape.dims, dims);
+                // The differential must satisfy A dx + dA x = db.
+                let actual_db = value_add(
+                    &matrix_multiply(&args[0], dx).unwrap(),
+                    &matrix_multiply(&tangents[0], x).unwrap(),
+                )
+                .unwrap();
+                for (lhs, rhs) in extract_complex_elems(&actual_db)
+                    .unwrap()
+                    .into_iter()
+                    .zip(extract_complex_elems(&tangents[1]).unwrap())
+                {
+                    assert!((lhs.0 - rhs.0).hypot(lhs.1 - rhs.1) < 2e-5);
+                }
+                let adj = vjp_jaxpr_multi(&f, &args, std::slice::from_ref(&g)).unwrap();
+                for (grad, arg) in adj.iter().zip(&args) {
+                    assert_eq!(grad.dtype(), arg.dtype());
+                    assert_eq!(
+                        grad.as_tensor().unwrap().shape,
+                        arg.as_tensor().unwrap().shape
+                    );
+                }
+                let back = pairing(&adj[0], &tangents[0]) + pairing(&adj[1], &tangents[1]);
+                assert!((pairing(&g, dx) - back).abs() < 2e-5);
+
+                let avals = symbolic_input_avals(&args);
+                let push = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let symbolic =
+                    fj_interpreters::eval_jaxpr(&push, &[args.as_slice(), &tangents].concat())
+                        .unwrap();
+                assert_eq!(symbolic, vec![x.clone(), dx.clone()]);
+                let pull = build_vjp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+                let symbolic =
+                    fj_interpreters::eval_jaxpr(&pull, &[args[0].clone(), args[1].clone(), g])
+                        .unwrap();
+                assert_eq!(symbolic, adj);
             }
         }
     }
