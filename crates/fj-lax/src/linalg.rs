@@ -2343,9 +2343,10 @@ pub(crate) fn eval_svd(
     let u_cols = if full_matrices { m } else { k };
     let vt_rows = if full_matrices { n } else { k };
 
-    // For full_matrices, extend U to m×m unitary matrix
-    let u_out = if full_matrices && u_cols > k {
-        complex_extend_unitary_columns(&u, m, k, u_cols)
+    // A zero singular value does not determine a left singular vector.
+    let known = sigma.partition_point(|&s| s != 0.0);
+    let u_out = if known < u_cols {
+        complex_extend_unitary_columns(&u, m, k, known, u_cols)
     } else {
         u
     };
@@ -2580,7 +2581,9 @@ fn compressed_rrqr_svd_result(
         }
     }
 
-    let v = extend_orthogonal_columns(&v_active, n, active_cols, n);
+    // Rᵀ times a zero-eigenvalue vector cannot supply a right singular vector.
+    let known = sigma[..active_cols].partition_point(|&s| s != 0.0);
+    let v = extend_orthogonal_columns(&v_active, n, active_cols, known, n);
     (sigma, u, v)
 }
 
@@ -2759,11 +2762,10 @@ fn eval_svd_real(
     let k = m.min(n);
     let (sigma, u, v_sorted) = one_sided_jacobi_svd_real(m, n, a);
 
-    // For full_matrices, extend U's k economy columns to an m×m orthonormal
-    // basis (real Gram–Schmidt); thin keeps the m×k economy U.
     let u_cols = if full_matrices { m } else { k };
-    let u_out = if full_matrices && u_cols > k {
-        extend_orthogonal_columns(&u, m, k, u_cols)
+    let known = sigma.partition_point(|&s| s != 0.0);
+    let u_out = if known < u_cols {
+        extend_orthogonal_columns(&u, m, k, known, u_cols)
     } else {
         u
     };
@@ -3472,20 +3474,32 @@ fn jacobi_eigendecomposition(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (eigenvalues, v)
 }
 
-/// Extend a set of k orthogonal columns in an m×k matrix to m×m_full
-/// by adding orthogonal complement columns via Gram-Schmidt.
-fn extend_orthogonal_columns(u: &[f64], m: usize, k: usize, m_full: usize) -> Vec<f64> {
+/// Complete the first `known` columns of an m×stride matrix to an orthonormal basis.
+fn extend_orthogonal_columns(
+    u: &[f64],
+    m: usize,
+    stride: usize,
+    known: usize,
+    m_full: usize,
+) -> Vec<f64> {
     let mut result = vec![0.0_f64; m * m_full];
+
+    if known == 0 {
+        for j in 0..m_full {
+            result[j * m_full + j] = 1.0;
+        }
+        return result;
+    }
 
     // Copy existing columns
     for i in 0..m {
-        for j in 0..k {
-            result[i * m_full + j] = u[i * k + j];
+        for j in 0..known {
+            result[i * m_full + j] = u[i * stride + j];
         }
     }
 
     // Add standard basis vectors and orthogonalize
-    let mut added = k;
+    let mut added = known;
     for basis_idx in 0..m {
         if added >= m_full {
             break;
@@ -3495,14 +3509,16 @@ fn extend_orthogonal_columns(u: &[f64], m: usize, k: usize, m_full: usize) -> Ve
         let mut col = vec![0.0_f64; m];
         col[basis_idx] = 1.0;
 
-        // Orthogonalize against all existing columns
-        for j in 0..added {
-            let mut dot = 0.0;
-            for i in 0..m {
-                dot += col[i] * result[i * m_full + j];
-            }
-            for i in 0..m {
-                col[i] -= dot * result[i * m_full + j];
+        // Reorthogonalize to avoid amplifying roundoff for nearly dependent candidates.
+        for _ in 0..2 {
+            for j in 0..added {
+                let mut dot = 0.0;
+                for i in 0..m {
+                    dot += col[i] * result[i * m_full + j];
+                }
+                for i in 0..m {
+                    col[i] -= dot * result[i * m_full + j];
+                }
             }
         }
 
@@ -3519,25 +3535,32 @@ fn extend_orthogonal_columns(u: &[f64], m: usize, k: usize, m_full: usize) -> Ve
     result
 }
 
-/// Extend a set of k unitary columns in an m×k complex matrix to m×m_full
-/// by adding orthogonal complement columns via Gram-Schmidt.
+/// Complete the first `known` columns of an m×stride matrix to an orthonormal basis.
 fn complex_extend_unitary_columns(
     u: &[(f64, f64)],
     m: usize,
-    k: usize,
+    stride: usize,
+    known: usize,
     m_full: usize,
 ) -> Vec<(f64, f64)> {
     let zero = (0.0, 0.0);
     let one = (1.0, 0.0);
     let mut result = vec![zero; m * m_full];
 
+    if known == 0 {
+        for j in 0..m_full {
+            result[j * m_full + j] = one;
+        }
+        return result;
+    }
+
     for i in 0..m {
-        for j in 0..k {
-            result[i * m_full + j] = u[i * k + j];
+        for j in 0..known {
+            result[i * m_full + j] = u[i * stride + j];
         }
     }
 
-    let mut added = k;
+    let mut added = known;
     for basis_idx in 0..m {
         if added >= m_full {
             break;
@@ -3546,16 +3569,19 @@ fn complex_extend_unitary_columns(
         let mut col = vec![zero; m];
         col[basis_idx] = one;
 
-        for j in 0..added {
-            let mut dot = zero;
-            for i in 0..m {
-                dot = complex_add(
-                    dot,
-                    complex_mul(complex_conj(result[i * m_full + j]), col[i]),
-                );
-            }
-            for i in 0..m {
-                col[i] = complex_sub(col[i], complex_mul(dot, result[i * m_full + j]));
+        // Reorthogonalize to avoid amplifying roundoff for nearly dependent candidates.
+        for _ in 0..2 {
+            for j in 0..added {
+                let mut dot = zero;
+                for i in 0..m {
+                    dot = complex_add(
+                        dot,
+                        complex_mul(complex_conj(result[i * m_full + j]), col[i]),
+                    );
+                }
+                for i in 0..m {
+                    col[i] = complex_sub(col[i], complex_mul(dot, result[i * m_full + j]));
+                }
             }
         }
 
@@ -9439,6 +9465,98 @@ mod tests {
         }
     }
 
+    fn assert_svd_orthonormal(
+        vectors: &[(f64, f64)],
+        count: usize,
+        length: usize,
+        vector_stride: usize,
+        component_stride: usize,
+    ) {
+        for p in 0..count {
+            for q in 0..=p {
+                let mut dot = (0.0, 0.0);
+                for j in 0..length {
+                    let left = vectors[p * vector_stride + j * component_stride];
+                    let right = vectors[q * vector_stride + j * component_stride];
+                    dot = complex_add(dot, complex_mul(complex_conj(left), right));
+                }
+                let expected = if p == q { 1.0 } else { 0.0 };
+                assert!(
+                    (dot.0 - expected).hypot(dot.1) < 1e-10,
+                    "Gram[{p},{q}] = {dot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rank_deficient_svd_returns_orthonormal_factors() {
+        for (m, n) in [(4, 4), (5, 3), (3, 5), (35, SVD_COMPRESSED_MIN_DIM)] {
+            for dtype in [DType::F64, DType::Complex128] {
+                for rank in [0, 1] {
+                    let mut a = vec![(0.0, 0.0); m * n];
+                    if rank == 1 {
+                        // A single nonzero column has known singular values and
+                        // a non-coordinate left singular vector, including phase.
+                        a[1] = (1.0, 0.0);
+                        a[n + 1] = if dtype == DType::Complex128 {
+                            (0.0, 2.0)
+                        } else {
+                            (2.0, 0.0)
+                        };
+                    }
+                    if n == SVD_COMPRESSED_MIN_DIM && dtype == DType::F64 {
+                        let real: Vec<_> = a.iter().map(|z| z.0).collect();
+                        assert!(compressed_rrqr_svd_real(m, n, &real).is_some());
+                    }
+                    let input = complex_matrix_to_value(m, n, &a, dtype).unwrap();
+                    for full in [false, true] {
+                        let params = BTreeMap::from([("full_matrices".into(), full.to_string())]);
+                        let result = eval_svd(std::slice::from_ref(&input), &params).unwrap();
+                        let (ur, uc, u, _) =
+                            extract_complex_matrix(Primitive::Svd, &result[0]).unwrap();
+                        let sigma = extract_f64_elements(&result[1]);
+                        let (vr, vc, vh, _) =
+                            extract_complex_matrix(Primitive::Svd, &result[2]).unwrap();
+                        let k = m.min(n);
+                        assert_eq!((ur, uc), (m, if full { m } else { k }));
+                        assert_eq!((vr, vc), (if full { n } else { k }, n));
+                        assert_eq!(sigma.len(), k);
+                        assert!(sigma[rank..].iter().all(|&s| s == 0.0));
+                        if rank == 1 {
+                            assert!((sigma[0] - 5.0_f64.sqrt()).abs() < 1e-12);
+                        }
+                        assert_svd_orthonormal(&u, uc, m, 1, uc);
+                        assert_svd_orthonormal(&vh, vr, n, n, 1);
+                        for row in 0..m {
+                            for col in 0..n {
+                                let mut sum = (0.0, 0.0);
+                                for j in 0..k {
+                                    let z = complex_mul(u[row * uc + j], vh[j * n + col]);
+                                    sum.0 += sigma[j] * z.0;
+                                    sum.1 += sigma[j] * z.1;
+                                }
+                                assert!(complex_abs(complex_sub(sum, a[row * n + col])) < 1e-10);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_svd_completes_right_factor_for_zero_gram_eigenvalue() {
+        // Dependent rows of R give RRᵀ eigenvalues 8 and 0. Dividing Rᵀw
+        // by sigma supplies only the first right vector.
+        let q = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let r = vec![vec![2.0, 0.0], vec![2.0, 0.0]];
+        let (sigma, _, v) = compressed_rrqr_svd_result(&q, &r, &[0, 1], 2, 2, 2);
+        assert_eq!(sigma[1], 0.0);
+        let v: Vec<_> = v.into_iter().map(|x| (x, 0.0)).collect();
+        assert_svd_orthonormal(&v, 2, 2, 1, 2);
+    }
+
     #[test]
     fn svd_real_fast_path_matches_complex_spectrum_and_reconstructs() {
         // The cyclic-Jacobi real fast path must (1) produce the same singular
@@ -9962,9 +10080,16 @@ mod tests {
         for row in 0..48 {
             for col in 0..48 {
                 let mut reconstructed = 0.0;
+                let mut left_gram = 0.0;
+                let mut right_gram = 0.0;
                 for axis in 0..48 {
                     reconstructed += u[row * 48 + axis] * s[axis] * vh[axis * 48 + col];
+                    left_gram += u[axis * 48 + row] * u[axis * 48 + col];
+                    right_gram += vh[row * 48 + axis] * vh[col * 48 + axis];
                 }
+                let expected = if row == col { 1.0 } else { 0.0 };
+                assert!((left_gram - expected).abs() < 1e-10);
+                assert!((right_gram - expected).abs() < 1e-10);
                 assert!(
                     (reconstructed - data[row * 48 + col]).abs() < 1e-9,
                     "SVD 48x48 reconstruction[{row},{col}] = {reconstructed}, expected {}",
@@ -9984,7 +10109,7 @@ mod tests {
         let digest = fj_test_utils::fixture_id_from_json(&output_bits)?;
         eprintln!("SVD 48x48 f64 golden digest: {digest}");
         assert_eq!(
-            digest, "5d9fc335e204bea56ea3e086abf97a7e271c9d70aaad4352503d8de8457f197f",
+            digest, "92267ff684a0118cdc217ff9419c880aeb5b06d3dfe9bbeb2c38d5c53bd7c834",
             "SVD 48x48 f64 golden output digest changed"
         );
         Ok(())
