@@ -2861,37 +2861,9 @@ fn bind_rust_value_to_tracer(
             };
             anchor.bind_literal(coerced).map_err(trace_error_to_py_err)
         }
-        Value::Tensor(tensor) => {
-            if tensor.elements.is_empty() {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                    "cannot bind empty tensor constant into traced expression",
-                ));
-            }
-            if tensor.elements.len() == 1 {
-                let scalar_tr = anchor
-                    .bind_literal(tensor.elements[0])
-                    .map_err(trace_error_to_py_err)?;
-                return scalar_tr
-                    .broadcast_in_dim(&tensor.shape.dims, &[])
-                    .map_err(trace_error_to_py_err);
-            }
-            let mut unit_tracers = Vec::with_capacity(tensor.elements.len());
-            for &lit in &tensor.elements {
-                let scalar_tr = anchor.bind_literal(lit).map_err(trace_error_to_py_err)?;
-                let unit_tr = scalar_tr.reshape(&[1]).map_err(trace_error_to_py_err)?;
-                unit_tracers.push(unit_tr);
-            }
-            let unit_refs: Vec<&fj_trace::TracerRef> = unit_tracers.iter().collect();
-            let flat_tr =
-                fj_trace::TracerRef::concatenate(&unit_refs, 0).map_err(trace_error_to_py_err)?;
-            if tensor.shape.dims.len() == 1 {
-                Ok(flat_tr)
-            } else {
-                flat_tr
-                    .reshape(&tensor.shape.dims)
-                    .map_err(trace_error_to_py_err)
-            }
-        }
+        Value::Tensor(_) => anchor
+            .bind_constant(value.clone())
+            .map_err(trace_error_to_py_err),
     }
 }
 
@@ -4785,7 +4757,7 @@ fn resolve_target_to_jaxpr(
             avals,
         );
         return match trace_result {
-            Ok(closed_jaxpr) => Ok(closed_jaxpr.jaxpr),
+            Ok(closed_jaxpr) => Ok(closed_jaxpr.into_executable_jaxpr()),
             Err(trace_err) => {
                 if let Some(py_err) = captured_py_err {
                     Err(py_err)

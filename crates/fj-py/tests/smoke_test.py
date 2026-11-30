@@ -1334,6 +1334,23 @@ def test_local_context_helpers():
     print("✓ config-style local context helpers preserve Python callables")
 
 
+def test_callable_tensor_captures():
+    weights = fj.Array.vector_f64([2.0, 3.0, 5.0])
+    empty = fj.Array.vector_i64([])
+    x = fj.Array.vector_f64([4.0, 5.0, 6.0])
+
+    def project(v):
+        return v * weights, empty
+
+    compiled = fj.make_jaxpr(project, [x])
+    values, captured = fj.jit(compiled, [x])
+    assert values.as_f64_list() == [8.0, 15.0, 30.0]
+    assert captured.shape == (0,)
+    assert captured.dtype == "I64"
+    (gradient,) = fj.grad(lambda v: (v * weights).sum(), [x])
+    assert gradient.as_f64_list() == [2.0, 3.0, 5.0]
+
+
 def test_vmap():
     """Test vmap of add_one."""
     jaxpr = fj.make_jaxpr_add_one()
@@ -1436,6 +1453,7 @@ if __name__ == "__main__":
     test_backend_cleanup_helpers()
     test_named_helpers()
     test_local_context_helpers()
+    test_callable_tensor_captures()
     test_vmap()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()
