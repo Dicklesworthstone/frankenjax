@@ -3955,7 +3955,7 @@ mod tests {
                         sub_jaxprs: vec![],
                     }],
                 ),
-                "in=[v0,]const=[]out=[v1,]eqn:add(f64bits:0,v0,)->v1,{}|",
+                "jaxpr:v2|in=[v0,]const=[]out=[v1,]eqn:add(f64bits:0,v0,)->v1,{}|",
             ),
             (
                 "mul",
@@ -3972,7 +3972,7 @@ mod tests {
                         sub_jaxprs: vec![],
                     }],
                 ),
-                "in=[v0,]const=[]out=[v1,]eqn:mul(f64bits:4607182418800017408,v0,)->v1,{}|",
+                "jaxpr:v2|in=[v0,]const=[]out=[v1,]eqn:mul(f64bits:4607182418800017408,v0,)->v1,{}|",
             ),
         ];
 
@@ -4024,7 +4024,7 @@ mod tests {
                         },
                     ],
                 ),
-                "in=[v0,]const=[]out=[v4,]eqn:neg(v0,)->v3,{}|eqn:neg(v3,)->v4,{}|",
+                "jaxpr:v2|in=[v0,]const=[]out=[v4,]eqn:neg(v0,)->v3,{}|eqn:neg(v3,)->v4,{}|",
                 Value::scalar_f64(-3.5),
             ),
             (
@@ -4052,7 +4052,7 @@ mod tests {
                         },
                     ],
                 ),
-                "in=[v0,]const=[]out=[v4,]eqn:exp(v0,)->v3,{}|eqn:log(v3,)->v4,{}|",
+                "jaxpr:v2|in=[v0,]const=[]out=[v4,]eqn:exp(v0,)->v3,{}|eqn:log(v3,)->v4,{}|",
                 Value::scalar_f64(7.0),
             ),
         ];
@@ -4184,7 +4184,7 @@ mod tests {
 
         assert_eq!(
             optimized.canonical_fingerprint(),
-            "in=[v0,]const=[]out=[v11,]eqn:add(v0,f64bits:4607182418800017408,)->v7,{}|eqn:mul(v0,v0,)->v8,{}|eqn:mul(v8,v7,)->v9,{}|eqn:add(f64bits:0,v9,)->v10,{}|eqn:add(v0,v10,)->v11,{}|"
+            "jaxpr:v2|in=[v0,]const=[]out=[v11,]eqn:add(v0,f64bits:4607182418800017408,)->v7,{}|eqn:mul(v0,v0,)->v8,{}|eqn:mul(v8,v7,)->v9,{}|eqn:add(f64bits:0,v9,)->v10,{}|eqn:add(v0,v10,)->v11,{}|"
         );
 
         for x in [-2.0, 0.0, 2.0, 7.5] {
@@ -4208,7 +4208,7 @@ mod tests {
         let optimized = optimize_jaxpr_with_config(&jaxpr, &config);
         assert_eq!(
             optimized.canonical_fingerprint(),
-            "in=[v0,]const=[]out=[v11,]eqn:add(v0,f64bits:4607182418800017408,)->v7,{}|eqn:mul(v0,v0,)->v8,{}|eqn:mul(v8,v7,)->v9,{}|eqn:add(f64bits:0,v9,)->v10,{}|eqn:add(v0,v10,)->v11,{}|"
+            "jaxpr:v2|in=[v0,]const=[]out=[v11,]eqn:add(v0,f64bits:4607182418800017408,)->v7,{}|eqn:mul(v0,v0,)->v8,{}|eqn:mul(v8,v7,)->v9,{}|eqn:add(f64bits:0,v9,)->v10,{}|eqn:add(v0,v10,)->v11,{}|"
         );
 
         for x in [-2.0, 0.0, 2.0, 7.5] {
@@ -4225,7 +4225,7 @@ mod tests {
 
         assert_eq!(
             optimized.canonical_fingerprint(),
-            "in=[v0,]const=[]out=[v12,]eqn:mul(v0,v0,)->v7,{}|eqn:mul(v7,f64bits:4607182418800017408,)->v8,{}|eqn:mul(v0,v7,)->v9,{}|eqn:add(v9,f64bits:0,)->v10,{}|eqn:add(v10,v8,)->v11,{}|eqn:add(v0,v11,)->v12,{}|"
+            "jaxpr:v2|in=[v0,]const=[]out=[v12,]eqn:mul(v0,v0,)->v7,{}|eqn:mul(v7,f64bits:4607182418800017408,)->v8,{}|eqn:mul(v0,v7,)->v9,{}|eqn:add(v9,f64bits:0,)->v10,{}|eqn:add(v10,v8,)->v11,{}|eqn:add(v0,v11,)->v12,{}|"
         );
 
         for x in [-2.0, 0.0, 2.0, 7.5] {

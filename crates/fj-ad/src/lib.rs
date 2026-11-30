@@ -252,7 +252,7 @@ fn lookup_custom_jaxpr_vjp(jaxpr: &Jaxpr) -> Option<CustomJaxprVjpRule> {
     with_registry_read(|registry| {
         registry
             .jaxpr_vjp_rules
-            .get(jaxpr.canonical_fingerprint())
+            .get(&jaxpr.canonical_fingerprint())
             .cloned()
     })
 }
@@ -269,7 +269,7 @@ fn lookup_custom_jaxpr_jvp(jaxpr: &Jaxpr) -> Option<CustomJaxprJvpRule> {
     with_registry_read(|registry| {
         registry
             .jaxpr_jvp_rules
-            .get(jaxpr.canonical_fingerprint())
+            .get(&jaxpr.canonical_fingerprint())
             .cloned()
     })
 }

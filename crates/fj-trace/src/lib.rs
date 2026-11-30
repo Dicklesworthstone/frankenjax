@@ -8915,10 +8915,15 @@ mod tests {
                 let mut runner = TestRunner::new(ProptestConfig::with_cases(
                     fj_test_utils::property_test_case_count(),
                 ));
-                let strategy = (1_u32..=8_u32, 1_u32..=8_u32);
+                // Generate compatible pairs directly: rejecting independent
+                // dimensions exhausts the rejection budget at 1024 CI cases.
+                let strategy = (1_u32..=8_u32, 0_u8..3).prop_map(|(dim, kind)| match kind {
+                    0 => (dim, dim),
+                    1 => (1, dim),
+                    _ => (dim, 1),
+                });
                 runner
                     .run(&strategy, |(lhs, rhs)| {
-                        prop_assume!(lhs == rhs || lhs == 1 || rhs == 1);
                         let mut ctx = SimpleTraceContext::with_inputs(vec![
                             ShapedArray {
                                 dtype: DType::I64,
@@ -11961,7 +11966,7 @@ mod tests {
         assert_eq!(neg_output, exp_input, "data flow should be connected");
         assert_eq!(
             closed.jaxpr.canonical_fingerprint(),
-            "in=[v1,]const=[]out=[v3,]eqn:neg(v1,)->v2,{}|eqn:exp(v2,)->v3,{}|"
+            "jaxpr:v2|in=[v1,]const=[]out=[v3,]eqn:neg(v1,)->v2,{}|eqn:exp(v2,)->v3,{}|"
         );
     }
 
@@ -11989,7 +11994,7 @@ mod tests {
 
         assert_eq!(
             closed.jaxpr.canonical_fingerprint(),
-            "in=[v1,v2,]const=[]out=[v7,]eqn:add(v1,v2,)->v3,{}|eqn:mul(v3,v1,)->v4,{}|eqn:add(v4,v2,)->v5,{}|eqn:mul(v5,v3,)->v6,{}|eqn:add(v6,v4,)->v7,{}|"
+            "jaxpr:v2|in=[v1,v2,]const=[]out=[v7,]eqn:add(v1,v2,)->v3,{}|eqn:mul(v3,v1,)->v4,{}|eqn:add(v4,v2,)->v5,{}|eqn:mul(v5,v3,)->v6,{}|eqn:add(v6,v4,)->v7,{}|"
         );
     }
 

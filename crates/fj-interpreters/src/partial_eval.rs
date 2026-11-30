@@ -612,20 +612,20 @@ pub fn dce_jaxpr(jaxpr: &Jaxpr, used_outputs: &[bool]) -> (Jaxpr, Vec<bool>) {
 fn dce_all_used_linear_chain_cache_hit(jaxpr: &Jaxpr) -> bool {
     let fingerprint = jaxpr.canonical_fingerprint();
     DCE_ALL_USED_LINEAR_CHAIN_CACHE
-        .with(|cache| cache.borrow().iter().any(|cached| cached == fingerprint))
+        .with(|cache| cache.borrow().iter().any(|cached| cached == &fingerprint))
 }
 
 fn remember_dce_all_used_linear_chain(jaxpr: &Jaxpr) {
     let fingerprint = jaxpr.canonical_fingerprint();
     DCE_ALL_USED_LINEAR_CHAIN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.iter().any(|cached| cached == fingerprint) {
+        if cache.iter().any(|cached| cached == &fingerprint) {
             return;
         }
         if cache.len() == DCE_ALL_USED_LINEAR_CHAIN_CACHE_LIMIT {
             cache.remove(0);
         }
-        cache.push(fingerprint.to_owned());
+        cache.push(fingerprint);
     });
 }
 

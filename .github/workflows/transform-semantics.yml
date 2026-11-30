@@ -60,6 +60,12 @@ jobs:
       - name: Test differentiation, tracing, and primitives
         if: success() || failure()
         run: cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib
+      - name: Test IR identity and compilation cache keys
+        if: success() || failure()
+        run: cargo test --locked -p frankenjax-core -p fj-cache --lib
+      - name: Test Python callable tracing
+        if: success() || failure()
+        run: cargo test --locked -p fj-py --lib
       - name: Test batch execution and proof validation
         if: success() || failure()
         run: |

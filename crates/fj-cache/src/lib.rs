@@ -266,7 +266,7 @@ fn write_canonical_payload_ref<S: CachePayloadSink>(sink: &mut S, input: &CacheK
     }
 
     let jaxpr_fingerprint = input.jaxpr.canonical_fingerprint();
-    write_scalar_field(sink, "jaxpr", jaxpr_fingerprint);
+    write_scalar_field(sink, "jaxpr", &jaxpr_fingerprint);
 }
 
 /// Write the canonical payload directly into a Digest, avoiding intermediate
@@ -670,6 +670,43 @@ mod tests {
             key_hex(&split_pairs),
             "compile option key/value material must be length-framed, not delimiter-joined"
         );
+    }
+
+    #[test]
+    fn key_sensitivity_warmed_jaxpr_mutations() {
+        let mut input = baseline_input();
+        input.jaxpr = fj_core::build_program(fj_core::ProgramSpec::Add2);
+        let first_key = key_hex(&input);
+        input.jaxpr.equations[0].primitive = fj_core::Primitive::Mul;
+        assert_ne!(first_key, key_hex(&input));
+
+        let second_key = key_hex(&input);
+        input.jaxpr.outvars[0] = input.jaxpr.invars[0];
+        assert_ne!(second_key, key_hex(&input));
+    }
+
+    #[test]
+    fn key_sensitivity_jaxpr_metadata_delimiters() {
+        let mut embedded = baseline_input();
+        embedded.jaxpr = fj_core::build_program(fj_core::ProgramSpec::Square);
+        embedded.jaxpr.equations[0]
+            .params
+            .insert("a".into(), "b;c=d".into());
+        let mut split = baseline_input();
+        split.jaxpr = fj_core::build_program(fj_core::ProgramSpec::Square);
+        split.jaxpr.equations[0]
+            .params
+            .insert("a".into(), "b".into());
+        split.jaxpr.equations[0]
+            .params
+            .insert("c".into(), "d".into());
+        assert_ne!(key_hex(&embedded), key_hex(&split));
+
+        let mut joined_effect = baseline_input();
+        joined_effect.jaxpr.effects = vec!["io,rng".into()];
+        let mut split_effect = baseline_input();
+        split_effect.jaxpr.effects = vec!["io".into(), "rng".into()];
+        assert_ne!(key_hex(&joined_effect), key_hex(&split_effect));
     }
 
     #[test]

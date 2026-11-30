@@ -4586,7 +4586,30 @@ pub struct Jaxpr {
     pub effects: Vec<String>,
     pub equations: EquationList,
     #[serde(skip)]
-    fingerprint_cache: std::sync::OnceLock<String>,
+    fingerprint_cache: std::sync::OnceLock<JaxprFingerprintCache>,
+}
+
+/// A fingerprint belongs to one immutable snapshot, not to the address of a
+/// publicly mutable Jaxpr. Holding the equation storage also makes every later
+/// equation edit copy on write, including edits to nested control-flow bodies.
+#[derive(Debug)]
+struct JaxprFingerprintCache {
+    invars: Vec<VarId>,
+    constvars: Vec<VarId>,
+    outvars: Vec<VarId>,
+    effects: Vec<String>,
+    equations: EquationList,
+    fingerprint: String,
+}
+
+impl JaxprFingerprintCache {
+    fn matches(&self, jaxpr: &Jaxpr) -> bool {
+        Arc::ptr_eq(&self.equations.elements, &jaxpr.equations.elements)
+            && self.invars == jaxpr.invars
+            && self.constvars == jaxpr.constvars
+            && self.outvars == jaxpr.outvars
+            && self.effects == jaxpr.effects
+    }
 }
 
 impl Clone for Jaxpr {
@@ -4675,55 +4698,78 @@ impl Jaxpr {
         }
     }
 
+    /// Return the identity of the current program, including nested bodies.
+    /// The owned result remains a snapshot if any public IR field is edited.
+    /// The version prefix separates this framed encoding from legacy keys.
     #[must_use]
-    pub fn canonical_fingerprint(&self) -> &str {
-        self.fingerprint_cache.get_or_init(|| {
-            let mut out = String::new();
-            write_var_list(&mut out, "in", &self.invars);
-            write_var_list(&mut out, "const", &self.constvars);
-            write_var_list(&mut out, "out", &self.outvars);
-            if !self.effects.is_empty() {
-                write_effect_list(&mut out, "effects", &self.effects);
-            }
+    pub fn canonical_fingerprint(&self) -> String {
+        let cached = self
+            .fingerprint_cache
+            .get_or_init(|| JaxprFingerprintCache {
+                invars: self.invars.clone(),
+                constvars: self.constvars.clone(),
+                outvars: self.outvars.clone(),
+                effects: self.effects.clone(),
+                equations: self.equations.clone(),
+                fingerprint: self.compute_canonical_fingerprint(),
+            });
+        if cached.matches(self) {
+            cached.fingerprint.clone()
+        } else {
+            // Public fields can change without a setter. Never reuse the old
+            // identity after such an edit. The immutable snapshot keeps the
+            // common unchanged case cheap without trusting caller discipline.
+            self.compute_canonical_fingerprint()
+        }
+    }
 
-            for eqn in &self.equations {
-                let _ = write!(&mut out, "eqn:{}(", eqn.primitive.as_str());
-                for atom in &eqn.inputs {
-                    write_atom(&mut out, atom);
-                    out.push(',');
-                }
-                out.push(')');
-                out.push_str("->");
-                for outvar in &eqn.outputs {
-                    let _ = write!(&mut out, "v{},", outvar.0);
-                }
-                out.push('{');
+    fn compute_canonical_fingerprint(&self) -> String {
+        // A global prefix makes this encoding disjoint from every legacy
+        // fingerprint, including ones containing adversarial raw metadata.
+        let mut out = String::from("jaxpr:v2|");
+        write_var_list(&mut out, "in", &self.invars);
+        write_var_list(&mut out, "const", &self.constvars);
+        write_var_list(&mut out, "out", &self.outvars);
+        if !self.effects.is_empty() {
+            write_effect_list(&mut out, "effects", &self.effects);
+        }
+
+        for eqn in &self.equations {
+            let _ = write!(&mut out, "eqn:{}(", eqn.primitive.as_str());
+            for atom in &eqn.inputs {
+                write_atom(&mut out, atom);
+                out.push(',');
+            }
+            out.push_str(")->");
+            for outvar in &eqn.outputs {
+                let _ = write!(&mut out, "v{},", outvar.0);
+            }
+            if eqn.params.is_empty() {
+                out.push_str("{}");
+            } else {
+                // The marker separates this encoding from the old unframed
+                // form. Parameters are arbitrary strings: `a=b;c=d` must not
+                // alias either two entries or a key containing delimiters.
+                out.push_str("params_v2{");
                 for (key, value) in &eqn.params {
-                    let _ = write!(&mut out, "{key}={value};");
+                    write_fingerprint_string(&mut out, key);
+                    write_fingerprint_string(&mut out, value);
                 }
                 out.push('}');
-                if !eqn.effects.is_empty() {
-                    write_effect_list(&mut out, "eqn_effects", &eqn.effects);
-                }
-                // Nested sub-jaxprs (cond branches, scan/while/switch bodies)
-                // carry the actual control-flow computation. Without folding
-                // them into the fingerprint, two programs that differ ONLY in a
-                // branch/body body collide to the same cache key — returning a
-                // stale, wrong cached result. Recurse, length-framed by count so
-                // sub-fingerprints cannot run together ambiguously.
-                if !eqn.sub_jaxprs.is_empty() {
-                    let _ = write!(&mut out, "sub[{}", eqn.sub_jaxprs.len());
-                    for sub in &eqn.sub_jaxprs {
-                        out.push(':');
-                        out.push_str(sub.canonical_fingerprint());
-                    }
-                    out.push(']');
-                }
-                out.push('|');
             }
-
-            out
-        })
+            if !eqn.effects.is_empty() {
+                write_effect_list(&mut out, "eqn_effects", &eqn.effects);
+            }
+            if !eqn.sub_jaxprs.is_empty() {
+                let _ = write!(&mut out, "sub_v2[{}:", eqn.sub_jaxprs.len());
+                for sub in &eqn.sub_jaxprs {
+                    write_fingerprint_string(&mut out, &sub.canonical_fingerprint());
+                }
+                out.push(']');
+            }
+            out.push('|');
+        }
+        out
     }
 
     pub fn validate_well_formed(&self) -> Result<(), JaxprValidationError> {
@@ -4809,11 +4855,17 @@ fn write_var_list(out: &mut String, label: &str, vars: &[VarId]) {
 }
 
 fn write_effect_list(out: &mut String, label: &str, effects: &[String]) {
-    let _ = write!(out, "{label}=[");
+    let _ = write!(out, "{label}_v2=[");
     for effect in effects {
-        let _ = write!(out, "{effect},");
+        write_fingerprint_string(out, effect);
     }
     out.push(']');
+}
+
+fn write_fingerprint_string(out: &mut String, value: &str) {
+    let _ = write!(out, "{}:", value.len());
+    out.push_str(value);
+    out.push(';');
 }
 
 fn write_atom(out: &mut String, atom: &Atom) {
@@ -6182,7 +6234,7 @@ pub fn composition_signature_for(
         );
     }
     out.push_str("|jaxpr=");
-    out.push_str(root_jaxpr.canonical_fingerprint());
+    out.push_str(&root_jaxpr.canonical_fingerprint());
     out
 }
 
@@ -7565,7 +7617,7 @@ mod tests {
                 assert!(
                     jaxpr
                         .canonical_fingerprint()
-                        .starts_with("in=[]const=[]out=[]")
+                        .starts_with("jaxpr:v2|in=[]const=[]out=[]")
                 );
                 Ok(Vec::new())
             },
@@ -7702,6 +7754,132 @@ mod tests {
                 );
                 Ok(Vec::new())
             },
+        );
+    }
+
+    #[test]
+    fn canonical_fingerprint_tracks_mutation_after_first_use() {
+        let mut program = build_program(ProgramSpec::Add2);
+        let initial = program.canonical_fingerprint();
+        let initial_hash = jaxpr_fingerprint_sha256(&program);
+        program.equations[0].primitive = Primitive::Mul;
+        let multiplied = program.canonical_fingerprint();
+        assert_ne!(initial, multiplied);
+        assert_ne!(initial_hash, jaxpr_fingerprint_sha256(&program));
+        assert_eq!(multiplied, program.clone().canonical_fingerprint());
+
+        // Header fields are public Vecs and do not go through EquationList's
+        // copy-on-write boundary. Each one must also invalidate the identity.
+        // Warm a fresh program for each case so a previous equation edit
+        // cannot mask a missing header comparison in the cache check.
+        let mut program = build_program(ProgramSpec::Add2);
+        let before = program.canonical_fingerprint();
+        program.invars.swap(0, 1);
+        assert_ne!(before, program.canonical_fingerprint());
+
+        let mut program = build_program(ProgramSpec::Add2);
+        let before = program.canonical_fingerprint();
+        program.constvars.push(VarId(99));
+        assert_ne!(before, program.canonical_fingerprint());
+
+        let mut program = build_program(ProgramSpec::Add2);
+        let before = program.canonical_fingerprint();
+        program.outvars[0] = program.invars[0];
+        assert_ne!(before, program.canonical_fingerprint());
+
+        let mut program = build_program(ProgramSpec::Add2);
+        let before = program.canonical_fingerprint();
+        program.effects.push("io".into());
+        assert_ne!(before, program.canonical_fingerprint());
+        assert_eq!(
+            program.canonical_fingerprint(),
+            program.clone().canonical_fingerprint()
+        );
+    }
+
+    #[test]
+    fn canonical_fingerprint_tracks_nested_and_iterator_mutation() {
+        let mut program = build_program(ProgramSpec::Square);
+        program.equations[0]
+            .sub_jaxprs
+            .push(build_program(ProgramSpec::Square));
+        let untouched_clone = program.clone();
+        let before = program.canonical_fingerprint();
+        let child_before = program.equations[0].sub_jaxprs[0].canonical_fingerprint();
+        for eqn in &mut program.equations {
+            eqn.sub_jaxprs[0].equations[0].primitive = Primitive::Add;
+        }
+        assert_ne!(before, program.canonical_fingerprint());
+        assert_ne!(
+            child_before,
+            program.equations[0].sub_jaxprs[0].canonical_fingerprint()
+        );
+        assert_eq!(before, untouched_clone.canonical_fingerprint());
+
+        let before = program.canonical_fingerprint();
+        program.equations[0].inputs[0] = Atom::Lit(Literal::from_f64(-0.0));
+        assert_ne!(before, program.canonical_fingerprint());
+        let before = program.canonical_fingerprint();
+        program.equations[0].effects.push("host_callback".into());
+        assert_ne!(before, program.canonical_fingerprint());
+    }
+
+    #[test]
+    fn canonical_fingerprint_frames_arbitrary_metadata() {
+        let mut embedded = build_program(ProgramSpec::Square);
+        embedded.equations[0]
+            .params
+            .insert("a".into(), "b;c=d".into());
+        let mut split = build_program(ProgramSpec::Square);
+        split.equations[0].params.insert("a".into(), "b".into());
+        split.equations[0].params.insert("c".into(), "d".into());
+        assert_ne!(
+            embedded.canonical_fingerprint(),
+            split.canonical_fingerprint()
+        );
+
+        let mut embedded_key = build_program(ProgramSpec::Square);
+        embedded_key.equations[0]
+            .params
+            .insert("a=b;c".into(), "d".into());
+        assert_ne!(
+            embedded.canonical_fingerprint(),
+            embedded_key.canonical_fingerprint()
+        );
+        assert_ne!(
+            split.canonical_fingerprint(),
+            embedded_key.canonical_fingerprint()
+        );
+
+        let mut effect = build_program(ProgramSpec::Square);
+        effect.effects = vec!["io,rng".into()];
+        let mut effects = build_program(ProgramSpec::Square);
+        effects.effects = vec!["io".into(), "rng".into()];
+        assert_ne!(
+            effect.canonical_fingerprint(),
+            effects.canonical_fingerprint()
+        );
+        effect.effects.clear();
+        effects.effects.clear();
+        effect.equations[0].effects = vec!["io,rng".into()];
+        effects.equations[0].effects = vec!["io".into(), "rng".into()];
+        assert_ne!(
+            effect.canonical_fingerprint(),
+            effects.canonical_fingerprint()
+        );
+
+        // Byte lengths, rather than character counts, frame Unicode and raw
+        // grammar delimiters exactly, including inside a nested program.
+        embedded.equations[0]
+            .params
+            .insert("λ:{}|".into(), "🦀;sub_v2[1:]".into());
+        let mut parent = build_program(ProgramSpec::Square);
+        parent.equations[0].sub_jaxprs = vec![embedded];
+        let encoded = serde_json::to_string(&parent).unwrap();
+        let decoded: Jaxpr = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parent.canonical_fingerprint(),
+            decoded.canonical_fingerprint()
         );
     }
 
@@ -12029,12 +12207,7 @@ mod mixed_precision_grad_proof_tests {
         };
         witness.argnums.push(1);
         assert!(matches!(
-            verify_step_abstract_signature(
-                0,
-                &step,
-                &[input.clone(), input],
-                &[loss],
-            ),
+            verify_step_abstract_signature(0, &step, &[input.clone(), input], &[loss],),
             Err(TransformCompositionError::InvalidStepSignature { .. }),
         ));
     }
