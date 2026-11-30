@@ -5918,25 +5918,24 @@ pub fn vjp(
                     Value::Tensor(t) => t,
                     Value::Scalar(_) => return Ok(vec![g.clone()]),
                 };
-                let axis: usize = params
-                    .get("axis")
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or(0);
-                let reverse = params.get("reverse").map(|s| s == "true").unwrap_or(false);
-                let dims: Vec<usize> = gt.shape.dims.iter().map(|&d| d as usize).collect();
-                let rank = dims.len();
-                let total = gt.elements.len();
-
-                let mut strides = vec![1usize; rank];
-                if rank > 0 {
-                    for i in (0..rank - 1).rev() {
-                        strides[i] = strides[i + 1] * dims[i + 1];
-                    }
+                if gt.shape != x_tensor.shape {
+                    return Err(AdError::EvalFailed(
+                        "cumprod cotangent shape must match its input".to_owned(),
+                    ));
                 }
-                let axis_len = dims[axis];
-                if axis_len == 0 {
+                let rank = gt.shape.rank();
+                if rank == 0 {
                     return Ok(vec![g.clone()]);
                 }
+                let axis = parse_cumulative_axis(params, rank, Primitive::Cumprod)?;
+                let reverse = params.get("reverse").map(|s| s == "true").unwrap_or(false);
+                let dims: Vec<usize> = gt.shape.dims.iter().map(|&d| d as usize).collect();
+                let total = gt.elements.len();
+                if total == 0 {
+                    return Ok(vec![g.clone()]);
+                }
+                let strides = ad_row_major_strides("cumprod VJP input", &gt.shape.dims)?;
+                let axis_len = dims[axis];
                 let axis_stride = strides[axis];
                 let outer_count = total / axis_len;
                 let g_dtype = gt.dtype;
@@ -10021,27 +10020,30 @@ fn parse_reduce_axes(
         return Ok(Some(Vec::new()));
     }
 
-    let mut axes = raw_axes
-        .split(',')
-        .map(|axis| {
-            axis.trim().parse::<usize>().map_err(|_| {
-                AdError::EvalFailed(format!(
-                    "invalid axis value for {}: {}",
-                    primitive.as_str(),
-                    axis.trim()
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for axis in &axes {
-        if *axis >= rank {
+    let mut axes = Vec::new();
+    for raw_axis in raw_axes.split(',') {
+        let axis = raw_axis.trim().parse::<i64>().map_err(|_| {
+            AdError::EvalFailed(format!(
+                "invalid axis value for {}: {}",
+                primitive.as_str(),
+                raw_axis.trim()
+            ))
+        })?;
+        let normalized = if axis < 0 { rank as i64 + axis } else { axis };
+        if normalized < 0 || normalized >= rank as i64 {
             return Err(AdError::EvalFailed(format!(
                 "axis {axis} out of bounds for rank {rank}"
             )));
         }
+        let normalized = normalized as usize;
+        if axes.contains(&normalized) {
+            return Err(AdError::EvalFailed(format!(
+                "duplicate value in axes: {axis}"
+            )));
+        }
+        axes.push(normalized);
     }
     axes.sort_unstable();
-    axes.dedup();
     Ok(Some(axes))
 }
 
@@ -10161,44 +10163,33 @@ fn reduce_prod_vjp_tensor(
         }
     };
 
+    // Exclude each factor with prefix/suffix products. Dividing the full
+    // product loses finite derivatives at zeros, underflow, and infinite inputs.
     let strides = ad_row_major_strides("reduce_prod VJP input", &tensor.shape.dims)?;
-    let mut product_nonzero = vec![1.0_f64; out_count];
-    let mut zero_counts = vec![0_usize; out_count];
+    let mut products = vec![1.0_f64; out_count];
+    let mut prefixes = Vec::with_capacity(tensor.elements.len());
+    let mut values = Vec::with_capacity(tensor.elements.len());
     let mut element_buckets = Vec::with_capacity(tensor.elements.len());
-
     for (flat_idx, literal) in tensor.elements.iter().enumerate() {
         let value = literal
             .as_f64()
             .ok_or_else(|| AdError::EvalFailed("reduce_prod input must be numeric".to_owned()))?;
         let multi = ad_flat_to_multi(flat_idx, &strides);
         let out_idx = ad_multi_to_kept_flat("reduce_prod VJP", &multi, &kept_axes, &out_dims)?;
+        prefixes.push(products[out_idx]);
+        values.push(value);
         element_buckets.push(out_idx);
-        if value.abs() < f64::EPSILON {
-            zero_counts[out_idx] += 1;
-        } else {
-            product_nonzero[out_idx] *= value;
-        }
+        products[out_idx] *= value;
     }
 
-    let elements = tensor
-        .elements
-        .iter()
-        .zip(element_buckets)
-        .map(|(literal, out_idx)| {
-            let value = literal.as_f64().ok_or_else(|| {
-                AdError::EvalFailed("reduce_prod input must be numeric".to_owned())
-            })?;
-            let cotangent = match zero_counts[out_idx] {
-                0 => upstream[out_idx] * product_nonzero[out_idx] / value,
-                1 if value.abs() < f64::EPSILON => upstream[out_idx] * product_nonzero[out_idx],
-                _ => 0.0,
-            };
-            Ok(literal_from_f64_for_dtype(tensor.dtype, cotangent))
-        })
-        .collect::<Result<Vec<_>, AdError>>()?;
-
-    // Rebuild at the input's dtype so a grad through reduce_prod on an
-    // F32/BF16/F16 array does not silently widen to F64 in the AD chain.
+    let mut suffixes = vec![1.0_f64; out_count];
+    let mut elements = vec![literal_from_f64_for_dtype(tensor.dtype, 0.0); values.len()];
+    for index in (0..values.len()).rev() {
+        let bucket = element_buckets[index];
+        let cotangent = upstream[bucket] * prefixes[index] * suffixes[bucket];
+        elements[index] = literal_from_f64_for_dtype(tensor.dtype, cotangent);
+        suffixes[bucket] *= values[index];
+    }
     Ok(Value::Tensor(
         TensorValue::new(tensor.dtype, tensor.shape.clone(), elements)
             .map_err(|err| AdError::EvalFailed(err.to_string()))?,
@@ -10251,12 +10242,8 @@ fn reduce_prod_jvp_tensor(
         Some(axes) => axes,
         None => (0..rank).collect(),
     };
-    let mut reduced_axis = vec![false; rank];
-    for axis in &reduce_axes {
-        reduced_axis[*axis] = true;
-    }
     let kept_axes = (0..rank)
-        .filter(|axis| !reduced_axis[*axis])
+        .filter(|axis| !reduce_axes.contains(axis))
         .collect::<Vec<_>>();
     let out_dims = kept_axes
         .iter()
@@ -10269,10 +10256,9 @@ fn reduce_prod_jvp_tensor(
     };
 
     let strides = ad_row_major_strides("reduce_prod JVP input", &primal.shape.dims)?;
-    let mut product_nonzero = vec![1.0_f64; out_count];
-    let mut zero_counts = vec![0_usize; out_count];
-    let mut element_terms = Vec::with_capacity(primal.elements.len());
-
+    let mut products = vec![1.0_f64; out_count];
+    let mut output = vec![0.0_f64; out_count];
+    let mut initialized = vec![false; out_count];
     for (flat_idx, (primal_literal, tangent_literal)) in primal
         .elements
         .iter()
@@ -10287,21 +10273,17 @@ fn reduce_prod_jvp_tensor(
             .ok_or_else(|| AdError::EvalFailed("reduce_prod tangent must be numeric".to_owned()))?;
         let multi = ad_flat_to_multi(flat_idx, &strides);
         let out_idx = ad_multi_to_kept_flat("reduce_prod JVP", &multi, &kept_axes, &out_dims)?;
-        element_terms.push((out_idx, primal_value, tangent_value));
-        if primal_value.abs() < f64::EPSILON {
-            zero_counts[out_idx] += 1;
+        // d(p*x) = dp*x + p*dx is polynomial even at zero. Initialize
+        // from the first factor so an artificial 0*Inf cannot taint it.
+        if initialized[out_idx] {
+            output[out_idx] =
+                output[out_idx] * primal_value + products[out_idx] * tangent_value;
+            products[out_idx] *= primal_value;
         } else {
-            product_nonzero[out_idx] *= primal_value;
+            output[out_idx] = tangent_value;
+            products[out_idx] = primal_value;
+            initialized[out_idx] = true;
         }
-    }
-
-    let mut output = vec![0.0_f64; out_count];
-    for (out_idx, primal_value, tangent_value) in element_terms {
-        output[out_idx] += match zero_counts[out_idx] {
-            0 => tangent_value * product_nonzero[out_idx] / primal_value,
-            1 if primal_value.abs() < f64::EPSILON => tangent_value * product_nonzero[out_idx],
-            _ => 0.0,
-        };
     }
 
     if out_dims.is_empty() {
@@ -10310,11 +10292,9 @@ fn reduce_prod_jvp_tensor(
             output[0],
         )));
     }
-
-    // Preserve the primal dtype rather than widening to F64.
     let elements = output
         .into_iter()
-        .map(|v| literal_from_f64_for_dtype(primal.dtype, v))
+        .map(|value| literal_from_f64_for_dtype(primal.dtype, value))
         .collect();
     Ok(Value::Tensor(
         TensorValue::new(primal.dtype, Shape { dims: out_dims }, elements)
@@ -10411,10 +10391,10 @@ fn parse_cumulative_axis(
     rank: usize,
     primitive: Primitive,
 ) -> Result<usize, AdError> {
-    let axis = params
+    let raw_axis = params
         .get("axis")
         .map(|raw| {
-            raw.trim().parse::<usize>().map_err(|_| {
+            raw.trim().parse::<i64>().map_err(|_| {
                 AdError::EvalFailed(format!(
                     "invalid axis value for {}: {}",
                     primitive.as_str(),
@@ -10424,12 +10404,17 @@ fn parse_cumulative_axis(
         })
         .transpose()?
         .unwrap_or(0);
-    if axis >= rank {
+    let axis = if raw_axis < 0 {
+        raw_axis + rank as i64
+    } else {
+        raw_axis
+    };
+    if axis < 0 || axis >= rank as i64 {
         return Err(AdError::EvalFailed(format!(
-            "axis {axis} out of bounds for rank {rank}"
+            "axis {raw_axis} out of bounds for rank {rank}"
         )));
     }
-    Ok(axis)
+    Ok(axis as usize)
 }
 
 /// Encode an accumulated f64 gradient back at a real input dtype, mirroring the
@@ -13659,6 +13644,84 @@ impl SymbolicJaxprBuilder {
         self.emit_binary(Primitive::Add, Atom::Var(a), Atom::Var(b))
     }
 
+
+    fn emit_unit_slices(&mut self, input: Atom, axis: usize, length: u32) -> Vec<Atom> {
+        if length == 1 {
+            return vec![input];
+        }
+        let outputs: SmallVec<[VarId; 2]> = (0..length).map(|_| self.fresh_var()).collect();
+        self.equations.push(Equation {
+            primitive: Primitive::Split,
+            inputs: smallvec::smallvec![input],
+            outputs: outputs.clone(),
+            params: BTreeMap::from([
+                ("axis".to_owned(), axis.to_string()),
+                (
+                    "sizes".to_owned(),
+                    std::iter::repeat_n("1", length as usize)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ]),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        });
+        outputs.into_iter().map(Atom::Var).collect()
+    }
+
+    fn emit_inline(&mut self, program: &Jaxpr, inputs: &[Atom]) -> Result<Vec<VarId>, AdError> {
+        if inputs.len() != program.invars.len() || !program.constvars.is_empty() {
+            return Err(AdError::InputArity {
+                expected: program.invars.len(),
+                actual: inputs.len(),
+            });
+        }
+        let mut bindings: BTreeMap<_, _> = program
+            .invars
+            .iter()
+            .copied()
+            .zip(inputs.iter().cloned())
+            .collect();
+        for equation in &program.equations {
+            // Product polynomials and their derivatives use local primitives
+            // only; never copy a nested program without rebinding its captures.
+            if !equation.sub_jaxprs.is_empty() || !equation.effects.is_empty() {
+                return Err(AdError::UnsupportedPrimitive(equation.primitive));
+            }
+            let mut inlined = equation.clone();
+            inlined.inputs = equation
+                .inputs
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Var(var) => bindings
+                        .get(var)
+                        .cloned()
+                        .ok_or(AdError::MissingVariable(*var)),
+                    Atom::Lit(_) => Ok(atom.clone()),
+                })
+                .collect::<Result<_, _>>()?;
+            inlined.outputs = equation
+                .outputs
+                .iter()
+                .map(|&old| {
+                    let fresh = self.fresh_var();
+                    bindings.insert(old, Atom::Var(fresh));
+                    fresh
+                })
+                .collect();
+            self.equations.push(inlined);
+        }
+        program
+            .outvars
+            .iter()
+            .map(|var| match bindings.get(var) {
+                Some(Atom::Var(bound)) => Ok(*bound),
+                Some(atom @ Atom::Lit(_)) => Ok(self.emit_unary(Primitive::Copy, atom.clone())),
+                None => Err(AdError::MissingVariable(*var)),
+            })
+            .collect()
+    }
+
     fn emit_unbroadcast_to(
         &mut self,
         cotangent: VarId,
@@ -13812,6 +13875,166 @@ impl SymbolicJaxprBuilder {
         exp_params.insert("axis".to_owned(), "-1".to_owned());
         self.emit_unary_params(Primitive::ExpandDims, Atom::Var(sum_ones), exp_params)
     }
+}
+
+fn is_symbolic_product(equation: &Equation) -> bool {
+    match equation.primitive {
+        Primitive::ReduceProd | Primitive::Cumprod => true,
+        Primitive::AssociativeScan => matches!(
+            equation
+                .params
+                .get("body_op")
+                .or_else(|| equation.params.get("mode"))
+                .map(String::as_str)
+                .unwrap_or("add"),
+            "mul" | "prod"
+        ),
+        Primitive::Scan => {
+            equation.sub_jaxprs.is_empty()
+                && equation.params.get("body_op").is_some_and(|op| op == "mul")
+        }
+        _ => false,
+    }
+}
+
+fn symbolic_product_avals(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<AbstractValue>, AdError> {
+    let avals = var_avals.ok_or_else(|| {
+        AdError::EvalFailed(format!(
+            "symbolic {} derivatives require input shapes; use an AD builder with_avals",
+            equation.primitive.as_str()
+        ))
+    })?;
+    equation
+        .inputs
+        .iter()
+        .map(|atom| symbolic_atom_aval(atom, avals))
+        .collect()
+}
+
+/// A product is a polynomial, including at zero. Lower its local derivative
+/// through multiplication chains instead of the singular `output / input`
+/// identity. Split preserves each axis as a singleton, making its transpose a
+/// Concatenate and leaving the generated gradient differentiable at every order.
+///
+/// This does not replace the original primal evaluator. The derivative IR uses
+/// O(axis length) equations for cumulative products and O(sum of reduced axis
+/// lengths) for reductions, with no pairwise-product matrix or zero-count branch.
+fn symbolic_product_polynomial(
+    equation: &Equation,
+    avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    let expected = if equation.primitive == Primitive::Scan {
+        2
+    } else {
+        1
+    };
+    if avals.len() != expected || equation.outputs.len() != 1 {
+        return Err(AdError::UnsupportedPrimitive(equation.primitive));
+    }
+    let invars: Vec<_> = (0..expected as u32).map(VarId).collect();
+    let mut builder = SymbolicJaxprBuilder::new(expected as u32);
+    let input = Atom::Var(invars[0]);
+    let output = match equation.primitive {
+        Primitive::ReduceProd => {
+            let mut dims = avals[0].shape.dims.clone();
+            let axes = parse_reduce_axes(&equation.params, dims.len(), Primitive::ReduceProd)?
+                .unwrap_or_else(|| (0..dims.len()).collect());
+            if dims.contains(&0) {
+                let reduced = builder.emit_unary_params(
+                    Primitive::ReduceSum,
+                    input,
+                    equation.params.clone(),
+                );
+                Atom::Var(builder.emit_ones_like(Atom::Var(reduced)))
+            } else {
+                let mut current = input;
+                // Descending axes retain their original indices as dimensions
+                // disappear, avoiding a flattened product-size IR expansion.
+                for &axis in axes.iter().rev() {
+                    let mut slices = builder
+                        .emit_unit_slices(current, axis, dims[axis])
+                        .into_iter();
+                    let mut product = slices.next().ok_or_else(|| {
+                        AdError::EvalFailed("empty product axis without empty shape".to_owned())
+                    })?;
+                    for slice in slices {
+                        product = Atom::Var(builder.emit_binary(Primitive::Mul, product, slice));
+                    }
+                    current = Atom::Var(builder.emit_unary_params(
+                        Primitive::Squeeze,
+                        product,
+                        BTreeMap::from([("dimensions".to_owned(), axis.to_string())]),
+                    ));
+                    dims.remove(axis);
+                }
+                current
+            }
+        }
+        Primitive::Cumprod | Primitive::AssociativeScan => {
+            let dims = &avals[0].shape.dims;
+            if dims.is_empty() || dims.contains(&0) {
+                input
+            } else {
+                let axis = parse_cumulative_axis(&equation.params, dims.len(), equation.primitive)?;
+                let slices = builder.emit_unit_slices(input, axis, dims[axis]);
+                let reverse = equation.params.get("reverse").is_some_and(|s| s == "true");
+                let mut products = vec![Atom::Lit(Literal::Bool(false)); slices.len()];
+                let mut product = None;
+                for step in 0..slices.len() {
+                    let index = if reverse { slices.len() - 1 - step } else { step };
+                    let next = match product {
+                        Some(previous) => Atom::Var(builder.emit_binary(
+                            Primitive::Mul,
+                            previous,
+                            slices[index].clone(),
+                        )),
+                        None => slices[index].clone(),
+                    };
+                    products[index] = next.clone();
+                    product = Some(next);
+                }
+                Atom::Var(builder.emit(
+                    Primitive::Concatenate,
+                    SmallVec::from_vec(products),
+                    BTreeMap::from([("dimension".to_owned(), axis.to_string())]),
+                ))
+            }
+        }
+        Primitive::Scan => {
+            let xs = Atom::Var(invars[1]);
+            let dims = &avals[1].shape.dims;
+            if dims.is_empty() {
+                Atom::Var(builder.emit_binary(Primitive::Mul, input, xs))
+            } else if dims[0] == 0 {
+                input
+            } else {
+                let mut slices = builder.emit_unit_slices(xs, 0, dims[0]);
+                if equation.params.get("reverse").is_some_and(|s| s == "true") {
+                    slices.reverse();
+                }
+                let mut product = input;
+                for slice in slices {
+                    let element = builder.emit_unary_params(
+                        Primitive::Squeeze,
+                        slice,
+                        BTreeMap::from([("dimensions".to_owned(), "0".to_owned())]),
+                    );
+                    product = Atom::Var(builder.emit_binary(
+                        Primitive::Mul,
+                        product,
+                        Atom::Var(element),
+                    ));
+                }
+                product
+            }
+        }
+        _ => return Err(AdError::UnsupportedPrimitive(equation.primitive)),
+    };
+    let outvar = builder.emit_unary(Primitive::Copy, output);
+    Ok(Jaxpr::new(invars, Vec::new(), vec![outvar], builder.equations))
 }
 
 fn max_var_id_in_jaxpr(jaxpr: &Jaxpr) -> u32 {
@@ -13986,6 +14209,15 @@ fn emit_symbolic_jvp_equation(
     let params = &eqn.params;
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
+
+    if is_symbolic_product(eqn) {
+        let inputs = symbolic_product_avals(eqn, var_avals)?;
+        let polynomial = symbolic_product_polynomial(eqn, &inputs)?;
+        let derivative = build_jvp_jaxpr_with_avals(&polynomial, &inputs)?;
+        let bindings: Vec<_> = p_in.iter().chain(&t_in).cloned().collect();
+        let outputs = builder.emit_inline(&derivative, &bindings)?;
+        return Ok(outputs[1..].to_vec());
+    }
 
     if !eqn.sub_jaxprs.is_empty()
         && ((eqn.primitive == Primitive::Cond && eqn.sub_jaxprs.len() == 2)
@@ -14464,21 +14696,11 @@ fn emit_symbolic_jvp_equation(
             let op = params
                 .get("body_op")
                 .or_else(|| params.get("mode"))
-                .or_else(|| params.get("fn"))
                 .map(|s| s.as_str())
                 .unwrap_or("add");
             match op {
                 "add" | "sum" => {
                     builder.emit_unary_params(Primitive::AssociativeScan, t(0), params.clone())
-                }
-                "mul" | "prod" => {
-                    let dx_over_x = builder.emit_binary(Primitive::Div, t(0), p(0));
-                    let cs = builder.emit_unary_params(
-                        Primitive::Cumsum,
-                        Atom::Var(dx_over_x),
-                        params.clone(),
-                    );
-                    builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), Atom::Var(cs))
                 }
                 _ => return Err(AdError::UnsupportedPrimitive(Primitive::AssociativeScan)),
             }
@@ -14496,17 +14718,6 @@ fn emit_symbolic_jvp_equation(
                 "sub" => {
                     let sum_dxs = builder.emit_unary(Primitive::ReduceSum, t(1));
                     builder.emit_binary(Primitive::Sub, t(0), Atom::Var(sum_dxs))
-                }
-                "mul" => {
-                    let dx_over_x = builder.emit_binary(Primitive::Div, t(1), p(1));
-                    let sum_ratio = builder.emit_unary(Primitive::ReduceSum, Atom::Var(dx_over_x));
-                    let dc_over_c = builder.emit_binary(Primitive::Div, t(0), p(0));
-                    let tot_ratio = builder.emit_binary(
-                        Primitive::Add,
-                        Atom::Var(dc_over_c),
-                        Atom::Var(sum_ratio),
-                    );
-                    builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), Atom::Var(tot_ratio))
                 }
                 _ => return Err(AdError::UnsupportedPrimitive(Primitive::Scan)),
             }
@@ -14566,18 +14777,6 @@ fn emit_symbolic_jvp_equation(
                 inputs.push(da.clone());
             }
             builder.emit(Primitive::Scatter, inputs, params.clone())
-        }
-        Primitive::Cumprod => {
-            let dx_over_x = builder.emit_binary(Primitive::Div, t(0), p(0));
-            let cs =
-                builder.emit_unary_params(Primitive::Cumsum, Atom::Var(dx_over_x), params.clone());
-            builder.emit_binary(Primitive::Mul, Atom::Var(p_out[0]), Atom::Var(cs))
-        }
-        Primitive::ReduceProd => {
-            let y_bcast = builder.emit_broadcast_reduced_to(Atom::Var(p_out[0]), p(0), params);
-            let y_dx = builder.emit_binary(Primitive::Mul, Atom::Var(y_bcast), t(0));
-            let ratio = builder.emit_binary(Primitive::Div, Atom::Var(y_dx), p(0));
-            builder.emit_unary_params(Primitive::ReduceSum, Atom::Var(ratio), params.clone())
         }
         Primitive::ReduceMax | Primitive::ReduceMin => {
             let y_bcast = builder.emit_broadcast_reduced_to(Atom::Var(p_out[0]), p(0), params);
@@ -14946,6 +15145,31 @@ fn emit_symbolic_vjp_outputs(
             expected_at_least: p_out.len(),
             actual: output_cotangents.len(),
         });
+    }
+
+    if is_symbolic_product(eqn) {
+        let argnums: Vec<_> = need_input
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &needed)| needed.then_some(index))
+            .collect();
+        let mut result = vec![None; p_in.len()];
+        let Some(cotangent) = output_cotangents.first().copied().flatten() else {
+            return Ok(result);
+        };
+        if argnums.is_empty() {
+            return Ok(result);
+        }
+        let inputs = symbolic_product_avals(eqn, var_avals)?;
+        let polynomial = symbolic_product_polynomial(eqn, &inputs)?;
+        let derivative = build_vjp_jaxpr_with_avals(&polynomial, &argnums, &inputs)?;
+        let mut bindings = p_in.to_vec();
+        bindings.push(Atom::Var(cotangent));
+        let outputs = builder.emit_inline(&derivative, &bindings)?;
+        for (index, output) in argnums.into_iter().zip(outputs) {
+            result[index] = Some(output);
+        }
+        return Ok(result);
     }
 
     if !eqn.sub_jaxprs.is_empty()
@@ -15567,12 +15791,6 @@ fn emit_symbolic_vjp_equation(
                 builder.emit_broadcast_reduced_to(g(), p(0), params)
             })])
         }
-        Primitive::ReduceProd => Ok(vec![need_input[0].then(|| {
-            let y_bcast = builder.emit_broadcast_reduced_to(Atom::Var(p_out[0]), p(0), params);
-            let g_bcast = builder.emit_broadcast_reduced_to(g(), p(0), params);
-            let gy = builder.emit_binary(Primitive::Mul, Atom::Var(g_bcast), Atom::Var(y_bcast));
-            builder.emit_binary(Primitive::Div, Atom::Var(gy), p(0))
-        })]),
         Primitive::ReduceMax | Primitive::ReduceMin => Ok(vec![need_input[0].then(|| {
             let y_bcast = builder.emit_broadcast_reduced_to(Atom::Var(p_out[0]), p(0), params);
             let g_bcast = builder.emit_broadcast_reduced_to(g(), p(0), params);
@@ -15633,22 +15851,12 @@ fn emit_symbolic_vjp_equation(
             builder.emit_unary_params(Primitive::Squeeze, g(), sq_params)
         })]),
         Primitive::Squeeze => Ok(vec![need_input[0].then(|| {
-            let mut current = g();
-            if let Some(dims_str) = params.get("dimensions") {
-                let mut dims: Vec<usize> = dims_str
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<usize>().ok())
-                    .collect();
-                dims.sort_unstable();
-                for axis in dims {
-                    let mut exp_params = BTreeMap::new();
-                    exp_params.insert("axis".to_owned(), axis.to_string());
-                    let exp = builder.emit_unary_params(Primitive::ExpandDims, current, exp_params);
-                    current = Atom::Var(exp);
-                }
-            }
-            let z = builder.emit_zeros_like(p(0));
-            builder.emit_binary(Primitive::Add, current, Atom::Var(z))
+            builder.emit_binary_params(
+                Primitive::Reshape,
+                g(),
+                p(0),
+                BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+            )
         })]),
         Primitive::Reshape => {
             let mut result = vec![None; p_in.len()];
@@ -15684,7 +15892,6 @@ fn emit_symbolic_vjp_equation(
             let op = params
                 .get("body_op")
                 .or_else(|| params.get("mode"))
-                .or_else(|| params.get("fn"))
                 .map(|s| s.as_str())
                 .unwrap_or("add");
             let mut rev_params = params.clone();
@@ -15700,12 +15907,6 @@ fn emit_symbolic_vjp_equation(
             match op {
                 "add" | "sum" => Ok(vec![need_input[0].then(|| {
                     builder.emit_unary_params(Primitive::AssociativeScan, g(), rev_params)
-                })]),
-                "mul" | "prod" => Ok(vec![need_input[0].then(|| {
-                    let gy = builder.emit_binary(Primitive::Mul, g(), Atom::Var(p_out[0]));
-                    let rev_cs =
-                        builder.emit_unary_params(Primitive::Cumsum, Atom::Var(gy), rev_params);
-                    builder.emit_binary(Primitive::Div, Atom::Var(rev_cs), p(0))
                 })]),
                 _ => Err(AdError::UnsupportedPrimitive(Primitive::AssociativeScan)),
             }
@@ -15735,20 +15936,6 @@ fn emit_symbolic_vjp_equation(
                         let bcast =
                             builder.emit_binary(Primitive::Add, Atom::Var(g_exp), Atom::Var(z_xs));
                         builder.emit_unary(Primitive::Neg, Atom::Var(bcast))
-                    });
-                    Ok(vec![g0, g1])
-                }
-                "mul" => {
-                    let gy = builder.emit_binary(Primitive::Mul, g(), Atom::Var(p_out[0]));
-                    let g0 = need_input[0]
-                        .then(|| builder.emit_binary(Primitive::Div, Atom::Var(gy), p(0)));
-                    let g1 = need_input[1].then(|| {
-                        let gy_exp =
-                            builder.emit_unary_params(Primitive::ExpandDims, Atom::Var(gy), ax0);
-                        let z_xs = builder.emit_zeros_like(p(1));
-                        let bcast =
-                            builder.emit_binary(Primitive::Add, Atom::Var(gy_exp), Atom::Var(z_xs));
-                        builder.emit_binary(Primitive::Div, Atom::Var(bcast), p(1))
                     });
                     Ok(vec![g0, g1])
                 }
@@ -15926,21 +16113,6 @@ fn emit_symbolic_vjp_equation(
                 },
             );
             builder.emit_unary_params(Primitive::Cumsum, g(), rev_params)
-        })]),
-        Primitive::Cumprod => Ok(vec![need_input[0].then(|| {
-            let mut rev_params = params.clone();
-            let was_rev = params.get("reverse").is_some_and(|s| s == "true");
-            rev_params.insert(
-                "reverse".to_owned(),
-                if was_rev {
-                    "false".to_owned()
-                } else {
-                    "true".to_owned()
-                },
-            );
-            let gy = builder.emit_binary(Primitive::Mul, g(), Atom::Var(p_out[0]));
-            let rev_cs = builder.emit_unary_params(Primitive::Cumsum, Atom::Var(gy), rev_params);
-            builder.emit_binary(Primitive::Div, Atom::Var(rev_cs), p(0))
         })]),
         Primitive::Complex => {
             let g0 = need_input[0].then(|| builder.emit_unary(Primitive::Real, g()));
@@ -16455,6 +16627,10 @@ pub fn build_vjp_jaxpr_with_dtypes(
 /// Performs forward activity analysis, reverse usefulness analysis, and dead-code
 /// elimination so inactive branches (e.g., `exp(y)` when differentiating `sin(x) + exp(y)`
 /// w.r.t. `x`) are completely pruned from the returned `Jaxpr`.
+///
+/// Product reductions and scans require the shape-aware builder
+/// [`build_grad_jaxpr_with_avals`]; the untyped builder rejects these derivatives
+/// rather than emitting the singular `output / input` identity.
 pub fn build_grad_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdError> {
     build_grad_jaxpr_internal(jaxpr, argnums, false, &BTreeMap::new(), None)
 }
@@ -16688,7 +16864,33 @@ fn alpha_rename_jaxpr_body(
 /// If `K = argnums.len()`, the returned `Jaxpr` has `jaxpr.invars` as inputs and
 /// `K * K` `outvars` in row-major order `[d^2 f / (dx_{argnums[i]} dx_{argnums[j]})]`.
 pub fn build_hessian_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdError> {
-    let grad_ir = build_grad_jaxpr(jaxpr, argnums)?;
+    build_hessian_jaxpr_internal(jaxpr, argnums, None)
+}
+
+/// Build a symbolic Hessian using known primal shapes and dtypes.
+///
+/// As in [`build_hessian_jaxpr`], the output and differentiated inputs must be
+/// scalars. Intermediate arrays, broadcasting, and product reductions are
+/// differentiated with their shapes available in both reverse passes. The
+/// returned `K * K` scalar outputs follow the same row-major `argnums` order.
+pub fn build_hessian_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    build_hessian_jaxpr_internal(jaxpr, argnums, Some(input_avals))
+}
+
+fn build_hessian_jaxpr_internal(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: Option<&[AbstractValue]>,
+) -> Result<Jaxpr, AdError> {
+    let build_gradient = |program: &Jaxpr| match input_avals {
+        Some(avals) => build_grad_jaxpr_with_avals(program, argnums, avals),
+        None => build_grad_jaxpr(program, argnums),
+    };
+    let grad_ir = build_gradient(jaxpr)?;
     let mut next_var = max_var_id_in_jaxpr(&grad_ir) + 1;
     let mut builder = SymbolicJaxprBuilder::new(next_var);
     let mut raw_outvars = Vec::with_capacity(argnums.len() * argnums.len());
@@ -16701,7 +16903,7 @@ pub fn build_hessian_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, Ad
             vec![grad_outvar],
             row_eqns,
         );
-        let row_hess = build_grad_jaxpr(&row_grad_jaxpr, argnums)?;
+        let row_hess = build_gradient(&row_grad_jaxpr)?;
         next_var = next_var.max(max_var_id_in_jaxpr(&row_hess) + 1);
         let mut var_map: std::collections::BTreeMap<VarId, VarId> =
             std::collections::BTreeMap::new();
@@ -35989,8 +36191,14 @@ mod tests {
                 effects: vec![],
             }],
         );
-        let jvp_rprod = super::jvp_to_jaxpr(&f_rprod).expect("jvp_to_jaxpr ReduceProd");
-        let hvp_rprod = super::hvp_to_jaxpr(&f_rprod).expect("hvp_to_jaxpr ReduceProd");
+        let product_avals = vec![fj_core::AbstractValue {
+            dtype: DType::F64,
+            shape: Shape { dims: vec![3] },
+        }];
+        let jvp_rprod = super::build_jvp_jaxpr_with_avals(&f_rprod, &product_avals)
+            .expect("shape-aware JVP ReduceProd");
+        let hvp_rprod = super::build_hvp_jaxpr_with_avals(&f_rprod, &[0], &product_avals)
+            .expect("shape-aware HVP ReduceProd");
         jvp_rprod
             .validate_well_formed()
             .expect("jvp_rprod well-formed");
@@ -36146,8 +36354,14 @@ mod tests {
         // f(x1, x2, x3) = x1 + x1*x2 + x1*x2*x3
         // At [2, 3, 4]: y = [2, 6, 24], sum = 32
         // df/dx1 = 1 + 3 + 12 = 16; df/dx2 = 2 + 8 = 10; df/dx3 = 6
-        let g_cp = super::grad_to_jaxpr(&f_cumprod).expect("grad_to_jaxpr Cumprod");
-        let hvp_cp = super::hvp_to_jaxpr(&f_cumprod).expect("hvp_to_jaxpr Cumprod");
+        let product_avals = vec![fj_core::AbstractValue {
+            dtype: DType::F64,
+            shape: Shape { dims: vec![3] },
+        }];
+        let g_cp = super::build_grad_jaxpr_with_avals(&f_cumprod, &[0], &product_avals)
+            .expect("shape-aware grad Cumprod");
+        let hvp_cp = super::build_hvp_jaxpr_with_avals(&f_cumprod, &[0], &product_avals)
+            .expect("shape-aware HVP Cumprod");
         let x3 = Value::vector_f64(&[2.0, 3.0, 4.0]).unwrap();
         let dx3 = Value::vector_f64(&[1.0, 0.0, 0.0]).unwrap();
         let gcp_out = fj_interpreters::eval_jaxpr(&g_cp, std::slice::from_ref(&x3))
@@ -36288,10 +36502,12 @@ mod tests {
                 effects: vec![],
             }],
         );
-        let g_scan = super::build_grad_jaxpr(&f_scan, &[0, 1]).expect("grad Scan");
-        g_scan.validate_well_formed().expect("g_scan well-formed");
         let init_c = Value::scalar_f64(2.0);
         let xs = Value::vector_f64(&[3.0, 4.0, 5.0]).unwrap();
+        let scan_avals = super::symbolic_input_avals(&[init_c.clone(), xs.clone()]);
+        let g_scan = super::build_grad_jaxpr_with_avals(&f_scan, &[0, 1], &scan_avals)
+            .expect("shape-aware grad Scan");
+        g_scan.validate_well_formed().expect("g_scan well-formed");
         let gs = fj_interpreters::eval_jaxpr(&g_scan, &[init_c, xs]).expect("eval g_scan");
         // y = 2 * 3 * 4 * 5 = 120 => dy/dc = 60, dy/dxs = [40, 30, 24]
         assert!((gs[0].as_f64_scalar().unwrap() - 60.0).abs() < 1e-12);
@@ -36327,8 +36543,10 @@ mod tests {
                 },
             ],
         );
-        let g_ascan = super::grad_to_jaxpr(&f_ascan).expect("grad AssociativeScan");
         let x3 = Value::vector_f64(&[2.0, 3.0, 4.0]).unwrap();
+        let ascan_avals = super::symbolic_input_avals(std::slice::from_ref(&x3));
+        let g_ascan = super::build_grad_jaxpr_with_avals(&f_ascan, &[0], &ascan_avals)
+            .expect("shape-aware grad AssociativeScan");
         let gas_out = fj_interpreters::eval_jaxpr(&g_ascan, std::slice::from_ref(&x3))
             .expect("eval g_ascan")[0]
             .as_tensor()

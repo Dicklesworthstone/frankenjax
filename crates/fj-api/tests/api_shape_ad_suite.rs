@@ -520,3 +520,418 @@ fn shape_aware_conditional_pullback_reduces_captured_scalar_cotangents() {
         );
     }
 }
+
+fn product_program(
+    primitive: Primitive,
+    params: &[(&str, &str)],
+    reduce_result: bool,
+) -> Jaxpr {
+    let input_count = if primitive == Primitive::Scan { 2 } else { 1 };
+    let mut product = equation(
+        primitive,
+        &(0..input_count).collect::<Vec<_>>(),
+        input_count,
+    );
+    product.params = params
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    let mut equations = vec![product];
+    let output = if reduce_result {
+        equations.push(equation(
+            Primitive::ReduceSum,
+            &[input_count],
+            input_count + 1,
+        ));
+        input_count + 1
+    } else {
+        input_count
+    };
+    Jaxpr::new(
+        (0..input_count).map(VarId).collect(),
+        vec![],
+        vec![VarId(output)],
+        equations,
+    )
+}
+
+fn product_scalar(dtype: DType, value: f64) -> Value {
+    Value::Scalar(match dtype {
+        DType::F32 => Literal::from_f32(value as f32),
+        DType::F64 => Literal::from_f64(value),
+        _ => panic!("floating product scalar required"),
+    })
+}
+
+// Independent polynomial oracle: differentiate each monomial by omitting its
+// selected factors. No finite differences or full-product division are used.
+fn product_oracle(
+    values: &[f64],
+    direction: &[f64],
+    monomials: &[Vec<usize>],
+) -> (f64, Vec<f64>, Vec<f64>) {
+    let mut value = 0.0;
+    let mut gradient = vec![0.0; values.len()];
+    let mut hvp = vec![0.0; values.len()];
+    for monomial in monomials {
+        value += monomial.iter().map(|&index| values[index]).product::<f64>();
+        for &i in monomial {
+            gradient[i] += monomial
+                .iter()
+                .filter(|&&index| index != i)
+                .map(|&index| values[index])
+                .product::<f64>();
+            for &j in monomial {
+                if i != j {
+                    hvp[i] += direction[j]
+                        * monomial
+                            .iter()
+                            .filter(|&&index| index != i && index != j)
+                            .map(|&index| values[index])
+                            .product::<f64>();
+                }
+            }
+        }
+    }
+    (value, gradient, hvp)
+}
+
+#[test]
+fn symbolic_product_grad_jvp_and_hvp_are_exact_at_one_or_many_zeros() {
+    let loss = product_program(Primitive::ReduceProd, &[], false);
+    for dtype in [DType::F32, DType::F64] {
+        for values in [
+            [0.0, 2.0, 3.0],
+            [0.0, 0.0, 3.0],
+            [0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0],
+        ] {
+            let direction = [1.0, 2.0, 3.0];
+            let (value, expected_grad, expected_hvp) =
+                product_oracle(&values, &direction, &[vec![0, 1, 2]]);
+            let args = vec![tensor(dtype, &[3], &values)];
+            let avals = input_avals(&args);
+            let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let outputs = jit(gradient).call(args.clone()).unwrap();
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_values(&outputs[0], &expected_grad);
+            assert_values(&grad(loss.clone()).call(args.clone()).unwrap()[0], &expected_grad);
+
+            let mut seeded = args.clone();
+            seeded.push(tensor(dtype, &[3], &direction));
+            let jvp = fj_api::build_jvp_jaxpr_with_avals(&loss, &avals).unwrap();
+            let tangent = jit(jvp).call(seeded.clone()).unwrap();
+            assert_values(&tangent[0], &[value]);
+            assert_values(
+                &tangent[1],
+                &[expected_grad.iter().zip(direction).map(|(g, d)| g * d).sum()],
+            );
+            assert_eq!(tangent[1].dtype(), dtype);
+
+            let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let curvature = jit(hvp).call(seeded).unwrap();
+            assert_eq!(curvature[0].dtype(), dtype);
+            assert_values(&curvature[0], &expected_hvp);
+        }
+    }
+
+    // Masking zero factors can make first derivatives look right while losing
+    // mixed higher derivatives. The cubic's third derivative still survives.
+    let third = compose(
+        loss,
+        vec![Transform::Grad, Transform::Grad, Transform::Grad],
+    )
+    .with_finite_diff_grad_fallback(false)
+    .call_with_evidence(vec![Value::vector_f64(&[0.0, 0.0, 0.0]).unwrap()])
+    .unwrap();
+    assert_values(&third.outputs[0], &[2.0, 2.0, 2.0]);
+    third.composition_proof.verify().unwrap();
+}
+
+#[test]
+fn symbolic_cumulative_products_preserve_axes_direction_and_zero_curvature() {
+    let values = [2.0, 0.0, 3.0, 0.0, 0.0, 4.0];
+    let direction = [1.0, 2.0, -1.0, 3.0, -2.0, 1.0];
+    for primitive in [Primitive::Cumprod, Primitive::AssociativeScan] {
+        for reverse in [false, true] {
+            let params = [
+                ("axis", "1"),
+                ("reverse", if reverse { "true" } else { "false" }),
+                ("body_op", "mul"),
+            ];
+            let program = product_program(primitive, &params, false);
+            let loss = product_program(primitive, &params, true);
+            let mut monomials = Vec::new();
+            for row in 0..2 {
+                for column in 0..3 {
+                    let selected: Vec<_> = if reverse {
+                        (column..3).map(|index| row * 3 + index).collect()
+                    } else {
+                        (0..=column).map(|index| row * 3 + index).collect()
+                    };
+                    monomials.push(selected);
+                }
+            }
+            let (_, expected_grad, expected_hvp) =
+                product_oracle(&values, &direction, &monomials);
+            for dtype in [DType::F32, DType::F64] {
+                let args = vec![tensor(dtype, &[2, 3], &values)];
+                let avals = input_avals(&args);
+                let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                let outputs = jit(gradient).call(args.clone()).unwrap();
+                assert_values(&outputs[0], &expected_grad);
+                assert_eq!(outputs[0].dtype(), dtype);
+                assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [2, 3]);
+
+                let mut seeded = args;
+                seeded.push(tensor(dtype, &[2, 3], &direction));
+                let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                assert_values(&jit(hvp).call(seeded.clone()).unwrap()[0], &expected_hvp);
+
+                let jvp = fj_api::build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let tangent = jit(jvp).call(seeded).unwrap();
+                let expected_tangent: Vec<_> = monomials
+                    .iter()
+                    .map(|monomial| {
+                        let (_, gradient, _) =
+                            product_oracle(&values, &direction, std::slice::from_ref(monomial));
+                        gradient.iter().zip(direction).map(|(g, d)| g * d).sum()
+                    })
+                    .collect();
+                assert_values(&tangent[1], &expected_tangent);
+            }
+        }
+    }
+}
+
+#[test]
+fn symbolic_mul_scan_preserves_carry_and_sequence_cross_derivatives() {
+    for reverse in [false, true] {
+        let loss = product_program(
+            Primitive::Scan,
+            &[("body_op", "mul"), ("reverse", if reverse { "true" } else { "false" })],
+            false,
+        );
+        for values in [[0.0, 2.0, 3.0, 4.0], [2.0, 0.0, 3.0, 0.0], [2.0, 3.0, 0.0, 4.0]] {
+            let direction = [1.0, -1.0, 2.0, 3.0];
+            let (_, expected_grad, expected_hvp) =
+                product_oracle(&values, &direction, &[vec![0, 1, 2, 3]]);
+            for dtype in [DType::F32, DType::F64] {
+                let args = vec![
+                    product_scalar(dtype, values[0]),
+                    tensor(dtype, &[3], &values[1..]),
+                ];
+                let avals = input_avals(&args);
+                let gradient =
+                    fj_api::build_grad_jaxpr_with_avals(&loss, &[0, 1], &avals).unwrap();
+                let outputs = jit(gradient).call(args.clone()).unwrap();
+                assert_values(&outputs[0], &expected_grad[..1]);
+                assert_values(&outputs[1], &expected_grad[1..]);
+                assert_eq!(outputs[0].dtype(), dtype);
+                assert_eq!(outputs[1].dtype(), dtype);
+                let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0, 1], &avals).unwrap();
+                let mut seeded = args;
+                seeded.push(product_scalar(dtype, direction[0]));
+                seeded.push(tensor(dtype, &[3], &direction[1..]));
+                let curvature = jit(hvp).call(seeded).unwrap();
+                assert_values(&curvature[0], &expected_hvp[..1]);
+                assert_values(&curvature[1], &expected_hvp[1..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn symbolic_products_cover_multiple_reduction_axes_scalars_and_empty_inputs() {
+    let values = [0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 8.0];
+    let direction = [1.0; 8];
+    let (_, expected_grad, expected_hvp) =
+        product_oracle(&values, &direction, &[vec![0, 1, 4, 5], vec![2, 3, 6, 7]]);
+    let args = vec![tensor(DType::F64, &[2, 2, 2], &values)];
+    let avals = input_avals(&args);
+    for axes in ["0,2", "-1,0", "2,-3"] {
+        let loss = product_program(Primitive::ReduceProd, &[("axes", axes)], true);
+        let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        assert_values(&jit(gradient).call(args.clone()).unwrap()[0], &expected_grad);
+        assert_values(&grad(loss.clone()).call(args.clone()).unwrap()[0], &expected_grad);
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        let mut seeded = args.clone();
+        seeded.push(tensor(DType::F64, &[2, 2, 2], &direction));
+        assert_values(&jit(hvp).call(seeded).unwrap()[0], &expected_hvp);
+        let tangent = fj_api::jvp(
+            &loss,
+            &args,
+            &[tensor(DType::F64, &[2, 2, 2], &direction)],
+        )
+        .unwrap();
+        assert_values(&tangent.tangents[0], &[expected_grad.iter().sum()]);
+    }
+
+    for primitive in [Primitive::ReduceProd, Primitive::Cumprod] {
+        for input in [Value::scalar_f64(0.0), Value::vector_f64(&[]).unwrap()] {
+            let loss = product_program(primitive, &[], true);
+            let args = vec![input.clone()];
+            let avals = input_avals(&args);
+            let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let outputs = jit(gradient).call(args).unwrap();
+            if input.as_tensor().is_some() {
+                assert_values(&outputs[0], &[]);
+                assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [0]);
+            } else {
+                assert_values(&outputs[0], &[1.0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn product_derivatives_do_not_classify_tiny_factors_as_zero_or_divide_by_underflow() {
+    let loss = product_program(Primitive::ReduceProd, &[], false);
+    for (values, expected_grad, direction, expected_jvp) in [
+        ([1e-20, 2.0], [2.0, 1e-20], [0.0, 1.0], 1e-20),
+        ([1e-200, 1e-200], [1e-200, 1e-200], [1.0, 1.0], 2e-200),
+    ] {
+        let args = vec![Value::vector_f64(&values).unwrap()];
+        let direct = grad(loss.clone()).call(args.clone()).unwrap();
+        assert_eq!(numbers(&direct[0]), expected_grad);
+        let tangent = fj_api::jvp(&loss, &args, &[Value::vector_f64(&direction).unwrap()]).unwrap();
+        assert_eq!(numbers(&tangent.tangents[0]), [expected_jvp]);
+        let gradient =
+            fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_avals(&args)).unwrap();
+        assert_eq!(numbers(&jit(gradient).call(args).unwrap()[0]), expected_grad);
+    }
+}
+
+#[test]
+fn untyped_symbolic_products_fail_closed_with_shape_guidance() {
+    for primitive in [
+        Primitive::ReduceProd,
+        Primitive::Cumprod,
+        Primitive::AssociativeScan,
+        Primitive::Scan,
+    ] {
+        let loss = product_program(primitive, &[("body_op", "mul")], true);
+        for error in [
+            fj_api::build_grad_jaxpr(&loss, &[0]).unwrap_err(),
+            fj_api::build_jvp_jaxpr(&loss).unwrap_err(),
+            fj_api::build_vjp_jaxpr(&loss, &[0]).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("require input shapes"), "{message}");
+            assert!(message.contains("with_avals"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn cumulative_product_negative_axis_weighted_pullbacks_match_direct_ad() {
+    let program = product_program(
+        Primitive::Cumprod,
+        &[("axis", "-1"), ("reverse", "true")],
+        false,
+    );
+    let values = [2.0, 0.0, 3.0, 0.0, 0.0, 4.0];
+    let cotangent = [1.0, 2.0, -1.0, 3.0, 2.0, 1.0];
+    let args = vec![tensor(DType::F64, &[2, 3], &values)];
+    let cotangent_value = tensor(DType::F64, &[2, 3], &cotangent);
+    let pullback = fj_api::build_vjp_jaxpr_with_avals(&program, &[0], &input_avals(&args)).unwrap();
+    let mut seeded = args.clone();
+    seeded.push(cotangent_value.clone());
+    let expected = [0.0, 12.0, -1.0, 0.0, 8.0, 1.0];
+    assert_values(&jit(pullback).call(seeded).unwrap()[0], &expected);
+    let direct = fj_api::vjp(program.clone(), args.clone()).unwrap();
+    assert_values(&direct.pullback.call(cotangent_value).unwrap()[0], &expected);
+
+    let direction = tensor(DType::F64, &[2, 3], &[1.0; 6]);
+    let jvp = fj_api::jvp(&program, &args, &[direction]).unwrap();
+    assert_values(&jvp.tangents[0], &[6.0, 3.0, 1.0, 0.0, 4.0, 1.0]);
+}
+
+#[test]
+fn product_pullback_excludes_nonfinite_factor_from_its_own_derivative() {
+    let loss = product_program(Primitive::ReduceProd, &[], false);
+    let args = vec![Value::vector_f64(&[f64::INFINITY, 2.0]).unwrap()];
+    let outputs = grad(loss.clone()).call(args.clone()).unwrap();
+    assert_eq!(numbers(&outputs[0]), [2.0, f64::INFINITY]);
+    let gradient =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_avals(&args)).unwrap();
+    assert_eq!(
+        numbers(&jit(gradient).call(args).unwrap()[0]),
+        [2.0, f64::INFINITY]
+    );
+}
+
+#[test]
+fn symbolic_product_gradients_preserve_negative_zero_factors() {
+    let loss = product_program(Primitive::ReduceProd, &[], false);
+    let args = vec![tensor(DType::F64, &[2, 2], &[-0.0, 2.0, 3.0, 4.0])];
+    let gradient =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_avals(&args)).unwrap();
+    let outputs = jit(gradient).call(args).unwrap();
+    let expected = [24.0_f64, -0.0, -0.0, -0.0];
+    assert_eq!(
+        numbers(&outputs[0]).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    let loss = product_program(Primitive::Scan, &[("body_op", "mul")], false);
+    let args = vec![
+        Value::scalar_f64(2.0),
+        Value::vector_f64(&[-0.0, 3.0, 4.0]).unwrap(),
+    ];
+    let gradient =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0, 1], &input_avals(&args)).unwrap();
+    let outputs = jit(gradient).call(args).unwrap();
+    assert_eq!(numbers(&outputs[0])[0].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(
+        numbers(&outputs[1]).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected[..3].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn symbolic_scalar_hessian_keeps_array_product_intermediate_shapes() {
+    let mut equations = Vec::new();
+    for input in 0..3 {
+        let mut expand = equation(Primitive::ExpandDims, &[input], input + 3);
+        expand.params.insert("axis".to_owned(), "0".to_owned());
+        equations.push(expand);
+    }
+    let mut concatenate = equation(Primitive::Concatenate, &[3, 4, 5], 6);
+    concatenate.params.insert("dimension".to_owned(), "0".to_owned());
+    equations.push(concatenate);
+    equations.push(equation(Primitive::ReduceProd, &[6], 7));
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1), VarId(2)],
+        vec![],
+        vec![VarId(7)],
+        equations,
+    );
+    for dtype in [DType::F32, DType::F64] {
+        let args = vec![
+            product_scalar(dtype, 0.0),
+            product_scalar(dtype, 2.0),
+            product_scalar(dtype, 3.0),
+        ];
+        let hessian = fj_api::build_hessian_jaxpr_with_avals(
+            &loss,
+            &[0, 1, 2],
+            &input_avals(&args),
+        )
+        .unwrap();
+        let outputs = jit(hessian).call(args).unwrap();
+        assert_eq!(outputs.len(), 9);
+        for (output, expected) in outputs.iter().zip([0.0, 3.0, 2.0, 3.0, 0.0, 0.0, 2.0, 0.0, 0.0]) {
+            assert_eq!(output.dtype(), dtype);
+            assert_values(output, &[expected]);
+        }
+    }
+
+    // Tensor-input Hessians need block Jacobians; this scalar builder must not
+    // silently sum the first gradient's entries into a different derivative.
+    let vector_loss = product_program(Primitive::ReduceProd, &[], false);
+    let args = vec![Value::vector_f64(&[0.0, 2.0, 3.0]).unwrap()];
+    assert!(
+        fj_api::build_hessian_jaxpr_with_avals(&vector_loss, &[0], &input_avals(&args)).is_err()
+    );
+}
