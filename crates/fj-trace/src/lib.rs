@@ -6244,20 +6244,40 @@ impl TracerRef {
                 }
                 // QR is smooth at repeated nonzero singular values. Normalize by
                 // sigma_min so even uniformly tiny matrices produce valid reflectors.
-                let scale = cast(&ops[2], dtype)?;
-                let a = a.div_op(&scale)?;
                 let cols = rhs_aval.shape.dims.get(1).copied().unwrap_or(1);
                 let b = b.reshape(&[m, cols])?;
+                let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+                let (a, b) = if complex {
+                    // The QR derivative operates on real matrices. Represent
+                    // complex multiplication by its real 2-by-2 block form.
+                    let (re, im) = (a.real()?, a.imag()?);
+                    let top = Self::concatenate(&[&re, &im.neg_op()?], 1)?;
+                    let bottom = Self::concatenate(&[&im, &re], 1)?;
+                    (
+                        Self::concatenate(&[&top, &bottom], 0)?,
+                        Self::concatenate(&[&b.real()?, &b.imag()?], 0)?,
+                    )
+                } else {
+                    (a.clone(), b)
+                };
+                let a = a.div_op(&ops[2])?;
                 let x = if m > n {
                     let (q, r) = a.qr(false)?;
-                    let projected = adjoint(&q)?.dot(&b)?;
+                    let projected = q.transpose(Some(&[1, 0]))?.dot(&b)?;
                     r.triangular_solve(&projected, false, false, false)?
                 } else {
-                    let (q, r) = adjoint(&a)?.qr(false)?;
-                    let y = adjoint(&r)?.triangular_solve(&b, true, false, false)?;
+                    let (q, r) = a.transpose(Some(&[1, 0]))?.qr(false)?;
+                    let y = r.triangular_solve(&b, false, true, false)?;
                     q.dot(&y)?
                 };
-                let x = x.div_op(&scale)?;
+                let x = x.div_op(&ops[2])?;
+                let x = if complex {
+                    let re = x.slice(&[0, 0], &[n, cols], None)?;
+                    let im = x.slice(&[n, 0], &[x.aval.shape.dims[0], cols], None)?;
+                    re.complex(&im)?
+                } else {
+                    x
+                };
                 Ok(vec![if rhs_rank == 1 { x.reshape(&[n])? } else { x }])
             },
             |ops| {

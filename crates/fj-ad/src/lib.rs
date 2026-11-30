@@ -12909,6 +12909,12 @@ fn jvp_rule_multi(
         // Ω_V[i,j] = (s_i M[i,j] + s_j M[j,i]) / (s_j² - s_i²)
         // dU = U Ω_U;  dV = V Ω_V;  dVt = Ω_V^T Vt
         Primitive::Svd => {
+            // A detached SVD has identically zero tangent for every output,
+            // including complex singular vectors and repeated singular values.
+            if is_zero_value(&tangents[0]) {
+                return Ok(primal_outputs.iter().map(zeros_like).collect());
+            }
+
             let da = &tangents[0];
             let u_val = &primal_outputs[0];
             let s_val = &primal_outputs[1];

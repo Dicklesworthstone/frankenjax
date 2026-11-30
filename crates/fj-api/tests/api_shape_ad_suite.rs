@@ -1096,3 +1096,46 @@ fn full_rank_lstsq_jvp_and_vjp_preserve_repeated_singular_directions() {
         }
     }
 }
+
+#[test]
+fn complex_rectangular_lstsq_differentiates_matrix_phase_and_residual() {
+    for dtype in [DType::Complex64, DType::Complex128] {
+        let array = |dims: &[u32], pairs: &[(f64, f64)]| {
+            Value::Tensor(
+                TensorValue::new_complex_values(dtype, Shape { dims: dims.to_vec() }, pairs.to_vec())
+                    .unwrap(),
+            )
+        };
+        let check = |value: &Value, expected: &[(f64, f64)]| {
+            let t = value.as_tensor().unwrap();
+            assert_eq!(t.dtype, dtype);
+            assert_eq!(t.elements.len(), expected.len());
+            for (literal, &(re, im)) in t.elements.iter().zip(expected) {
+                let (ar, ai) = literal.as_complex128().or_else(|| {
+                    literal.as_complex64().map(|(r, i)| (f64::from(r), f64::from(i)))
+                }).unwrap();
+                assert!((ar - re).abs() < 1e-5 && (ai - im).abs() < 1e-5, "{ar}+{ai}i");
+            }
+        };
+        let zero = (0.0, 0.0);
+        let i = (0.0, 1.0);
+        let a = array(&[3, 2], &[i, zero, zero, i, zero, zero]);
+        let b = array(&[3], &[zero, i, (0.0, 3.0)]);
+        let da = array(&[3, 2], &[zero, i, zero, zero, (0.0, 2.0), zero]);
+        let db = array(&[3], &[zero; 3]);
+        let args = vec![a, b];
+        let f = fj_trace::make_jaxpr_fallible(
+            |inputs| Ok(vec![inputs[0].lstsq(&inputs[1])?]),
+            args.iter().map(fj_trace::ShapedArray::from_value).collect(),
+        )
+        .unwrap()
+        .jaxpr;
+        let tangent = fj_api::jvp(&f, &args, &[da, db]).unwrap();
+        check(&tangent.tangents[0], &[(5.0, 0.0), zero]);
+        let reverse = fj_api::vjp(f, args).unwrap();
+        check(&reverse.primal_outputs[0], &[zero, (1.0, 0.0)]);
+        let grads = reverse.pullback.call(array(&[2], &[(1.0, 0.0), zero])).unwrap();
+        check(&grads[0], &[zero, i, zero, zero, (0.0, -3.0), zero]);
+        check(&grads[1], &[(0.0, -1.0), zero, zero]);
+    }
+}
