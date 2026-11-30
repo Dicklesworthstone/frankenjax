@@ -2936,52 +2936,6 @@ fn per_slice_aval(arg: &Value, axis: &AxisSpec) -> Option<fj_trace::ShapedArray>
     Some(fj_trace::ShapedArray { dtype, shape })
 }
 
-/// Abstract value (dtype + shape) of every variable of `jaxpr` that shape
-/// inference can type from the input avals. Variables it cannot type (unknown
-/// inputs, or primitives whose result depends on a sub-jaxpr) are left out.
-fn infer_jaxpr_var_avals(
-    jaxpr: &Jaxpr,
-    in_avals: &[fj_trace::ShapedArray],
-) -> BTreeMap<VarId, fj_trace::ShapedArray> {
-    if let Ok(avals) = fj_trace::infer_jaxpr_var_avals(jaxpr, in_avals) {
-        return avals;
-    }
-    // Preserve best-effort typing for unsupported abstract operations in
-    // non-AD dispatch paths. Shape-aware differentiation itself is strict.
-    let mut avals: BTreeMap<VarId, fj_trace::ShapedArray> = jaxpr
-        .invars
-        .iter()
-        .copied()
-        .zip(in_avals.iter().cloned())
-        .collect();
-    for eqn in &jaxpr.equations {
-        let inputs: Option<Vec<fj_trace::ShapedArray>> = eqn
-            .inputs
-            .iter()
-            .map(|atom| match atom {
-                Atom::Var(var) => avals.get(var).cloned(),
-                Atom::Lit(lit) => Some(fj_trace::ShapedArray {
-                    dtype: Value::Scalar(*lit).dtype(),
-                    shape: Shape::scalar(),
-                }),
-            })
-            .collect();
-        let Some(inputs) = inputs else {
-            continue;
-        };
-        if let Ok(outputs) = fj_trace::infer_output_avals_with_arity(
-            eqn.primitive,
-            &inputs,
-            &eqn.params,
-            eqn.outputs.len(),
-        ) && outputs.len() == eqn.outputs.len()
-        {
-            avals.extend(eqn.outputs.iter().copied().zip(outputs));
-        }
-    }
-    avals
-}
-
 /// Avals a symbolically lowered gradient body is evaluated at: one vmapped
 /// slice of each argument under `in_axes`, or each whole argument when there is
 /// no vmap. `None` when an axis is malformed or missing.

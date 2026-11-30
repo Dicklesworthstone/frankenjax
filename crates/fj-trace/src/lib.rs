@@ -12236,6 +12236,29 @@ mod tests {
     }
 
     #[test]
+    fn solve_single_equation_accepts_both_scalar_representations() {
+        let a = Value::Tensor(
+            TensorValue::new_f64_values(Shape { dims: vec![1, 1] }, vec![2.0]).unwrap(),
+        );
+        let scalar_tensor =
+            Value::Tensor(TensorValue::new_f64_values(Shape::scalar(), vec![6.0]).unwrap());
+        for b in [Value::scalar_f64(6.0), scalar_tensor] {
+            let inputs = [a.clone(), b];
+            let program = super::make_jaxpr_fallible(
+                |args| {
+                    let sol = args[0].solve(&args[1])?;
+                    assert_eq!(sol.aval().shape, Shape::vector(1));
+                    Ok(vec![sol])
+                },
+                inputs.iter().map(ShapedArray::from_value).collect(),
+            )
+            .unwrap();
+            let actual = fj_interpreters::eval_jaxpr(&program.jaxpr, &inputs).unwrap();
+            assert_eq!(actual, [Value::vector_f64(&[3.0]).unwrap()]);
+        }
+    }
+
+    #[test]
     fn shape_inference_det_slogdet_preserve_f32() {
         // det/slogdet shape inference must preserve f32 (matching the eval fix); the
         // prior hardcoded F64 diverged from eval_det/eval_slogdet for f32 inputs.

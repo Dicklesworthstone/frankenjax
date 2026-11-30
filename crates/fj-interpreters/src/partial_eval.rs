@@ -2365,7 +2365,11 @@ fn infer_solve_output_avals(input_avals: &[AbstractValue]) -> Vec<AbstractValue>
     };
     vec![AbstractValue {
         dtype: fj_core::solve_result_dtype(a.dtype, b.dtype),
-        shape: b.shape.clone(),
+        shape: if b.shape.dims.is_empty() {
+            Shape::vector(1)
+        } else {
+            b.shape.clone()
+        },
     }]
 }
 
