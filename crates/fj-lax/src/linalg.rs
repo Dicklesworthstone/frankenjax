@@ -2326,11 +2326,12 @@ pub(crate) fn eval_svd(
         if new_col < k {
             let sg = col_norm[old_col];
             sigma[new_col] = sg;
-            // U[:,i] = W[:,i]/σ_i; a numerically-zero σ leaves the column zero
-            // (full_matrices later fills a unitary basis), matching the prior guard.
-            if sg > f64::EPSILON * 1e4 {
+            // Every positive singular value has a left singular vector.
+            // Rank truncation belongs to consumers such as lstsq and pinv.
+            if sg > 0.0 {
                 for row in 0..m {
-                    u[row * k + new_col] = complex_div(w[row * n + old_col], (sg, 0.0));
+                    let (re, im) = w[row * n + old_col];
+                    u[row * k + new_col] = (re / sg, im / sg);
                 }
             }
         }
@@ -2368,10 +2369,6 @@ pub(crate) fn eval_svd(
 
     let u_val = complex_matrix_to_value(m, u_cols, &u_out, dtype)?;
 
-    let s_elements: Vec<Literal> = sigma
-        .iter()
-        .map(|&v| linalg_literal_from_f64(dtype, v))
-        .collect();
     let s_shape = Shape {
         dims: vec![k as u32],
     };
@@ -2380,6 +2377,10 @@ pub(crate) fn eval_svd(
         DType::Complex128 => DType::F64,
         _ => dtype,
     };
+    let s_elements: Vec<Literal> = sigma
+        .iter()
+        .map(|&v| linalg_literal_from_f64(s_dtype, v))
+        .collect();
     let s_tensor =
         TensorValue::new(s_dtype, s_shape, s_elements).map_err(EvalError::InvalidTensor)?;
     let s_val = Value::Tensor(s_tensor);
@@ -2391,7 +2392,6 @@ pub(crate) fn eval_svd(
 
 const SVD_COMPRESSED_MIN_DIM: usize = 32;
 const SVD_COMPRESSED_MAX_RANK: usize = 16;
-const SVD_COMPRESSED_REL_RESIDUAL: f64 = 1.0e-20;
 
 #[allow(clippy::too_many_lines)]
 fn compressed_rrqr_svd_real(
@@ -2418,8 +2418,8 @@ fn compressed_rrqr_svd_real(
         residual_norms.push(norm_sq);
     }
 
-    let initial_trace: f64 = residual_norms.iter().sum();
-    if initial_trace == 0.0 {
+    let max_column_norm_sq = residual_norms.iter().copied().fold(0.0_f64, f64::max);
+    if max_column_norm_sq == 0.0 {
         let sigma = vec![0.0; k];
         let u = vec![0.0; m * k];
         let mut v = vec![0.0; n * n];
@@ -2430,6 +2430,10 @@ fn compressed_rrqr_svd_real(
     }
 
     let rank_limit = SVD_COMPRESSED_MAX_RANK.min((n / 2).max(1));
+    // The Frobenius norm of the discarded block bounds its spectral norm,
+    // and the largest input column norm is a lower bound on sigma_max.
+    // Only compress when the discarded block is below numerical rank.
+    let residual_tol_sq = max_column_norm_sq * (f64::EPSILON * m.max(n) as f64).powi(2);
     let mut permutation: Vec<usize> = (0..n).collect();
     let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(rank_limit);
     let mut r_rows: Vec<Vec<f64>> = Vec::with_capacity(rank_limit);
@@ -2513,7 +2517,7 @@ fn compressed_rrqr_svd_real(
 
         let active_rank = rank + 1;
         let remaining_trace: f64 = residual_norms.iter().skip(active_rank).sum();
-        if active_rank < n && remaining_trace <= initial_trace * SVD_COMPRESSED_REL_RESIDUAL {
+        if active_rank < n && remaining_trace <= residual_tol_sq {
             return Some(compressed_rrqr_svd_result(
                 &q_cols,
                 &r_rows,
@@ -2563,7 +2567,7 @@ fn compressed_rrqr_svd_result(
             u[row * k + new_col] = value;
         }
 
-        if sg > f64::EPSILON * 1e4 {
+        if sg > 0.0 {
             for (permuted_col, &original_col) in permutation.iter().enumerate() {
                 let mut value = 0.0;
                 for basis in 0..rank {
@@ -2724,7 +2728,7 @@ fn one_sided_jacobi_svd_real(m: usize, n: usize, a: &[f64]) -> (Vec<f64>, Vec<f6
         if new_col < k {
             let sg = col_norm[old_col];
             sigma[new_col] = sg;
-            if sg > f64::EPSILON * 1e4 {
+            if sg > 0.0 {
                 for row in 0..m {
                     u[row * k + new_col] = w[old_col * m + row] / sg;
                 }
@@ -9389,6 +9393,47 @@ mod tests {
                 i / 3,
                 i % 3
             );
+        }
+    }
+
+    #[test]
+    fn svd_compression_retains_resolvable_small_directions() {
+        let n = SVD_COMPRESSED_MIN_DIM;
+        let mut data = vec![0.0; n * n];
+        data[0] = 1.0;
+        data[n + 1] = 1e-11;
+        let out = eval_svd(&[make_matrix(n, n, &data)], &BTreeMap::new()).unwrap();
+        let s = extract_f64_elements(&out[1]);
+        assert!((s[1] - 1e-11).abs() < 1e-22, "got {}", s[1]);
+    }
+
+    #[test]
+    fn svd_preserves_small_full_rank_factors_and_real_spectrum_dtype() {
+        for dtype in [DType::F64, DType::Complex128, DType::Complex64] {
+            let data = [(2e-14, 0.0), (0.0, 0.0), (0.0, 0.0), (1e-14, 0.0)];
+            let matrix = complex_matrix_to_value(2, 2, &data, dtype).unwrap();
+            let result = eval_svd(&[matrix], &BTreeMap::new()).unwrap();
+            let spectrum = result[1].as_tensor().unwrap();
+            spectrum.validate_dtype_consistency().unwrap();
+            let s = extract_f64_elements(&result[1]);
+            let (_, _, u, _) = extract_complex_matrix(Primitive::Svd, &result[0]).unwrap();
+            let (_, _, vh, _) = extract_complex_matrix(Primitive::Svd, &result[2]).unwrap();
+            let tolerance = if dtype == DType::Complex64 {
+                1e-20
+            } else {
+                1e-28
+            };
+            for i in 0..2 {
+                for j in 0..2 {
+                    let mut reconstructed = (0.0, 0.0);
+                    for k in 0..2 {
+                        let term =
+                            complex_mul(complex_mul(u[2 * i + k], (s[k], 0.0)), vh[2 * k + j]);
+                        reconstructed = complex_add(reconstructed, term);
+                    }
+                    assert!(complex_abs(complex_sub(reconstructed, data[2 * i + j])) <= tolerance);
+                }
+            }
         }
     }
 
