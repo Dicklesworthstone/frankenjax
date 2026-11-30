@@ -1618,7 +1618,7 @@ mod tests {
     };
     use std::sync::{Mutex, OnceLock};
 
-    fn custom_rule_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn custom_rule_test_guard() -> std::sync::MutexGuard<'static, ()> {
         static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
         match GUARD.get_or_init(|| Mutex::new(())).lock() {
             Ok(guard) => guard,

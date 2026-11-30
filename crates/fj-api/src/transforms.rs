@@ -1028,6 +1028,26 @@ fn custom_derivative_rule_key(transform: &str) -> String {
     format!("fj-api:{transform}:{id}")
 }
 
+fn has_custom_vjp_rule(
+    private_rule_key: Option<&str>,
+    compile_options: &BTreeMap<String, String>,
+) -> bool {
+    private_rule_key
+        .or_else(|| compile_options.get(CUSTOM_VJP_RULE_KEY_OPTION).map(String::as_str))
+        .is_some_and(|key| !key.is_empty())
+}
+
+fn custom_derivative_lowering_error(feature: &str, rule_kind: &str) -> ApiError {
+    ApiError::UnsupportedFeature {
+        feature: feature.to_owned(),
+        reason: format!(
+            "the registered custom {rule_kind} is an opaque runtime callback and cannot be \
+             represented in a standalone symbolic Jaxpr; execute the custom derivative wrapper \
+             directly to preserve its rule"
+        ),
+    }
+}
+
 fn transform_evidence(transforms: &[Transform]) -> Vec<String> {
     transforms
         .iter()
@@ -1806,7 +1826,14 @@ impl GradWrapped {
 
     /// Lower the underlying scalar-output [`Jaxpr`] to its symbolic reverse-mode gradient [`Jaxpr`]
     /// with respect to the configured `argnums` (or input `0` by default).
+    /// Returns [`ApiError::UnsupportedFeature`] for callback-backed custom VJPs.
     pub fn to_grad_jaxpr(&self) -> Result<Jaxpr, ApiError> {
+        if has_custom_vjp_rule(self.custom_vjp_rule_key.as_deref(), &self.compile_options) {
+            return Err(custom_derivative_lowering_error(
+                "gradient Jaxpr lowering",
+                "VJP",
+            ));
+        }
         let default_argnums = [0usize];
         let argnums: &[usize] = if self.argnums.is_empty() {
             &default_argnums
@@ -1819,10 +1846,17 @@ impl GradWrapped {
     /// Lower a gradient for known input shapes and dtypes. Broadcasted
     /// cotangents are reduced to each input's original shape, and the
     /// resulting program remains available for JIT and higher derivatives.
+    /// Returns [`ApiError::UnsupportedFeature`] for callback-backed custom VJPs.
     pub fn to_grad_jaxpr_with_avals(
         &self,
         input_avals: &[AbstractValue],
     ) -> Result<Jaxpr, ApiError> {
+        if has_custom_vjp_rule(self.custom_vjp_rule_key.as_deref(), &self.compile_options) {
+            return Err(custom_derivative_lowering_error(
+                "gradient Jaxpr lowering",
+                "VJP",
+            ));
+        }
         let default_argnums = [0usize];
         let argnums: &[usize] = if self.argnums.is_empty() {
             &default_argnums
@@ -2555,17 +2589,31 @@ impl ValueAndGradWrapped {
 
     /// Return all primal outputs followed by derivatives of the first (scalar)
     /// output with respect to the configured `argnums`, or all inputs by default.
+    /// Returns [`ApiError::UnsupportedFeature`] for callback-backed custom VJPs.
     pub fn to_value_and_grad_jaxpr(&self) -> Result<Jaxpr, ApiError> {
+        if has_custom_vjp_rule(self.custom_vjp_rule_key.as_deref(), &self.compile_options) {
+            return Err(custom_derivative_lowering_error(
+                "value-and-gradient Jaxpr lowering",
+                "VJP",
+            ));
+        }
         fj_ad::build_value_and_grad_jaxpr(&self.jaxpr, &self.differentiated_argnums())
             .map_err(ApiError::from)
     }
 
     /// Lower the same program with known input shapes and dtypes. This also
     /// reduces broadcast cotangents to the shapes of their original inputs.
+    /// Returns [`ApiError::UnsupportedFeature`] for callback-backed custom VJPs.
     pub fn to_value_and_grad_jaxpr_with_avals(
         &self,
         input_avals: &[AbstractValue],
     ) -> Result<Jaxpr, ApiError> {
+        if has_custom_vjp_rule(self.custom_vjp_rule_key.as_deref(), &self.compile_options) {
+            return Err(custom_derivative_lowering_error(
+                "value-and-gradient Jaxpr lowering",
+                "VJP",
+            ));
+        }
         fj_ad::build_value_and_grad_jaxpr_with_avals(
             &self.jaxpr,
             &self.differentiated_argnums(),
@@ -2773,6 +2821,14 @@ impl JacobianWrapped {
 
     /// Compute the Jacobian matrix using forward-mode AD (`jacfwd`).
     pub fn call_forward(&self, args: Vec<Value>) -> Result<Value, ApiError> {
+        if self.custom_vjp_rule_key.is_some() {
+            return Err(ApiError::UnsupportedFeature {
+                feature: "forward-mode Jacobian of a custom VJP".to_owned(),
+                reason: "a custom VJP supplies a reverse-mode callback only; use call_reverse \
+                         to preserve its derivative rule"
+                    .to_owned(),
+            });
+        }
         if let Some(rule_key) = &self.custom_jvp_rule_key {
             fj_ad::jacfwd_jaxpr_with_custom_jvp_key(&self.jaxpr, &args, rule_key)
                 .map_err(ApiError::from)
@@ -2783,6 +2839,14 @@ impl JacobianWrapped {
 
     /// Compute the Jacobian matrix using reverse-mode AD (`jacrev`).
     pub fn call_reverse(&self, args: Vec<Value>) -> Result<Value, ApiError> {
+        if self.custom_jvp_rule_key.is_some() {
+            return Err(ApiError::UnsupportedFeature {
+                feature: "reverse-mode Jacobian of a custom JVP".to_owned(),
+                reason: "the custom JVP is an opaque runtime callback that cannot be transposed; \
+                         use call_forward to preserve its derivative rule"
+                    .to_owned(),
+            });
+        }
         if let Some(rule_key) = &self.custom_vjp_rule_key {
             fj_ad::jacrev_jaxpr_with_custom_vjp_key(&self.jaxpr, &args, rule_key)
                 .map_err(ApiError::from)
@@ -2792,7 +2856,20 @@ impl JacobianWrapped {
     }
 
     /// Lower the underlying [`Jaxpr`] to its symbolic forward-mode JVP [`Jaxpr`].
+    /// Returns [`ApiError::UnsupportedFeature`] for callback-backed custom derivatives.
     pub fn to_jvp_jaxpr(&self) -> Result<Jaxpr, ApiError> {
+        if self.custom_jvp_rule_key.is_some() {
+            return Err(custom_derivative_lowering_error(
+                "JVP Jaxpr lowering",
+                "JVP",
+            ));
+        }
+        if self.custom_vjp_rule_key.is_some() {
+            return Err(custom_derivative_lowering_error(
+                "JVP Jaxpr lowering",
+                "VJP",
+            ));
+        }
         fj_ad::jvp_to_jaxpr(&self.jaxpr).map_err(ApiError::from)
     }
 }
@@ -3647,6 +3724,7 @@ mod tests {
 
     #[test]
     fn composed_transform_ignores_user_custom_vjp_rule_key_compile_option() {
+        let _guard = crate::tests::custom_rule_test_guard();
         let wrapped = custom_vjp(
             make_mul_jaxpr(),
             |primals| {
@@ -3670,6 +3748,168 @@ mod tests {
         assert!(
             (gradient - 4.0).abs() < 1e-10,
             "plain grad should use ordinary AD, not the spoofed custom VJP gradient: {gradient}"
+        );
+    }
+
+    fn product_with_custom_vjp() -> CustomVjpWrapped {
+        custom_vjp(
+            make_mul_jaxpr(),
+            |primals| {
+                let x = primals[0].as_f64_scalar().expect("scalar x");
+                let y = primals[1].as_f64_scalar().expect("scalar y");
+                Ok((vec![Value::scalar_f64(x * y)], vec![]))
+            },
+            |_residuals, cotangent| {
+                let cotangent = cotangent.as_f64_scalar().expect("scalar cotangent");
+                Ok(vec![
+                    Value::scalar_f64(7.0 * cotangent),
+                    Value::scalar_f64(11.0 * cotangent),
+                ])
+            },
+        )
+    }
+
+    fn assert_custom_derivative_unsupported<T: std::fmt::Debug>(
+        result: Result<T, ApiError>,
+        rule_kind: &str,
+    ) {
+        let error = result.expect_err("an opaque callback must not become ordinary AD");
+        assert!(
+            matches!(&error, ApiError::UnsupportedFeature { .. }),
+            "expected an explicit unsupported-feature error, got {error}"
+        );
+        assert!(error.to_string().contains(rule_kind), "{error}");
+    }
+
+    #[test]
+    fn custom_vjp_symbolic_lowering_cannot_discard_the_derivative_rule() {
+        let _guard = crate::tests::custom_rule_test_guard();
+        let args = vec![Value::scalar_f64(3.0), Value::scalar_f64(4.0)];
+        let avals = vec![
+            AbstractValue {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            },
+            AbstractValue {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            },
+        ];
+        let wrapped = product_with_custom_vjp();
+        let rule_key = wrapped.grad().compile_options()[CUSTOM_VJP_RULE_KEY_OPTION].clone();
+        let expected = vec![Value::scalar_f64(7.0), Value::scalar_f64(11.0)];
+
+        assert_eq!(
+            wrapped
+                .grad()
+                .with_argnums(&[0, 1])
+                .compose_jit()
+                .call(args.clone())
+                .unwrap(),
+            expected
+        );
+        for gradient in [
+            wrapped.grad(),
+            grad(make_mul_jaxpr()).with_compile_option(CUSTOM_VJP_RULE_KEY_OPTION, &rule_key),
+        ] {
+            let gradient = gradient.with_argnums(&[0, 1]);
+            assert_eq!(gradient.call(args.clone()).unwrap(), expected);
+            assert_custom_derivative_unsupported(gradient.to_grad_jaxpr(), "VJP");
+            assert_custom_derivative_unsupported(gradient.to_grad_jaxpr_with_avals(&avals), "VJP");
+        }
+
+        for value_gradient in [
+            wrapped.value_and_grad(),
+            value_and_grad(make_mul_jaxpr())
+                .with_compile_option(CUSTOM_VJP_RULE_KEY_OPTION, &rule_key),
+        ] {
+            assert_eq!(
+                value_gradient.call(args.clone()).unwrap(),
+                (vec![Value::scalar_f64(12.0)], expected.clone())
+            );
+            assert_custom_derivative_unsupported(value_gradient.to_value_and_grad_jaxpr(), "VJP");
+            assert_custom_derivative_unsupported(
+                value_gradient.to_value_and_grad_jaxpr_with_avals(&avals),
+                "VJP",
+            );
+        }
+
+        // Dispatch treats an empty option as no callback, so ordinary lowering
+        // must still work with that same option.
+        grad(make_mul_jaxpr())
+            .with_compile_option(CUSTOM_VJP_RULE_KEY_OPTION, "")
+            .to_grad_jaxpr()
+            .unwrap();
+        value_and_grad(make_mul_jaxpr())
+            .with_compile_option(CUSTOM_VJP_RULE_KEY_OPTION, "")
+            .to_value_and_grad_jaxpr_with_avals(&avals)
+            .unwrap();
+
+        // The ordinary derivative differs; returning this IR from the custom
+        // wrapper would silently change the user's declared derivative.
+        let ordinary = grad(make_mul_jaxpr())
+            .with_argnums(&[0, 1])
+            .to_grad_jaxpr_with_avals(&avals)
+            .unwrap();
+        assert_eq!(
+            jit(ordinary).call(args).unwrap(),
+            vec![Value::scalar_f64(4.0), Value::scalar_f64(3.0)]
+        );
+    }
+
+    #[test]
+    fn custom_jacobian_modes_preserve_rules_or_reject_them_explicitly() {
+        let _guard = crate::tests::custom_rule_test_guard();
+        let args = vec![Value::scalar_f64(3.0), Value::scalar_f64(4.0)];
+        let reverse = product_with_custom_vjp().jacobian();
+        let expected = vec![7.0, 11.0];
+        for jacobian in [
+            reverse.call(args.clone()).unwrap(),
+            reverse.call_reverse(args.clone()).unwrap(),
+        ] {
+            let tensor = jacobian.as_tensor().unwrap();
+            assert_eq!(tensor.shape.dims, [1, 2]);
+            assert_eq!(tensor.to_f64_vec().unwrap(), expected);
+        }
+        assert_custom_derivative_unsupported(reverse.call_forward(args.clone()), "VJP");
+        assert_custom_derivative_unsupported(reverse.to_jvp_jaxpr(), "VJP");
+
+        let forward = custom_jvp(make_mul_jaxpr(), |primals, tangents| {
+            let x = primals[0].as_f64_scalar().expect("scalar x");
+            let y = primals[1].as_f64_scalar().expect("scalar y");
+            let dx = tangents[0].as_f64_scalar().expect("scalar tangent x");
+            let dy = tangents[1].as_f64_scalar().expect("scalar tangent y");
+            Ok((
+                vec![Value::scalar_f64(x * y)],
+                vec![Value::scalar_f64(7.0 * dx + 11.0 * dy)],
+            ))
+        })
+        .jacobian();
+        for jacobian in [
+            forward.call(args.clone()).unwrap(),
+            forward.call_forward(args.clone()).unwrap(),
+        ] {
+            let tensor = jacobian.as_tensor().unwrap();
+            assert_eq!(tensor.shape.dims, [1, 2]);
+            assert_eq!(tensor.to_f64_vec().unwrap(), expected);
+        }
+        assert_custom_derivative_unsupported(forward.call_reverse(args), "JVP");
+        assert_custom_derivative_unsupported(forward.to_jvp_jaxpr(), "JVP");
+    }
+
+    #[test]
+    fn checkpoint_lowering_does_not_silently_drop_rematerialization() {
+        let _guard = crate::tests::custom_rule_test_guard();
+        let wrapped = checkpoint(make_mul_jaxpr());
+        let args = vec![Value::scalar_f64(3.0), Value::scalar_f64(4.0)];
+        assert_eq!(
+            wrapped.grad().call(args).unwrap(),
+            vec![Value::scalar_f64(4.0)]
+        );
+        assert_custom_derivative_unsupported(wrapped.grad().to_grad_jaxpr(), "VJP");
+        assert_custom_derivative_unsupported(
+            wrapped.value_and_grad().to_value_and_grad_jaxpr(),
+            "VJP",
         );
     }
 
@@ -4139,6 +4379,7 @@ mod tests {
 
     #[test]
     fn checkpoint_preserves_forward_semantics() {
+        let _guard = crate::tests::custom_rule_test_guard();
         let wrapped = checkpoint(make_add_mul_chain());
         let result = wrapped
             .call(vec![Value::scalar_f64(5.0)])
@@ -4148,6 +4389,7 @@ mod tests {
 
     #[test]
     fn checkpoint_grad_recomputes_forward() {
+        let _guard = crate::tests::custom_rule_test_guard();
         let wrapped = checkpoint(make_add_mul_chain());
         let grads = wrapped
             .grad()
@@ -4159,6 +4401,7 @@ mod tests {
 
     #[test]
     fn checkpoint_memory_savings_reports_equation_count() {
+        let _guard = crate::tests::custom_rule_test_guard();
         let wrapped = checkpoint(make_add_mul_chain());
         assert_eq!(wrapped.memory_savings_entries(), 2);
     }
