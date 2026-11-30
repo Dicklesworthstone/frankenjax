@@ -4714,19 +4714,38 @@ fn resolve_target_to_jaxpr(
                 "tracing a Python callable requires example_args to supply input shapes and dtypes",
             )
         })?;
-        args.iter()
-            .map(|arg| {
-                arg.ensure_not_deleted()?;
-                Ok(fj_trace::ShapedArray::from_value(&arg.inner))
-            })
-            .collect()
+        example_avals(args)
     })
+}
+
+fn example_avals(args: &[PyValue]) -> PyResult<Vec<fj_trace::ShapedArray>> {
+    args.iter().map(|arg| {
+        arg.ensure_not_deleted()?;
+        Ok(fj_trace::ShapedArray::from_value(&arg.inner))
+    }).collect()
 }
 
 fn resolve_target_with_avals(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
     input_avals: impl FnOnce() -> PyResult<Vec<fj_trace::ShapedArray>>,
+) -> PyResult<Jaxpr> {
+    resolve_target_outputs(py, target, input_avals, |ret| {
+        if let Ok(tuple) = ret.downcast::<PyTuple>() {
+            return tuple.iter().map(|item| py_output_to_tracer(&item)).collect();
+        }
+        if let Ok(list) = ret.downcast::<PyList>() {
+            return list.iter().map(|item| py_output_to_tracer(&item)).collect();
+        }
+        Ok(vec![py_output_to_tracer(ret)?])
+    })
+}
+
+fn resolve_target_outputs(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    input_avals: impl FnOnce() -> PyResult<Vec<fj_trace::ShapedArray>>,
+    output_tracers: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<Vec<fj_trace::TracerRef>>,
 ) -> PyResult<Jaxpr> {
     if let Ok(py_jaxpr) = target.extract::<PyRef<'_, PyJaxpr>>() {
         return Ok(py_jaxpr.inner.clone());
@@ -4757,13 +4776,7 @@ fn resolve_target_with_avals(
                     }
                     let call_args = PyTuple::new(py, py_tracers)?;
                     let ret = target.call1(call_args)?;
-                    if let Ok(tuple) = ret.downcast::<PyTuple>() {
-                        return tuple.iter().map(|item| py_output_to_tracer(&item)).collect();
-                    }
-                    if let Ok(list) = ret.downcast::<PyList>() {
-                        return list.iter().map(|item| py_output_to_tracer(&item)).collect();
-                    }
-                    Ok(vec![py_output_to_tracer(&ret)?])
+                    output_tracers(&ret)
                 })();
                 match run {
                     Ok(out_tracers) => Ok(out_tracers),
@@ -4861,8 +4874,6 @@ fn grad_with_argnums(
     Ok(py_values_from_rust(grads))
 }
 
-#[pyfunction(name = "grad")]
-#[pyo3(signature = (target, args, *, argnums=None))]
 fn py_grad(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
@@ -4871,6 +4882,23 @@ fn py_grad(
 ) -> PyResult<Vec<PyValue>> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
     grad_with_argnums(&PyJaxpr { inner: jaxpr }, args, argnums)
+}
+
+/// Return gradients, and also the auxiliary output tree when has_aux is true.
+#[pyfunction(name = "grad", signature = (target, args, *, argnums=None, has_aux=false))]
+fn py_grad_entry(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    args: Vec<PyValue>,
+    argnums: Option<Vec<usize>>,
+    has_aux: bool,
+) -> PyResult<Py<PyAny>> {
+    if has_aux {
+        let argnums = argnums.filter(|v| !v.is_empty()).unwrap_or_else(|| vec![0]);
+        let (_, aux, grads) = differentiate_with_aux(py, target, args, Some(argnums))?;
+        return Ok((grads, aux).into_pyobject(py)?.into_any().unbind());
+    }
+    Ok(py_grad(py, target, args, argnums)?.into_pyobject(py)?.into_any().unbind())
 }
 
 fn jvp(
@@ -5640,8 +5668,6 @@ fn value_and_grad_with_argnums(
     Ok((py_values_from_rust(values), py_values_from_rust(grads)))
 }
 
-#[pyfunction(name = "value_and_grad")]
-#[pyo3(signature = (target, args, *, argnums=None))]
 fn py_value_and_grad(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
@@ -5650,6 +5676,100 @@ fn py_value_and_grad(
 ) -> PyResult<(Vec<PyValue>, Vec<PyValue>)> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
     value_and_grad_with_argnums(&PyJaxpr { inner: jaxpr }, args, argnums)
+}
+
+// Walk the same built-in containers both when numbering traced leaves and
+// when replacing those indices with concrete auxiliary values.
+fn map_aux_leaves(
+    obj: &Bound<'_, PyAny>,
+    path: &mut Vec<usize>,
+    leaf: &mut impl FnMut(&Bound<'_, PyAny>) -> PyResult<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let py = obj.py();
+    if obj.is_none() {
+        return Ok(py.None());
+    }
+    let id = obj.as_ptr() as usize;
+    if path.contains(&id) || path.len() >= 256 {
+        return Err(value_error("cyclic or excessively nested auxiliary output"));
+    }
+    path.push(id);
+    let result = if let Ok(dict) = obj.downcast::<PyDict>() {
+        let mapped = PyDict::new(py);
+        for (key, value) in dict.iter() {
+            mapped.set_item(key, map_aux_leaves(&value, path, leaf)?)?;
+        }
+        mapped.into_any().unbind()
+    } else if let Ok(tuple) = obj.downcast::<PyTuple>() {
+        let children = tuple.iter().map(|item| map_aux_leaves(&item, path, leaf))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, children)?.into_any().unbind()
+    } else if let Ok(list) = obj.downcast::<PyList>() {
+        let children = list.iter().map(|item| map_aux_leaves(&item, path, leaf))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, children)?.into_any().unbind()
+    } else {
+        leaf(obj)?
+    };
+    path.pop();
+    Ok(result)
+}
+
+fn differentiate_with_aux(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    args: Vec<PyValue>,
+    argnums: Option<Vec<usize>>,
+) -> PyResult<(PyValue, Py<PyAny>, Vec<PyValue>)> {
+    let mut layout = None;
+    let jaxpr = resolve_target_outputs(py, target, || example_avals(&args), |ret| {
+        if !(ret.is_instance_of::<PyTuple>() || ret.is_instance_of::<PyList>()) || ret.len()? != 2 {
+            return Err(value_error("has_aux=True requires (scalar objective, auxiliary data)"));
+        }
+        let mut outputs = vec![py_output_to_tracer(&ret.get_item(0)?)?];
+        layout = Some(map_aux_leaves(&ret.get_item(1)?, &mut Vec::new(), &mut |value| {
+            let index = outputs.len() - 1;
+            outputs.push(py_output_to_tracer(value)?);
+            Ok(index.into_pyobject(py)?.into_any().unbind())
+        })?);
+        Ok(outputs)
+    })?;
+    if layout.is_none() && jaxpr.outvars.len() < 2 {
+        return Err(value_error("has_aux=True requires an auxiliary output in a flat Jaxpr"));
+    }
+    let (values, grads) = value_and_grad_with_argnums(&PyJaxpr { inner: jaxpr }, args, argnums)?;
+    let mut values = values.into_iter();
+    let loss = values.next().ok_or_else(|| value_error("missing objective output"))?;
+    let aux = if let Some(layout) = layout {
+        let leaves: Vec<_> = values.collect();
+        map_aux_leaves(layout.bind(py), &mut Vec::new(), &mut |index| {
+            let i = index.extract::<usize>()?;
+            let value = leaves.get(i).ok_or_else(|| value_error("missing auxiliary output"))?;
+            Ok(Py::new(py, value.clone())?.into_any())
+        })?
+    } else if values.len() == 1 {
+        Py::new(py, values.next().expect("one auxiliary output"))?.into_any()
+    } else {
+        PyTuple::new(py, values)?.into_any().unbind()
+    };
+    Ok((loss, aux, grads))
+}
+
+/// With has_aux=True, return ((scalar objective, auxiliary data), gradients).
+/// A callable may return nested dictionaries, tuples, lists and None as auxiliaries.
+#[pyfunction(name = "value_and_grad", signature = (target, args, *, argnums=None, has_aux=false))]
+fn py_value_and_grad_entry(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    args: Vec<PyValue>,
+    argnums: Option<Vec<usize>>,
+    has_aux: bool,
+) -> PyResult<Py<PyAny>> {
+    if has_aux {
+        let (loss, aux, grads) = differentiate_with_aux(py, target, args, argnums)?;
+        return Ok(((loss, aux), grads).into_pyobject(py)?.into_any().unbind());
+    }
+    Ok(py_value_and_grad(py, target, args, argnums)?.into_pyobject(py)?.into_any().unbind())
 }
 
 fn jacobian(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
@@ -6799,7 +6919,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(make_jaxpr_add2, m)?)?;
     m.add_function(wrap_pyfunction!(make_jaxpr_add_one, m)?)?;
     m.add_function(wrap_pyfunction!(py_jit, m)?)?;
-    m.add_function(wrap_pyfunction!(py_grad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_grad_entry, m)?)?;
     m.add_function(wrap_pyfunction!(py_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(py_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(py_linear_transpose, m)?)?;
@@ -6868,7 +6988,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(print_environment_info, m)?)?;
     m.add_function(wrap_pyfunction!(py_vmap, m)?)?;
     m.add_function(wrap_pyfunction!(py_pmap, m)?)?;
-    m.add_function(wrap_pyfunction!(py_value_and_grad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_value_and_grad_entry, m)?)?;
     m.add_function(wrap_pyfunction!(py_jacobian, m)?)?;
     m.add_function(wrap_pyfunction!(py_jacrev, m)?)?;
     m.add_function(wrap_pyfunction!(py_jacfwd, m)?)?;
@@ -8218,6 +8338,39 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_has_aux_preserves_structure_and_differentiates_only_the_loss() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(pyo3::ffi::c_str!(r#"
+calls = []
+def objective(x, y):
+    calls.append(True)
+    return x * y, {"predictions": [x + y, None], "metrics": (x * x, 7)}
+
+args = [fj.PyValue.scalar_f64(2), fj.PyValue.scalar_f64(3)]
+(loss, aux), grads = fj.value_and_grad(objective, args, has_aux=True)
+assert loss.as_f64() == 6 and [g.as_f64() for g in grads] == [3, 2]
+assert isinstance(aux["predictions"], list) and aux["predictions"][0].as_f64() == 5
+assert aux["predictions"][1] is None and isinstance(aux["metrics"], tuple)
+assert aux["metrics"][0].as_f64() == 4 and len(calls) == 1
+grads, aux = fj.grad(objective, args, has_aux=True, argnums=[1])
+assert [g.as_f64() for g in grads] == [2] and len(calls) == 2
+assert fj.grad(lambda x: (x*x, {}), args[:1], has_aux=True)[1] == {}
+try:
+    fj.grad(lambda x: x*x, args[:1], has_aux=True)
+except ValueError:
+    pass
+else:
+    raise AssertionError("has_aux accepted a function that returned only the objective")
+"#), Some(&globals), None).unwrap();
         });
     }
 
