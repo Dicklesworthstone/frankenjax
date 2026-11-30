@@ -1420,7 +1420,9 @@ pub(crate) fn eval_qr(
     for j in (0..k).rev() {
         let v = &v_store[j];
         let tau = tau_store[j];
-        if complex_abs(tau) < f64::EPSILON {
+        // Only zero marks an omitted reflector. A large v can have tiny tau
+        // while tau * v * vᴴ still has order-one magnitude.
+        if tau == (0.0, 0.0) {
             continue;
         }
 
@@ -1600,7 +1602,7 @@ fn eval_qr_real_matrix_impl(
     } else {
         for j in (0..k).rev() {
             let tau = tau_store[j];
-            if (tau * tau).sqrt() < f64::EPSILON {
+            if tau == 0.0 {
                 continue;
             }
 
@@ -10833,6 +10835,36 @@ mod tests {
             max_vs_scalar < 1e-9,
             "blocked Q vs scalar Q {max_vs_scalar}"
         );
+    }
+
+    #[test]
+    fn qr_applies_small_coefficients_for_large_householder_vectors() {
+        for dtype in [DType::F64, DType::Complex128] {
+            let phase = if dtype == DType::F64 { (1.0, 0.0) } else { (0.0, 1.0) };
+            let data = [
+                complex_mul((3e10, 0.0), phase), (0.0, 0.0),
+                complex_mul((4e10, 0.0), phase), (0.0, 0.0),
+                (0.0, 0.0), (1.0, 0.0),
+            ];
+            let a = complex_matrix_to_value(3, 2, &data, dtype).unwrap();
+            let factors = eval_qr(&[a], &BTreeMap::new()).unwrap();
+            let (_, _, q, _) = extract_complex_matrix(Primitive::Qr, &factors[0]).unwrap();
+            let (_, _, r, _) = extract_complex_matrix(Primitive::Qr, &factors[1]).unwrap();
+            for i in 0..3 {
+                for j in 0..2 {
+                    let actual = complex_add(
+                        complex_mul(q[2 * i], r[j]),
+                        complex_mul(q[2 * i + 1], r[2 + j]),
+                    );
+                    let expected = data[2 * i + j];
+                    assert!(
+                        complex_abs(complex_sub(actual, expected)) <=
+                            1e-14 * complex_abs(expected).max(1.0),
+                        "{dtype:?} QR[{i},{j}] = {actual:?}, expected {expected:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
