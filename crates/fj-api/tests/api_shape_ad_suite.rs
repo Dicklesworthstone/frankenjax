@@ -33,6 +33,8 @@ fn bias_loss() -> Jaxpr {
 #[test]
 fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
     let mut f = bias_loss();
+    // Reducing one explicit axis yields a scalar only at the per-example rank.
+    f.equations[2].params.insert("axes".into(), "0".into());
     f.outvars.push(VarId(2)); // Also return the predictions before squaring.
     let args = vec![tensor(DType::F32, &[2], &[1.0, 2.0]), Value::scalar_f32(1.0)];
     let wrapped = fj_api::value_and_grad(f.clone());
@@ -48,17 +50,20 @@ fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
     assert_eq!(evidence.composition_proof.steps[0].output_avals.len(), 4);
     evidence.composition_proof.verify().unwrap();
 
-    let args = vec![tensor(DType::F32, &[2, 2], &[1., 2., 3., 4.]), Value::scalar_f32(1.)];
+    let args = vec![
+        tensor(DType::F32, &[2, 3], &[1., 2., 3., 4., 5., 6.]),
+        Value::scalar_f32(1.),
+    ];
     let per_example = compose(f.clone(), vec![Transform::Vmap, Transform::Grad])
         .with_compile_option("value_and_grad", "true")
         .with_vmap_in_axes("0,none")
         .with_vmap_out_axes("0,1,0,0")
         .with_finite_diff_grad_fallback(false)
         .call_with_evidence(args.clone()).unwrap();
-    assert_values(&per_example.outputs[0], &[13., 41.]);
-    assert_values(&per_example.outputs[1], &[2., 4., 3., 5.]);
-    assert_values(&per_example.outputs[2], &[4., 6., 8., 10.]);
-    assert_values(&per_example.outputs[3], &[10., 18.]);
+    assert_values(&per_example.outputs[0], &[29., 110.]);
+    assert_values(&per_example.outputs[1], &[2., 5., 3., 6., 4., 7.]);
+    assert_values(&per_example.outputs[2], &[4., 6., 8., 10., 12., 14.]);
+    assert_values(&per_example.outputs[3], &[18., 36.]);
     per_example.composition_proof.verify().unwrap();
 
     let batch = compose(f, vec![Transform::Grad, Transform::Vmap])
@@ -66,11 +71,18 @@ fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
         .with_vmap_in_axes("0,none")
         .with_vmap_out_axes("0,1")
         .with_finite_diff_grad_fallback(false)
-        .call(args).unwrap();
-    assert_values(&batch[0], &[54.]);
-    assert_values(&batch[1], &[2., 4., 3., 5.]);
-    assert_values(&batch[2], &[4., 6., 8., 10.]);
-    assert_values(&batch[3], &[28.]);
+        .call_with_evidence(args)
+        .unwrap();
+    assert_values(&batch.outputs[0], &[139.]);
+    assert_values(&batch.outputs[1], &[2., 5., 3., 6., 4., 7.]);
+    assert_values(&batch.outputs[2], &[4., 6., 8., 10., 12., 14.]);
+    assert_values(&batch.outputs[3], &[54.]);
+    batch.composition_proof.verify().unwrap();
+    let [vmap, grad] = batch.composition_proof.steps.as_slice() else {
+        panic!("expected lowered vmap and grad proof steps");
+    };
+    assert_eq!(vmap.output_avals, input_avals(&batch.outputs[..2]));
+    assert_eq!(grad.output_avals, input_avals(&batch.outputs));
 }
 
 #[test]
@@ -83,13 +95,25 @@ fn unmapped_objective_can_return_mapped_auxiliary_predictions() {
         vec![equation(Primitive::Square, &[1], 2)],
     );
     let x = tensor(DType::F32, &[2, 3], &[1., 2., 3., 4., 5., 6.]);
-    let output = compose(f, vec![Transform::Grad, Transform::Vmap])
+    let result = compose(f, vec![Transform::Grad, Transform::Vmap])
         .with_compile_option("value_and_grad", "true")
         .with_vmap_in_axes("0,none")
         .with_vmap_out_axes("none,1")
         .with_finite_diff_grad_fallback(false)
-        .call(vec![x, Value::scalar_f32(3.0)])
+        .call_with_evidence(vec![x, Value::scalar_f32(3.0)])
         .unwrap();
+    let output = &result.outputs;
+    let proof = &result.composition_proof;
+    proof.verify().unwrap();
+    let [vmap, grad] = proof.steps.as_slice() else {
+        panic!("expected lowered vmap and grad proof steps");
+    };
+    let fj_core::TransformRewriteWitness::Vmap(layout) = &vmap.witness else {
+        panic!("expected vmap layout evidence");
+    };
+    assert_eq!(layout.out_axes, [None, Some(1)]);
+    assert_eq!(vmap.output_avals, input_avals(&output[..2]));
+    assert_eq!(grad.output_avals, input_avals(output));
     assert_values(&output[0], &[9.]);
     assert_eq!(output[1].as_tensor().unwrap().shape.dims, [3, 2]);
     assert_values(&output[1], &[1., 4., 2., 5., 3., 6.]);

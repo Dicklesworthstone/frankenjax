@@ -2009,6 +2009,7 @@ fn build_lowered_composition_proof(
     let mut current_jaxpr: Cow<'_, Jaxpr> = Cow::Borrowed(request.root_jaxpr);
     let mut current_in_avals = root_in_avals.clone();
     let mut current_out_avals = root_out_avals.clone();
+    let mut vmapped_grad_body: Option<(Vec<AbstractValue>, usize)> = None;
 
     for step_index in 0..n {
         let stack_idx = n - 1 - step_index;
@@ -2086,11 +2087,14 @@ fn build_lowered_composition_proof(
                     argnums
                 };
                 let primal_eqn_count = current_jaxpr.equations.len();
+                let body_in_avals = vmapped_grad_body
+                    .as_ref()
+                    .map_or(&current_in_avals, |(inputs, _)| inputs);
                 let mut grad_jaxpr = if is_outer_value_and_grad {
                     fj_ad::build_value_and_grad_jaxpr_with_avals(
                         &current_jaxpr,
                         &effective_argnums,
-                        &current_in_avals,
+                        body_in_avals,
                     )
                     .ok()?
                 } else {
@@ -2115,7 +2119,20 @@ fn build_lowered_composition_proof(
                     (primal_eqn_count.saturating_mul(2)).saturating_sub(total_eqn_count);
                 let output_sha256 = jaxpr_fingerprint_sha256(&grad_jaxpr);
                 let next_in_avals = current_in_avals.clone();
-                let next_out_avals = infer_abstract_outputs(&grad_jaxpr, &next_in_avals)?;
+                let mut next_out_avals = infer_abstract_outputs(&grad_jaxpr, body_in_avals)?;
+                if let Some((_, vmap_idx)) = vmapped_grad_body.take() {
+                    let (axis_size, input_axes) = vmap_meta[vmap_idx].as_ref()?;
+                    // The adjoint runs per slice. Its primal outputs use the layouts
+                    // from vmap, and each cotangent uses its argument's layout.
+                    let (primals, gradients) =
+                        next_out_avals.split_at_mut_checked(current_out_avals.len())?;
+                    primals.clone_from_slice(&current_out_avals);
+                    for (gradient, &argnum) in gradients.iter_mut().zip(&effective_argnums) {
+                        if let Some(axis) = input_axes[argnum] {
+                            *gradient = insert_aval_dim(gradient, axis, *axis_size);
+                        }
+                    }
+                }
                 let witness = TransformRewriteWitness::Grad(GradWitness {
                     argnums: effective_argnums,
                     primal_eqn_count,
@@ -2154,8 +2171,8 @@ fn build_lowered_composition_proof(
                 }
                 let mut out_axes_opt = Vec::with_capacity(current_out_avals.len());
                 let mut next_out_avals = Vec::with_capacity(current_out_avals.len());
-                for (aval, spec) in current_out_avals.iter().zip(out_specs.iter()) {
-                    if has_outer_grad {
+                for (slot, (aval, spec)) in current_out_avals.iter().zip(&out_specs).enumerate() {
+                    if has_outer_grad && slot == 0 {
                         out_axes_opt.push(None);
                         next_out_avals.push(aval.clone());
                     } else {
@@ -2190,6 +2207,12 @@ fn build_lowered_composition_proof(
                     );
                 }
                 let output_sha256 = jaxpr_fingerprint_sha256(&batched_jaxpr);
+                if has_outer_grad
+                    && current_out_avals.len() > 1
+                    && wants_value_and_grad(&request.compile_options)
+                {
+                    vmapped_grad_body = Some((current_in_avals.clone(), stack_idx));
+                }
                 let witness = TransformRewriteWitness::Vmap(VmapWitness {
                     in_axes: in_axes_opt,
                     out_axes: out_axes_opt,
