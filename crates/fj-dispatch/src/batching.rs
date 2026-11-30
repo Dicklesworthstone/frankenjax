@@ -2250,10 +2250,29 @@ fn batch_concatenate(
         .collect();
     let values = values?;
 
-    // Shift concatenation axis by 1
-    let axis = parse_param_usize(params, "dimension")?.unwrap_or(0);
+    // Normalize against the logical rank before shifting past the batch axis.
+    // In particular, -1 denotes the final per-element dimension, not a batch
+    // dimension introduced by this transform.
+    let logical_rank = i64::try_from(any_batched.rank().saturating_sub(1))
+        .map_err(|_| BatchError::EvalError("concatenate logical rank is too large".to_owned()))?;
+    let axis = params
+        .get("dimension")
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            raw.trim().parse::<i64>().map_err(|_| {
+                BatchError::EvalError(format!("invalid concatenate dimension '{raw}'"))
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let resolved = if axis < 0 { axis + logical_rank } else { axis };
+    if resolved < 0 || resolved >= logical_rank {
+        return Err(BatchError::EvalError(format!(
+            "concatenate dimension {axis} out of range for per-element rank {logical_rank}"
+        )));
+    }
     let mut new_params = params.clone();
-    new_params.insert("dimension".to_owned(), (axis + 1).to_string());
+    new_params.insert("dimension".to_owned(), (resolved + 1).to_string());
     let result = eval_primitive(Primitive::Concatenate, &values, &new_params)
         .map_err(|e| BatchError::EvalError(e.to_string()))?;
     Ok(BatchTracer::batched(result, 0))
@@ -13727,6 +13746,33 @@ mod tests {
         let tensor = result.value.as_tensor().unwrap();
         // Each batch element: [1,2,5] and [3,4,6] => shape [2, 3]
         assert_eq!(tensor.shape.dims, vec![2, 3]);
+    }
+
+    #[test]
+    fn test_batch_trace_concatenate_negative_dimension() {
+        let expected = vec![1.0, 2.0, 9.0, 3.0, 4.0, 10.0, 5.0, 6.0, 9.0, 7.0, 8.0, 10.0];
+        for (batch_dim, data) in [
+            (0, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            (1, [1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]),
+        ] {
+            let a = BatchTracer::batched(make_f64_tensor(&[2, 2, 2], &data), batch_dim);
+            let b = BatchTracer::unbatched(make_f64_matrix(2, 1, &[9.0, 10.0]));
+            let params = BTreeMap::from([("dimension".to_owned(), "-1".to_owned())]);
+            let result =
+                apply_batch_rule(Primitive::Concatenate, &[a.clone(), b.clone()], &params).unwrap();
+            assert_eq!(result.batch_dim, Some(0));
+            assert_eq!(result.value.as_tensor().unwrap().shape.dims, vec![2, 2, 3]);
+            assert_eq!(extract_f64_vec(&result.value), expected);
+
+            for invalid_dimension in ["-3", "2"] {
+                let params =
+                    BTreeMap::from([("dimension".to_owned(), invalid_dimension.to_owned())]);
+                let err =
+                    apply_batch_rule(Primitive::Concatenate, &[a.clone(), b.clone()], &params)
+                        .expect_err("dimension must be within the logical rank");
+                assert!(err.to_string().contains("per-element rank 2"));
+            }
+        }
     }
 
     // ── Pad Test ───────────────────────────────────────────────

@@ -1304,10 +1304,20 @@ fn classify_transform_execution_error(err: &TransformExecutionError) -> Observed
             "TransformExecutionError::InvalidVmapAxisSpec",
             "invalid {option} axis spec {value}; expected an integer or \"none\"",
         ),
+        TransformExecutionError::InvalidVmapAxisSize { .. } => (
+            "transform_execution.invalid_vmap_axis_size",
+            "TransformExecutionError::InvalidVmapAxisSize",
+            "invalid vmap_axis_size {value}; expected an integer from 0 to 4294967295",
+        ),
+        TransformExecutionError::VmapAxisSizeRequired => (
+            "transform_execution.vmap_axis_size_required",
+            "TransformExecutionError::VmapAxisSizeRequired",
+            "vmap requires axis_size or at least one mapped input",
+        ),
         TransformExecutionError::VmapUnmappedOutputMismatch => (
             "transform_execution.vmap_unmapped_output_mismatch",
             "TransformExecutionError::VmapUnmappedOutputMismatch",
-            "vmap out_axes=none requires the output to be identical across mapped elements",
+            "vmap out_axes=none requires an unbatched output; identical mapped values still carry a batch axis",
         ),
         TransformExecutionError::FiniteDiffGradFallbackDisabled { .. } => (
             "transform_execution.finite_diff_grad_fallback_disabled",

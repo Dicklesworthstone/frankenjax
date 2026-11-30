@@ -17828,8 +17828,13 @@ mod tests {
                 let tensor = output.as_tensor().unwrap();
                 assert_eq!(tensor.dtype, dtype);
                 assert_eq!(tensor.shape, Shape::vector(2));
-                let expected = typed(dtype, f64::from(u8::from(flag)));
-                assert!(tensor.elements.iter().all(|element| *element == expected));
+                let expected = TensorValue::new(
+                    dtype,
+                    Shape::vector(2),
+                    vec![typed(dtype, f64::from(u8::from(flag))); 2],
+                )
+                .unwrap();
+                assert_eq!(tensor, &expected, "dtype={dtype:?}, value={flag}");
             }
         }
     }

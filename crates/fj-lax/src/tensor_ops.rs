@@ -2026,10 +2026,10 @@ pub(crate) fn eval_concatenate(
         });
     }
 
-    let axis: usize = params
+    let raw_axis: i64 = params
         .get("dimension")
         .map(|s| {
-            s.parse::<usize>().map_err(|_| EvalError::Unsupported {
+            s.trim().parse::<i64>().map_err(|_| EvalError::Unsupported {
                 primitive,
                 detail: format!("invalid dimension param: '{s}'"),
             })
@@ -2050,12 +2050,18 @@ pub(crate) fn eval_concatenate(
         .collect::<Result<_, _>>()?;
 
     let rank = tensors[0].shape.rank();
-    if axis >= rank {
+    let axis = if raw_axis < 0 {
+        raw_axis + rank as i64
+    } else {
+        raw_axis
+    };
+    if axis < 0 || axis >= rank as i64 {
         return Err(EvalError::Unsupported {
             primitive,
-            detail: format!("concat axis {axis} out of bounds for rank {rank}"),
+            detail: format!("concat axis {raw_axis} out of bounds for rank {rank}"),
         });
     }
+    let axis = axis as usize;
 
     // JAX `lax.concatenate` requires uniform dtype across all operands;
     // it does not promote. Reject mismatches up front so we never end up

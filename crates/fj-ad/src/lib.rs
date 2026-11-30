@@ -5399,11 +5399,6 @@ pub fn vjp(
         }
         Primitive::Concatenate => {
             // VJP of concatenate: split g into slices for each input along the concat dimension
-            let axis: usize = params
-                .get("dimension")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-
             let g_rank = match g {
                 Value::Tensor(t) => t.shape.rank(),
                 Value::Scalar(_) => 0,
@@ -5416,6 +5411,27 @@ pub fn vjp(
                 }
                 return Ok(grad_inputs);
             }
+
+            let raw_axis = params
+                .get("dimension")
+                .map(|raw| {
+                    raw.trim().parse::<i64>().map_err(|_| {
+                        AdError::EvalFailed(format!("invalid concatenate dimension: '{raw}'"))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let axis = if raw_axis < 0 {
+                raw_axis + g_rank as i64
+            } else {
+                raw_axis
+            };
+            if axis < 0 || axis >= g_rank as i64 {
+                return Err(AdError::EvalFailed(format!(
+                    "concatenate dimension {raw_axis} out of range for rank {g_rank}"
+                )));
+            }
+            let axis = axis as usize;
 
             let g_dims: Vec<usize> = match g {
                 Value::Tensor(t) => t.shape.dims.iter().map(|&d| d as usize).collect(),
@@ -6390,7 +6406,7 @@ pub fn vjp(
                 }
                 let mut concat_params = BTreeMap::new();
                 concat_params.insert(
-                    "axis".to_owned(),
+                    "dimension".to_owned(),
                     params
                         .get("axis")
                         .cloned()
@@ -14728,7 +14744,7 @@ fn emit_symbolic_vjp_outputs(
         }
         let mut concat_params = BTreeMap::new();
         concat_params.insert(
-            "axis".to_owned(),
+            "dimension".to_owned(),
             params
                 .get("axis")
                 .cloned()
@@ -18659,47 +18675,85 @@ mod tests {
         // Split [2,4] on axis 1 into [0,1,3]. Only the last section contributes
         // to sum(section²); its siblings include both an empty section and
         // nonfinite primal data whose cotangents must be exactly zero.
-        let mut split = multi_ad_equation(Primitive::Split, &[1], &[2, 3, 4]);
-        split.params.insert("axis".to_owned(), "1".to_owned());
-        split.params.insert("sizes".to_owned(), "0,1,3".to_owned());
-        let f = Jaxpr::new(
-            vec![VarId(1)],
-            vec![],
-            vec![VarId(6)],
-            vec![
-                split,
-                multi_ad_equation(Primitive::Square, &[4], &[5]),
-                multi_ad_equation(Primitive::ReduceSum, &[5], &[6]),
-            ],
-        );
-        let tensor = |values: Vec<f64>| {
-            Value::Tensor(TensorValue::new_f64_values(Shape { dims: vec![2, 4] }, values).unwrap())
-        };
-        let x = tensor(vec![f64::NAN, 2.0, 3.0, 4.0, f64::INFINITY, 6.0, 7.0, 8.0]);
-        let tangent = tensor((1..=8).map(f64::from).collect());
-        let expected = tensor(vec![0.0, 4.0, 6.0, 8.0, 0.0, 12.0, 14.0, 16.0]);
-        assert_eq!(
-            grad_jaxpr(&f, std::slice::from_ref(&x)).unwrap(),
-            vec![expected.clone()]
-        );
-        let grad = build_grad_jaxpr(&f, &[0]).unwrap();
-        grad.validate_well_formed().unwrap();
-        assert_eq!(
-            fj_interpreters::eval_jaxpr(&grad, std::slice::from_ref(&x)).unwrap(),
-            vec![expected.clone()]
-        );
-        let hvp_ir = build_hvp_jaxpr(&f, &[0]).unwrap();
-        hvp_ir.validate_well_formed().unwrap();
-        assert_eq!(
-            fj_interpreters::eval_jaxpr(&hvp_ir, &[x.clone(), tangent.clone()]).unwrap(),
-            vec![expected]
-        );
-        let jvp_ir = build_jvp_jaxpr(&f).unwrap();
-        let symbolic = fj_interpreters::eval_jaxpr(&jvp_ir, &[x.clone(), tangent.clone()]).unwrap();
-        let direct = jvp(&f, &[x], &[tangent]).unwrap();
-        assert_eq!(symbolic[0], direct.primals[0]);
-        assert_eq!(symbolic[1], direct.tangents[0]);
-        assert_eq!(symbolic[1], Value::scalar_f64(356.0));
+        for axis in ["1", "-1"] {
+            let mut split = multi_ad_equation(Primitive::Split, &[1], &[2, 3, 4]);
+            split.params.insert("axis".to_owned(), axis.to_owned());
+            split.params.insert("sizes".to_owned(), "0,1,3".to_owned());
+            let f = Jaxpr::new(
+                vec![VarId(1)],
+                vec![],
+                vec![VarId(6)],
+                vec![
+                    split,
+                    multi_ad_equation(Primitive::Square, &[4], &[5]),
+                    multi_ad_equation(Primitive::ReduceSum, &[5], &[6]),
+                ],
+            );
+            let tensor = |values: Vec<f64>| {
+                Value::Tensor(
+                    TensorValue::new_f64_values(Shape { dims: vec![2, 4] }, values).unwrap(),
+                )
+            };
+            let x = tensor(vec![f64::NAN, 2.0, 3.0, 4.0, f64::INFINITY, 6.0, 7.0, 8.0]);
+            let tangent = tensor(vec![f64::INFINITY, 2.0, 3.0, 4.0, f64::NAN, 6.0, 7.0, 8.0]);
+            let expected = tensor(vec![0.0, 4.0, 6.0, 8.0, 0.0, 12.0, 14.0, 16.0]);
+            let split_params = &f.equations[0].params;
+            let sections =
+                eval_primitive_multi(Primitive::Split, std::slice::from_ref(&x), split_params)
+                    .unwrap();
+            let section_cotangents = eval_primitive_multi(
+                Primitive::Split,
+                std::slice::from_ref(&expected),
+                split_params,
+            )
+            .unwrap();
+            assert_eq!(
+                vjp(
+                    Primitive::Split,
+                    std::slice::from_ref(&x),
+                    &section_cotangents,
+                    &sections,
+                    split_params
+                )
+                .unwrap(),
+                vec![expected.clone()]
+            );
+            let concat_params = BTreeMap::from([("dimension".to_owned(), axis.to_owned())]);
+            assert_eq!(
+                vjp(
+                    Primitive::Concatenate,
+                    &sections,
+                    std::slice::from_ref(&expected),
+                    std::slice::from_ref(&x),
+                    &concat_params
+                )
+                .unwrap(),
+                section_cotangents
+            );
+            assert_eq!(
+                grad_jaxpr(&f, std::slice::from_ref(&x)).unwrap(),
+                vec![expected.clone()]
+            );
+            let grad = build_grad_jaxpr(&f, &[0]).unwrap();
+            grad.validate_well_formed().unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, std::slice::from_ref(&x)).unwrap(),
+                vec![expected.clone()]
+            );
+            let hvp_ir = build_hvp_jaxpr(&f, &[0]).unwrap();
+            hvp_ir.validate_well_formed().unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp_ir, &[x.clone(), tangent.clone()]).unwrap(),
+                vec![expected]
+            );
+            let jvp_ir = build_jvp_jaxpr(&f).unwrap();
+            let symbolic =
+                fj_interpreters::eval_jaxpr(&jvp_ir, &[x.clone(), tangent.clone()]).unwrap();
+            let direct = jvp(&f, &[x], &[tangent]).unwrap();
+            assert_eq!(symbolic[0], direct.primals[0]);
+            assert_eq!(symbolic[1], direct.tangents[0]);
+            assert_eq!(symbolic[1], Value::scalar_f64(356.0));
+        }
     }
 
     #[test]

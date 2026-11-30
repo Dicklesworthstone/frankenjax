@@ -4593,9 +4593,10 @@ fn infer_concatenate(
         });
     }
 
-    let axis = if let Some(raw_axis) = params.get("dimension") {
+    let raw_axis = if let Some(raw_axis) = params.get("dimension") {
         raw_axis
-            .parse::<usize>()
+            .trim()
+            .parse::<i64>()
             .map_err(|_| TraceError::InvalidPrimitiveParam {
                 primitive,
                 key: "dimension",
@@ -4606,12 +4607,18 @@ fn infer_concatenate(
     };
 
     let rank = inputs[0].shape.rank();
-    if axis >= rank {
+    let axis = if raw_axis < 0 {
+        raw_axis + rank as i64
+    } else {
+        raw_axis
+    };
+    if axis < 0 || axis >= rank as i64 {
         return Err(TraceError::ShapeInferenceFailed {
             primitive,
-            detail: format!("concat axis {} out of bounds for rank {}", axis, rank),
+            detail: format!("concat axis {} out of bounds for rank {}", raw_axis, rank),
         });
     }
+    let axis = axis as usize;
 
     let mut out_dims = inputs[0].shape.dims.clone();
     let out_dtype = inputs[0].dtype;
@@ -8181,6 +8188,17 @@ mod tests {
             )
             .unwrap(),
             vec![aval(&[2, 0]), aval(&[2, 1]), aval(&[2, 3])]
+        );
+        let join = BTreeMap::from([("dimension".to_owned(), "-1".to_owned())]);
+        assert_eq!(
+            super::infer_output_avals_with_arity(
+                Primitive::Concatenate,
+                &[aval(&[2, 0]), aval(&[2, 1]), aval(&[2, 3])],
+                &join,
+                1,
+            )
+            .unwrap(),
+            vec![input.clone()]
         );
 
         let even = BTreeMap::from([

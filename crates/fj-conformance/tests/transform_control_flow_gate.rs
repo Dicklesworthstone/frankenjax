@@ -51,6 +51,17 @@ fn transform_control_flow_matrix_has_required_rows() {
             "missing required case {required}: {report:#?}"
         );
     }
+
+    let empty_batch = report
+        .cases
+        .iter()
+        .find(|case| case.case_id == "vmap_empty_batch_fail_closed")
+        .expect("retained empty batch case");
+    assert_eq!(empty_batch.support_status, "supported");
+    assert_eq!(empty_batch.status, "pass");
+    assert_eq!(empty_batch.output_shapes, vec![vec![0]]);
+    assert_eq!(empty_batch.output_dtypes, vec!["i64".to_owned()]);
+    assert!(empty_batch.error_class.is_none());
 }
 
 #[test]
@@ -64,7 +75,7 @@ fn transform_control_flow_fail_closed_rows_are_typed() {
         .collect::<Vec<_>>();
     assert_eq!(fail_closed.len(), report.fail_closed_rows);
     assert!(
-        fail_closed.len() >= 3,
+        fail_closed.len() >= 2,
         "expected multiple fail-closed rows: {report:#?}"
     );
     for case in fail_closed {

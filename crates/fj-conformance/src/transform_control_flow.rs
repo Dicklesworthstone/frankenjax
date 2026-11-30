@@ -1405,6 +1405,8 @@ fn case_grad_vmap_vector_output_fail_closed() -> TransformControlFlowCase {
 }
 
 fn case_vmap_empty_batch_fail_closed() -> TransformControlFlowCase {
+    // Retain the artifact case ID while testing the now-supported empty shape
+    // contract, including dtype and arity rather than only empty contents.
     let inputs = vec![Value::vector_i64(&[]).expect("empty vector should build")];
     let transforms = [Transform::Vmap];
     let result = dispatch_outputs(
@@ -1413,18 +1415,39 @@ fn case_vmap_empty_batch_fail_closed() -> TransformControlFlowCase {
         &transforms,
         BTreeMap::new(),
     );
-    fail_closed_case(
-        "vmap_empty_batch_fail_closed",
-        "fj-dispatch",
-        &transforms,
-        None,
-        &["add"],
-        &inputs,
-        "unsupported:v1_empty_vmap_output_has_no_materialized_batch_shape",
-        result,
-        "transform_execution.empty_vmap_output",
-        "Strict mode rejects empty vmap batches until an explicit empty-output shape contract is carried through dispatch; hardened mode must not synthesize data.",
-    )
+    match result {
+        Ok(outputs) => supported_case(
+            CaseMetadata::new(
+                "vmap_empty_batch_fail_closed",
+                "fj-dispatch",
+                &transforms,
+                None,
+                &["add"],
+                &inputs,
+                "analytic:jax.vmap(lambda x: x + 1)(empty_i64_vector)",
+                "analytic_jax_semantics",
+                &[
+                    "crates/fj-dispatch/src/lib.rs::dispatch_vmap_empty_batch_preserves_shape_and_dtype",
+                    "crates/fj-api/tests/api_transform_suite.rs::vmap_axis_contract_empty_batch_shapes_dtypes_and_proof",
+                ],
+            ),
+            values_to_json(&inputs),
+            values_to_json(&outputs),
+            &outputs,
+            outputs == inputs,
+            "exact empty output arity, shape, dtype, and contents",
+        ),
+        Err(err) => supported_error_case(
+            "vmap_empty_batch_fail_closed",
+            "fj-dispatch",
+            &transforms,
+            None,
+            &["add"],
+            &inputs,
+            "analytic:jax.vmap(lambda x: x + 1)(empty_i64_vector)",
+            err,
+        ),
+    }
 }
 
 fn case_vmap_out_axes_none_nonconstant_fail_closed() -> TransformControlFlowCase {
@@ -1444,10 +1467,10 @@ fn case_vmap_out_axes_none_nonconstant_fail_closed() -> TransformControlFlowCase
         None,
         &["add"],
         &inputs,
-        "unsupported:v1_out_axes_none_requires_identical_outputs",
+        "unsupported:out_axes_none_requires_unbatched_output",
         result,
         "transform_execution.vmap_unmapped_output_mismatch",
-        "Strict mode refuses to collapse non-identical mapped outputs into an unmapped scalar; hardened mode preserves this deterministic mismatch error.",
+        "Strict mode requires an absent batch axis for out_axes=None, including when mapped values happen to be equal; hardened mode preserves the same batch metadata contract.",
     )
 }
 
@@ -2157,6 +2180,8 @@ fn transform_error_class(err: &TransformExecutionError) -> &'static str {
         TransformExecutionError::VmapAxesOutOfBounds { .. } => "vmap_axes_out_of_bounds",
         TransformExecutionError::VmapAxesCountMismatch { .. } => "vmap_axes_count_mismatch",
         TransformExecutionError::InvalidVmapAxisSpec { .. } => "invalid_vmap_axis_spec",
+        TransformExecutionError::InvalidVmapAxisSize { .. } => "invalid_vmap_axis_size",
+        TransformExecutionError::VmapAxisSizeRequired => "vmap_axis_size_required",
         TransformExecutionError::VmapUnmappedOutputMismatch => "vmap_unmapped_output_mismatch",
         TransformExecutionError::FiniteDiffGradFallbackDisabled { .. } => {
             "finite_diff_grad_fallback_disabled"

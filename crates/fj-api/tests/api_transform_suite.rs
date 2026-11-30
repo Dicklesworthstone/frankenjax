@@ -1502,8 +1502,36 @@ fn api_multi_output_split_jvp_and_weighted_vjp_compile() {
     assert_eq!(shapes.len(), 1);
     assert_eq!(shapes[0].shape.dims, [4]);
     assert_eq!(
-        jit(vjp_ir).call(args).unwrap(),
+        jit(vjp_ir.clone()).call(args).unwrap(),
         vec![Value::vector_f64(&[2.0, 3.0, 4.0, 5.0]).unwrap()],
+    );
+
+    let matrix = |width, values: &[f64]| {
+        Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape {
+                    dims: vec![2, width],
+                },
+                values
+                    .iter()
+                    .map(|value| fj_core::Literal::from_f64(*value))
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    };
+    let batched = vmap(vjp_ir)
+        .call(vec![
+            matrix(4, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            matrix(0, &[]),
+            matrix(1, &[2.0, 6.0]),
+            matrix(3, &[3.0, 4.0, 5.0, 7.0, 8.0, 9.0]),
+        ])
+        .expect("batched pullback normalizes the negative logical concatenate dimension");
+    assert_eq!(
+        batched,
+        vec![matrix(4, &[2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])]
     );
 }
 
@@ -1567,10 +1595,7 @@ fn api_multi_output_split_vmap_preserves_each_section() {
             TensorValue::new(
                 DType::F64,
                 Shape { dims },
-                values
-                    .into_iter()
-                    .map(|value: f64| fj_core::Literal::F64(value.to_bits()))
-                    .collect(),
+                values.into_iter().map(fj_core::Literal::from_f64).collect(),
             )
             .unwrap(),
         );
@@ -1596,4 +1621,33 @@ fn api_multi_output_split_vmap_preserves_each_section() {
             [2.0, 3.0, 4.0, 6.0, 7.0, 8.0]
         );
     }
+
+    let mut equal_sections = multi_output_split_jaxpr();
+    equal_sections.outvars = vec![VarId(1), VarId(2)];
+    equal_sections.equations[0].outputs = smallvec![VarId(1), VarId(2)];
+    equal_sections.equations[0]
+        .params
+        .insert("sizes".to_owned(), "2,2".to_owned());
+    let input = Value::Tensor(
+        TensorValue::new(
+            DType::I64,
+            Shape { dims: vec![2, 4] },
+            (1..=8).map(fj_core::Literal::I64).collect(),
+        )
+        .unwrap(),
+    );
+    let result = vmap(equal_sections)
+        .call(vec![input])
+        .expect("equal-size multi-output Split must not enter packed-output indexing");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].as_tensor().unwrap().shape.dims, [2, 2]);
+    assert_eq!(result[1].as_tensor().unwrap().shape.dims, [2, 2]);
+    assert_eq!(
+        result[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+        [1.0, 2.0, 5.0, 6.0]
+    );
+    assert_eq!(
+        result[1].as_tensor().unwrap().to_f64_vec().unwrap(),
+        [3.0, 4.0, 7.0, 8.0]
+    );
 }

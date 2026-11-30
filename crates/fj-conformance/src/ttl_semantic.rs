@@ -1118,6 +1118,12 @@ fn classify_transform_execution_error(err: &TransformExecutionError) -> String {
         TransformExecutionError::InvalidVmapAxisSpec { .. } => {
             "transform_execution.invalid_vmap_axis_spec"
         }
+        TransformExecutionError::InvalidVmapAxisSize { .. } => {
+            "transform_execution.invalid_vmap_axis_size"
+        }
+        TransformExecutionError::VmapAxisSizeRequired => {
+            "transform_execution.vmap_axis_size_required"
+        }
         TransformExecutionError::VmapUnmappedOutputMismatch => {
             "transform_execution.vmap_unmapped_output_mismatch"
         }
