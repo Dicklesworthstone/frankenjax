@@ -2339,20 +2339,6 @@ fn value_mul(a: &Value, b: &Value) -> Result<Value, AdError> {
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
-fn value_dot(a: &Value, b: &Value) -> Result<Value, AdError> {
-    eval_primitive(Primitive::Dot, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
-fn value_reduce_sum_all(value: &Value) -> Result<Value, AdError> {
-    eval_primitive(
-        Primitive::ReduceSum,
-        std::slice::from_ref(value),
-        &BTreeMap::new(),
-    )
-    .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
 /// Elementwise ∂/∂a of the regularized lower incomplete gamma P(a, x),
 /// used by the igamma/igammac gradient rules (JAX `igamma_grad_a`).
 fn igamma_grad_a_value(a: &Value, x: &Value) -> Result<Value, AdError> {
@@ -2908,292 +2894,209 @@ fn transpose_2d(a: &TensorValue) -> Result<Value, AdError> {
     .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
-fn vector_elements_f64(tensor: &TensorValue, context: &'static str) -> Result<Vec<f64>, AdError> {
-    if tensor.shape.rank() != 1 {
-        return Err(AdError::EvalFailed(format!(
-            "{context}: expected rank-1 tensor, got rank-{}",
-            tensor.shape.rank()
-        )));
-    }
-    tensor
-        .elements
-        .iter()
-        .map(|lit| {
-            lit.as_f64()
-                .ok_or_else(|| AdError::EvalFailed(format!("{context}: expected numeric tensor")))
-        })
-        .collect()
+// The forward dot_general result is laid out [batch, lhs free, rhs free].
+// Each transpose contracts the other operand's free axes against the corresponding
+// output axes, then moves the surviving axes back into the differentiated operand's order.
+struct DotPullback {
+    primitive: Primitive,
+    params: BTreeMap<String, String>,
+    transpose: Option<BTreeMap<String, String>>,
 }
 
-fn outer_product(lhs: &Value, rhs: &Value, context: &'static str) -> Result<Value, AdError> {
-    let lhs_tensor = tensor_value(lhs, context)?;
-    let rhs_tensor = tensor_value(rhs, context)?;
-    let lhs_values = vector_elements_f64(lhs_tensor, context)?;
-    let rhs_values = vector_elements_f64(rhs_tensor, context)?;
-    let mut elements = Vec::with_capacity(lhs_values.len() * rhs_values.len());
-    for lhs_value in &lhs_values {
-        for rhs_value in &rhs_values {
-            elements.push(Literal::from_f64(lhs_value * rhs_value));
-        }
+fn dot_pullbacks(
+    primitive: Primitive,
+    lhs: &Shape,
+    rhs: &Shape,
+    params: &BTreeMap<String, String>,
+) -> Result<[DotPullback; 2], AdError> {
+    fn axis_list(axes: &[usize]) -> String {
+        axes.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     }
-    TensorValue::new(
-        DType::F64,
-        Shape {
-            dims: vec![lhs_values.len() as u32, rhs_values.len() as u32],
-        },
-        elements,
-    )
-    .map(Value::Tensor)
-    .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
 
-fn dot_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, AdError> {
-    let a = &inputs[0];
-    let b = &inputs[1];
-    match (a, b) {
-        (Value::Scalar(_), Value::Scalar(_)) => Ok(vec![value_mul(g, b)?, value_mul(g, a)?]),
-        (Value::Scalar(_), Value::Tensor(_)) => {
-            let da = value_reduce_sum_all(&value_mul(g, b)?)?;
-            let db = value_mul(g, a)?;
-            Ok(vec![da, db])
+    let axes = |key: &str| -> Result<Vec<usize>, AdError> {
+        let raw = params.get(key).map_or("", String::as_str);
+        if raw.trim().is_empty() {
+            return Ok(vec![]);
         }
-        (Value::Tensor(_), Value::Scalar(_)) => {
-            let da = value_mul(g, b)?;
-            let db = value_reduce_sum_all(&value_mul(g, a)?)?;
-            Ok(vec![da, db])
+        raw.split(',')
+            .map(|s| {
+                s.trim()
+                    .parse()
+                    .map_err(|_| AdError::EvalFailed(format!("invalid {key} axis {s:?}")))
+            })
+            .collect()
+    };
+    let (lc, rc, lb, rb) = if primitive == Primitive::Dot {
+        if lhs.rank() == 0 || rhs.rank() == 0 {
+            return Ok(std::array::from_fn(|_| DotPullback {
+                primitive: Primitive::Mul,
+                params: BTreeMap::new(),
+                transpose: None,
+            }));
         }
-        (Value::Tensor(a_tensor), Value::Tensor(b_tensor)) => {
-            match (a_tensor.rank(), b_tensor.rank()) {
-                (1, 1) => Ok(vec![value_mul(g, b)?, value_mul(g, a)?]),
-                (2, 1) => {
-                    let da = outer_product(g, b, "dot VJP matrix-vector lhs cotangent")?;
-                    let a_t = transpose_2d(a_tensor)?;
-                    let db = value_dot(&a_t, g)?;
-                    Ok(vec![da, db])
-                }
-                (1, 2) => {
-                    let b_t = transpose_2d(b_tensor)?;
-                    let da = value_dot(g, &b_t)?;
-                    let db = outer_product(a, g, "dot VJP vector-matrix rhs cotangent")?;
-                    Ok(vec![da, db])
-                }
-                (2, 2) => {
-                    let b_t = transpose_2d(b_tensor)?;
-                    let da = value_dot(g, &b_t)?;
-                    let a_t = transpose_2d(a_tensor)?;
-                    let db = value_dot(&a_t, g)?;
-                    Ok(vec![da, db])
-                }
-                (a_rank, b_rank) => Err(AdError::EvalFailed(format!(
-                    "dot VJP supports scalar, vector, and rank-2 tensor inputs; got ranks {a_rank} and {b_rank}"
-                ))),
+        (
+            vec![lhs.rank() - 1],
+            vec![rhs.rank().saturating_sub(2)],
+            vec![],
+            vec![],
+        )
+    } else {
+        (
+            axes("lhs_contracting_dims")?,
+            axes("rhs_contracting_dims")?,
+            axes("lhs_batch_dims")?,
+            axes("rhs_batch_dims")?,
+        )
+    };
+    if lc.len() != rc.len() || lb.len() != rb.len() {
+        return Err(AdError::EvalFailed(
+            "unpaired dot_general dimension numbers".to_owned(),
+        ));
+    }
+    let free_axes = |shape: &Shape, contract: &[usize], batch: &[usize]| {
+        let mut used = vec![false; shape.rank()];
+        for &axis in contract.iter().chain(batch) {
+            if axis >= used.len() || std::mem::replace(&mut used[axis], true) {
+                return Err(AdError::EvalFailed(format!(
+                    "invalid or repeated dot_general axis {axis}"
+                )));
             }
         }
-    }
-}
-
-/// Transpose a dot_general VJP result from its natural contraction layout
-/// `[batch, free, contract]` back to the OPERAND's actual dim order.
-///
-/// `dim_order[p]` is the operand's original dim index occupying result position
-/// `p`. When that is already the identity (the operand was in canonical
-/// `[batch, free, contract]` order) the value is returned untouched, so the
-/// common jnp.matmul/einsum case stays transpose-free and bit-identical.
-fn transpose_grad_to_operand_order(
-    value: Value,
-    dim_order: &[usize],
-    rank: usize,
-) -> Result<Value, AdError> {
-    if dim_order.len() == rank && dim_order.iter().enumerate().all(|(p, &d)| p == d) {
-        return Ok(value);
-    }
-    // perm[d] = result position holding operand dim d → Transpose moves it home.
-    let mut perm = vec![0usize; rank];
-    for (p, &d) in dim_order.iter().enumerate() {
-        if d < rank {
-            perm[d] = p;
+        Ok((0..shape.rank()).filter(|&i| !used[i]).collect::<Vec<_>>())
+    };
+    let lf = free_axes(lhs, &lc, &lb)?;
+    let rf = free_axes(rhs, &rc, &rb)?;
+    for (&i, &j) in lc.iter().zip(&rc).chain(lb.iter().zip(&rb)) {
+        if lhs.dims[i] != rhs.dims[j] {
+            return Err(AdError::EvalFailed(
+                "paired dot_general axes have unequal sizes".to_owned(),
+            ));
         }
     }
-    let mut t_params = BTreeMap::new();
-    t_params.insert(
-        "permutation".to_string(),
-        perm.iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    eval_primitive(Primitive::Transpose, &[value], &t_params)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
+    let batch: Vec<_> = (0..lb.len()).collect();
+    let g_lf: Vec<_> = (lb.len()..lb.len() + lf.len()).collect();
+    let g_rf: Vec<_> = (lb.len() + lf.len()..lb.len() + lf.len() + rf.len()).collect();
+    let make = |left: &[usize],
+                right: &[usize],
+                left_batch: &[usize],
+                right_batch: &[usize],
+                order: Vec<usize>| {
+        let transpose = if order.iter().copied().eq(0..order.len()) {
+            None
+        } else {
+            let mut permutation = vec![0; order.len()];
+            for (i, axis) in order.into_iter().enumerate() {
+                permutation[axis] = i;
+            }
+            Some(BTreeMap::from([(
+                "permutation".to_owned(),
+                axis_list(&permutation),
+            )]))
+        };
+        // A full contraction has a scalar output seed. Its transpose scales the
+        // other operand and can still require a permutation of paired axes.
+        if batch.is_empty() && lf.is_empty() && rf.is_empty() {
+            DotPullback {
+                primitive: Primitive::Mul,
+                params: BTreeMap::new(),
+                transpose,
+            }
+        } else {
+            DotPullback {
+                primitive: Primitive::DotGeneral,
+                params: BTreeMap::from([
+                    ("lhs_contracting_dims".to_owned(), axis_list(left)),
+                    ("rhs_contracting_dims".to_owned(), axis_list(right)),
+                    ("lhs_batch_dims".to_owned(), axis_list(left_batch)),
+                    ("rhs_batch_dims".to_owned(), axis_list(right_batch)),
+                ]),
+                transpose,
+            }
+        }
+    };
+    // The surviving contraction axes come out in the OTHER operand's physical
+    // order, even if the dimension-number pairs were supplied out of order.
+    let paired = |from: &[usize], to: &[usize]| {
+        let mut pairs: Vec<_> = from.iter().copied().zip(to.iter().copied()).collect();
+        pairs.sort_unstable();
+        pairs.into_iter().map(|(_, axis)| axis).collect::<Vec<_>>()
+    };
+    let lhs_order = lb
+        .iter()
+        .chain(&lf)
+        .copied()
+        .chain(paired(&rc, &lc))
+        .collect();
+    let rhs_order = rb
+        .iter()
+        .copied()
+        .chain(paired(&lc, &rc))
+        .chain(rf.iter().copied())
+        .collect();
+    Ok([
+        make(&g_rf, &rf, &batch, &rb, lhs_order),
+        make(&lf, &g_lf, &lb, &batch, rhs_order),
+    ])
 }
 
-fn dot_general_vjp(
+fn contraction_vjp(
+    primitive: Primitive,
     inputs: &[Value],
     g: &Value,
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, AdError> {
-    let lhs_contracting = parse_dim_list(params.get("lhs_contracting_dims").map_or("", |s| s));
-    let rhs_contracting = parse_dim_list(params.get("rhs_contracting_dims").map_or("", |s| s));
-    let lhs_batch = parse_dim_list(params.get("lhs_batch_dims").map_or("", |s| s));
-    let rhs_batch = parse_dim_list(params.get("rhs_batch_dims").map_or("", |s| s));
-
-    let lhs = &inputs[0];
-    let rhs = &inputs[1];
-
-    let (lhs_tensor, rhs_tensor) = match (lhs, rhs) {
-        (Value::Tensor(l), Value::Tensor(r)) => (l, r),
-        _ => {
-            return Err(AdError::EvalFailed(
-                "dot_general VJP requires tensor inputs".into(),
-            ));
-        }
-    };
-
-    let lhs_rank = lhs_tensor.rank();
-    let rhs_rank = rhs_tensor.rank();
-
-    let lhs_free_dims: Vec<usize> = (0..lhs_rank)
-        .filter(|d| !lhs_contracting.contains(d) && !lhs_batch.contains(d))
-        .collect();
-    let rhs_free_dims: Vec<usize> = (0..rhs_rank)
-        .filter(|d| !rhs_contracting.contains(d) && !rhs_batch.contains(d))
-        .collect();
-
-    let mut d_lhs_params = BTreeMap::new();
-    // The forward output is laid out [batch, lhs_free, rhs_free], so the
-    // cotangent g's RHS-FREE dims sit at [nb+nlf .. nb+nlf+nrf]. grad_lhs
-    // contracts THOSE (against rhs's free dims), NOT g's lhs_free dims — using
-    // the lhs_free range here contracted the wrong axes (size-masked into a
-    // silently-wrong gradient whenever |lhs_free| == |rhs_free|).
-    let g_contracting: Vec<usize> = (lhs_batch.len() + lhs_free_dims.len()
-        ..lhs_batch.len() + lhs_free_dims.len() + rhs_free_dims.len())
-        .collect();
-    let rhs_new_contracting: Vec<usize> = rhs_free_dims.clone();
-    d_lhs_params.insert(
-        "lhs_contracting_dims".to_string(),
-        g_contracting
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_lhs_params.insert(
-        "rhs_contracting_dims".to_string(),
-        rhs_new_contracting
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_lhs_params.insert(
-        "lhs_batch_dims".to_string(),
-        (0..lhs_batch.len())
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_lhs_params.insert(
-        "rhs_batch_dims".to_string(),
-        rhs_batch
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-
-    let d_lhs = eval_primitive(
-        Primitive::DotGeneral,
-        &[g.clone(), rhs.clone()],
-        &d_lhs_params,
-    )
-    .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    // d_lhs comes out laid out [lhs_batch, lhs_free, lhs_contract]; restore lhs's
-    // actual dim order. The contract block follows ascending rhs-contracting
-    // position (paired back to the matching lhs-contracting dim).
-    let mut rhs_contract_pairs: Vec<(usize, usize)> = rhs_contracting
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(j, d)| (d, j))
-        .collect();
-    rhs_contract_pairs.sort_by_key(|&(d, _)| d);
-    let lhs_dim_order: Vec<usize> = lhs_batch
-        .iter()
-        .copied()
-        .chain(lhs_free_dims.iter().copied())
-        .chain(rhs_contract_pairs.iter().map(|&(_, j)| lhs_contracting[j]))
-        .collect();
-    let d_lhs = transpose_grad_to_operand_order(d_lhs, &lhs_dim_order, lhs_rank)?;
-
-    let mut d_rhs_params = BTreeMap::new();
-    let lhs_new_contracting: Vec<usize> = lhs_free_dims.clone();
-    let g_contracting_rhs: Vec<usize> =
-        (lhs_batch.len()..lhs_batch.len() + lhs_free_dims.len()).collect();
-    d_rhs_params.insert(
-        "lhs_contracting_dims".to_string(),
-        lhs_new_contracting
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_rhs_params.insert(
-        "rhs_contracting_dims".to_string(),
-        g_contracting_rhs
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_rhs_params.insert(
-        "lhs_batch_dims".to_string(),
-        lhs_batch
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    d_rhs_params.insert(
-        "rhs_batch_dims".to_string(),
-        (0..rhs_batch.len())
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-
-    let d_rhs = eval_primitive(
-        Primitive::DotGeneral,
-        &[lhs.clone(), g.clone()],
-        &d_rhs_params,
-    )
-    .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    // d_rhs comes out laid out [rhs_batch, rhs_contract, rhs_free]; restore rhs's
-    // actual dim order. The contract block follows ascending lhs-contracting
-    // position (paired back to the matching rhs-contracting dim).
-    let mut lhs_contract_pairs: Vec<(usize, usize)> = lhs_contracting
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(j, d)| (d, j))
-        .collect();
-    lhs_contract_pairs.sort_by_key(|&(d, _)| d);
-    let rhs_dim_order: Vec<usize> = rhs_batch
-        .iter()
-        .copied()
-        .chain(lhs_contract_pairs.iter().map(|&(_, j)| rhs_contracting[j]))
-        .chain(rhs_free_dims.iter().copied())
-        .collect();
-    let d_rhs = transpose_grad_to_operand_order(d_rhs, &rhs_dim_order, rhs_rank)?;
-
-    Ok(vec![d_lhs, d_rhs])
-}
-
-fn parse_dim_list(s: &str) -> Vec<usize> {
-    if s.trim().is_empty() {
-        return Vec::new();
+    require_input_arity(inputs, 2)?;
+    if primitive == Primitive::Dot
+        && matches!(
+            (&inputs[0], &inputs[1]),
+            (Value::Scalar(_), _) | (_, Value::Scalar(_))
+        )
+    {
+        let pullback = |operand: &Value, other: &Value| {
+            let product = value_mul(g, other)?;
+            if matches!((operand, other), (Value::Scalar(_), Value::Tensor(_))) {
+                eval_primitive(Primitive::ReduceSum, &[product], &BTreeMap::new())
+                    .map_err(|e| AdError::EvalFailed(e.to_string()))
+            } else {
+                Ok(product)
+            }
+        };
+        return Ok(vec![
+            pullback(&inputs[0], &inputs[1])?,
+            pullback(&inputs[1], &inputs[0])?,
+        ]);
     }
-    s.split(',')
-        .filter_map(|x| x.trim().parse::<usize>().ok())
-        .collect()
+    let shape = |v: &Value| match v {
+        Value::Scalar(_) => Shape::scalar(),
+        Value::Tensor(t) => t.shape.clone(),
+    };
+    let shapes = [shape(&inputs[0]), shape(&inputs[1])];
+    let plans = dot_pullbacks(primitive, &shapes[0], &shapes[1], params)?;
+    let mut grads = Vec::with_capacity(2);
+    for (index, plan) in plans.into_iter().enumerate() {
+        let operands = if index == 0 {
+            [g.clone(), inputs[1].clone()]
+        } else {
+            [inputs[0].clone(), g.clone()]
+        };
+        let mut grad = eval_primitive(plan.primitive, &operands, &plan.params)
+            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+        if let Some(transpose) = plan.transpose {
+            grad = eval_primitive(Primitive::Transpose, &[grad], &transpose)
+                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+        }
+        if shape(&grad) != shapes[index] {
+            return Err(AdError::EvalFailed(format!(
+                "{} cotangent shape mismatch for operand {index}",
+                primitive.as_str()
+            )));
+        }
+        grads.push(grad);
+    }
+    Ok(grads)
 }
 
 /// Extract the lower triangle (including diagonal) of a square matrix.
@@ -5134,8 +5037,7 @@ pub fn vjp(
             // Bitwise reductions are non-differentiable.
             Ok(vec![zeros_like(&inputs[0])])
         }
-        Primitive::Dot => dot_vjp(inputs, g),
-        Primitive::DotGeneral => dot_general_vjp(inputs, g, params),
+        Primitive::Dot | Primitive::DotGeneral => contraction_vjp(primitive, inputs, g, params),
         // Comparison ops have zero gradient
         Primitive::Eq
         | Primitive::Ne
@@ -15395,6 +15297,41 @@ fn emit_symbolic_vjp_outputs(
     if p_out.len() != 1 {
         return Err(AdError::UnsupportedPrimitive(eqn.primitive));
     }
+    if matches!(eqn.primitive, Primitive::Dot | Primitive::DotGeneral)
+        && let Some(avals) = var_avals
+        && let Some(cotangent) = output_cotangents[0]
+    {
+        let [lhs, rhs] = p_in.as_slice() else {
+            return Err(AdError::InputArity {
+                expected: 2,
+                actual: p_in.len(),
+            });
+        };
+        let plans = dot_pullbacks(
+            eqn.primitive,
+            &symbolic_atom_aval(lhs, avals)?.shape,
+            &symbolic_atom_aval(rhs, avals)?.shape,
+            params,
+        )?;
+        let mut grads = Vec::with_capacity(2);
+        for (index, plan) in plans.into_iter().enumerate() {
+            grads.push(need_input[index].then(|| {
+                let (left, right) = if index == 0 {
+                    (Atom::Var(cotangent), rhs.clone())
+                } else {
+                    (lhs.clone(), Atom::Var(cotangent))
+                };
+                let grad = builder.emit_binary_params(plan.primitive, left, right, plan.params);
+                match plan.transpose {
+                    Some(params) => {
+                        builder.emit_unary_params(Primitive::Transpose, Atom::Var(grad), params)
+                    }
+                    None => grad,
+                }
+            }));
+        }
+        return Ok(grads);
+    }
     match output_cotangents[0] {
         Some(cotangent) => emit_symbolic_vjp_equation(builder, eqn, cotangent, need_input),
         None => Ok(vec![None; p_in.len()]),
@@ -21059,6 +20996,117 @@ mod tests {
 
         assert_tensor_f64(&grads[0], &[2, 3], &[-4.5, -5.5, -6.5, 38.0, 48.0, 58.0]);
         assert_tensor_f64(&grads[1], &[3, 2], &[8.5, 11.0, 11.0, 13.0, 13.5, 15.0]);
+    }
+
+    #[test]
+    fn eager_and_symbolic_dot_pullbacks_preserve_tensor_axes_and_dtype() {
+        let cases = [
+            // Rectangular matrix-vector product: the matrix cotangent is an outer product.
+            (Primitive::Dot, vec![2, 3], vec![3], BTreeMap::new()),
+            // High-rank dot leaves both operands' prefix axes free.
+            (
+                Primitive::Dot,
+                vec![2, 1, 3],
+                vec![2, 3, 2],
+                BTreeMap::new(),
+            ),
+            // Batch and contraction axes occupy different positions on the two sides.
+            (
+                Primitive::DotGeneral,
+                vec![3, 2, 2],
+                vec![2, 3, 4],
+                BTreeMap::from([
+                    ("lhs_contracting_dims".to_owned(), "0".to_owned()),
+                    ("rhs_contracting_dims".to_owned(), "1".to_owned()),
+                    ("lhs_batch_dims".to_owned(), "2".to_owned()),
+                    ("rhs_batch_dims".to_owned(), "0".to_owned()),
+                ]),
+            ),
+            // The seed is scalar and the contraction pairs cross.
+            (
+                Primitive::DotGeneral,
+                vec![2, 3],
+                vec![3, 2],
+                BTreeMap::from([
+                    ("lhs_contracting_dims".to_owned(), "1,0".to_owned()),
+                    ("rhs_contracting_dims".to_owned(), "0,1".to_owned()),
+                ]),
+            ),
+        ];
+        for (primitive, lhs_shape, rhs_shape, params) in cases {
+            let operand = |shape: &[u32], offset: usize| {
+                let n: usize = shape.iter().map(|&d| d as usize).product();
+                let data: Vec<_> = (0..n).map(|i| ((i + offset) % 7) as f64 - 3.0).collect();
+                shaped_ad_value(DType::F32, shape, &data)
+            };
+            let args = [operand(&lhs_shape, 1), operand(&rhs_shape, 3)];
+            let mut eq = multi_ad_equation(primitive, &[1, 2], &[3]);
+            eq.params = params.clone();
+            let f = Jaxpr::new(vec![VarId(1), VarId(2)], vec![], vec![VarId(3)], vec![eq]);
+            let primal = eval_primitive(primitive, &args, &params).unwrap();
+            let seed = match primal {
+                Value::Scalar(_) => Value::scalar_f32(-2.0),
+                Value::Tensor(t) => operand(&t.shape.dims, 5),
+            };
+            let eager = vjp_single(primitive, &args, &seed, &params).unwrap();
+            let pullback =
+                build_vjp_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&args)).unwrap();
+            pullback.validate_well_formed().unwrap();
+            let symbolic = fj_interpreters::eval_jaxpr(
+                &pullback,
+                &[args[0].clone(), args[1].clone(), seed.clone()],
+            )
+            .unwrap();
+            assert_eq!(symbolic, eager);
+
+            // Independent oracle: a contraction is linear in each operand. Evaluating
+            // the primal at a basis vector gives one exact Jacobian column.
+            let weights = flatten_value_to_f64(&seed).unwrap();
+            for (k, grad) in eager.iter().enumerate() {
+                let target = args[k].as_tensor().unwrap();
+                assert_eq!(grad.as_tensor().unwrap().shape, target.shape);
+                assert_eq!(grad.dtype(), DType::F32);
+                let actual = flatten_value_to_f64(grad).unwrap();
+                for (i, &entry) in actual.iter().enumerate() {
+                    let mut basis = args.clone();
+                    basis[k] = basis_value_like(&args[k], i).unwrap();
+                    let column = eval_primitive(primitive, &basis, &params).unwrap();
+                    let expected = flatten_value_to_f64(&column)
+                        .unwrap()
+                        .iter()
+                        .zip(&weights)
+                        .map(|(v, w)| v * w)
+                        .sum::<f64>();
+                    assert_eq!(entry, expected, "{primitive:?} arg {k} coord {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_hvp_of_matrix_vector_loss_includes_mixed_partials() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Dot, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let a = tensor_f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let x = tensor_f64(&[2], &[5.0, 6.0]);
+        let da = zeros_like(&a);
+        let dx = tensor_f64(&[2], &[1.0, -1.0]);
+        let args = [a, x, da, dx];
+        let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&args[..2]))
+            .expect("lower forward-over-reverse AD");
+        hvp.validate_well_formed().unwrap();
+        let out = fj_interpreters::eval_jaxpr(&hvp, &args).unwrap();
+        // d(2(Ax)x^T) = 2(Av)x^T + 2(Ax)v^T and d(2A^TAx) = 2A^TAv.
+        assert_tensor_f64(&out[0], &[2, 2], &[24.0, -46.0, 68.0, -90.0]);
+        assert_tensor_f64(&out[1], &[2], &[-8.0, -12.0]);
     }
 
     fn scalar_complex128(value: &Value) -> (f64, f64) {
