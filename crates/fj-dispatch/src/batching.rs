@@ -11252,7 +11252,14 @@ mod tests {
     #[test]
     fn empty_factorization_batches_preserve_factor_shapes_and_dtypes() {
         let value = Value::Tensor(
-            TensorValue::new(DType::Complex64, Shape { dims: vec![3, 0, 2] }, vec![]).unwrap(),
+            TensorValue::new(
+                DType::Complex64,
+                Shape {
+                    dims: vec![3, 0, 2],
+                },
+                vec![],
+            )
+            .unwrap(),
         );
         for primitive in [Primitive::Qr, Primitive::Svd] {
             for full in [false, true] {
@@ -11368,10 +11375,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark: run with --ignored --nocapture"]
     fn bench_batch_svd_parallel_vs_serial() {
-        bench_factorization_batch(
-            Primitive::Svd,
-            &[(64, 16, 16), (64, 32, 32), (128, 32, 32)],
-        );
+        bench_factorization_batch(Primitive::Svd, &[(64, 16, 16), (64, 32, 32), (128, 32, 32)]);
     }
 
     #[test]

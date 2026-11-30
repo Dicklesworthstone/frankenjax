@@ -6164,7 +6164,7 @@ impl TracerRef {
         self.solve(&eye)
     }
 
-    /// Minimum-norm least-squares solution via a thin SVD, for vector or matrix RHS.
+    /// Minimum-norm least-squares solution with numerical rank determined by a thin SVD.
     pub fn lstsq(&self, rhs: &TracerRef) -> Result<TracerRef, TraceError> {
         rhs.validate_against_ctx(&self.ctx)?;
         let aval = self.aval();
@@ -6229,6 +6229,10 @@ impl TracerRef {
             _ => f64::EPSILON,
         };
         let (_, spectrum, _) = a.stop_gradient()?.svd(false)?;
+        // The QR normalization cancels analytically, but its two pullback
+        // terms can leave a roundoff-sized seed. Keep the rank-only SVD off
+        // the backward path, especially its wide right-singular-vector VJP.
+        let spectrum = spectrum.stop_gradient()?;
         let minimum = spectrum.reduce_min(None)?;
         let relative_cutoff = scalar(eps * f64::from(m.max(n)))?;
         let cutoff = spectrum.reduce_max(None)?.mul_op(&relative_cutoff)?;
@@ -12244,6 +12248,39 @@ mod tests {
         let result = fj_interpreters::eval_jaxpr(&closed.jaxpr, &[input]).unwrap();
         let vals = result[0].as_tensor().unwrap().to_f64_vec().unwrap();
         assert_eq!(vals, vec![10.0, 26.0, 42.0]);
+    }
+
+    #[test]
+    fn traced_lstsq_detaches_rank_spectrum_before_both_reductions() {
+        let aval = |dims: &[u32]| ShapedArray {
+            dtype: DType::Complex128,
+            shape: Shape { dims: dims.to_vec() },
+        };
+        let program = super::make_jaxpr_fallible(
+            |args| Ok(vec![args[0].lstsq(&args[1])?]),
+            vec![aval(&[2, 5]), aval(&[2])],
+        )
+        .unwrap();
+        let equations = &program.jaxpr.equations;
+        let rank_svd = equations.iter().find(|eq| eq.primitive == Primitive::Svd).unwrap();
+        // No seed can reach a rank-detection output, even when QR's scaling
+        // contributions do not sum to exactly zero in floating point.
+        let consumers: Vec<_> = equations
+            .iter()
+            .filter(|eq| {
+                eq.inputs.iter().any(|arg| {
+                    matches!(arg, fj_core::Atom::Var(v) if rank_svd.outputs.contains(v))
+                })
+            })
+            .collect();
+        assert_eq!(consumers.len(), 1);
+        let detached = consumers[0];
+        assert_eq!(detached.primitive, Primitive::StopGradient);
+        assert_eq!(detached.inputs.as_slice(), &[fj_core::Atom::Var(rank_svd.outputs[1])]);
+        for reduction in [Primitive::ReduceMin, Primitive::ReduceMax] {
+            let eq = equations.iter().find(|eq| eq.primitive == reduction).unwrap();
+            assert_eq!(eq.inputs.as_slice(), &[fj_core::Atom::Var(detached.outputs[0])]);
+        }
     }
 
     #[test]
