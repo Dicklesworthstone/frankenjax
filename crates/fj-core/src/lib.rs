@@ -7205,8 +7205,8 @@ mod tests {
     use super::{
         Atom, DType, Equation, Jaxpr, JaxprValidationError, Literal, LiteralBuffer, Primitive,
         ProgramSpec, Shape, TensorValue, TraceTransformLedger, Transform, Value, ValueError, VarId,
-        build_program, checked_axis0_dim, checked_vector_shape, verify_transform_composition,
-        verify_transform_composition_parts,
+        build_program, checked_axis0_dim, checked_vector_shape, jaxpr_fingerprint_sha256,
+        verify_transform_composition, verify_transform_composition_parts,
     };
     use proptest::prelude::*;
     use proptest::test_runner::{Config as ProptestConfig, TestCaseError, TestRunner};

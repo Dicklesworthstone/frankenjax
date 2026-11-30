@@ -7836,9 +7836,7 @@ fn batch_scan_sub_jaxpr(
         )));
     }
     let Some(batch_size) = batch_size_from_inputs(inputs)? else {
-        return Err(BatchError::InterpreterError(
-            "scan with sub_jaxprs in BatchTrace requires at least one batched input".to_owned(),
-        ));
+        return batch_sub_jaxpr_by_slices(equation, inputs);
     };
 
     let (const_inputs, state_inputs) = inputs.split_at(const_count);
@@ -8129,14 +8127,13 @@ fn batched_scan_xs_at(xs: &Value, scan_idx: usize) -> Result<Value, BatchError> 
         )));
     }
 
-    let inner_count = tensor.shape.dims[2..]
-        .iter()
-        .map(|dim| *dim as usize)
-        .product::<usize>()
-        .max(1);
+    // A lane contains scan_len contiguous items, each of which may itself
+    // be empty. Deriving the strides from storage also covers zero lanes.
+    let row_size = tensor.elements.len().checked_div(batch_size).unwrap_or(0);
+    let inner_count = row_size / scan_len;
     let mut elements = Vec::with_capacity(batch_size * inner_count);
     for batch_idx in 0..batch_size {
-        let start = (batch_idx * scan_len + scan_idx) * inner_count;
+        let start = batch_idx * row_size + scan_idx * inner_count;
         let end = start + inner_count;
         elements.extend_from_slice(&tensor.elements[start..end]);
     }
@@ -13395,6 +13392,71 @@ mod tests {
             extract_i64_vec(&outputs[1].value),
             vec![1, 3, 6, 10, 30, 60]
         );
+    }
+
+    #[test]
+    fn batched_scan_preserves_zero_width_items() {
+        // Each of two lanes scans three empty vectors. The body preserves
+        // the scalar carry and emits the item, so T is distinct from width.
+        let mut scan = make_scan_sub_jaxpr_control_flow_jaxpr(false);
+        scan.equations[0].sub_jaxprs[0] = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(1), VarId(2)],
+            vec![],
+        );
+        let xs = TensorValue::new_f64_values(Shape { dims: vec![2, 3, 0] }, vec![]).unwrap();
+        let carry = Value::scalar_i64(7);
+        let batched = batch_eval_jaxpr(
+            &scan,
+            &[
+                BatchTracer::unbatched(carry.clone()),
+                BatchTracer::batched(Value::Tensor(xs.clone()), 0),
+            ],
+        )
+        .unwrap();
+        for i in 0..2 {
+            let lane =
+                eval_jaxpr_with_consts(&scan, &[], &[carry.clone(), xs.slice_axis0(i).unwrap()])
+                    .unwrap();
+            for (actual, expected) in batched.iter().zip(lane) {
+                assert_eq!(actual.batch_dim, Some(0));
+                assert_eq!(
+                    actual.value.as_tensor().unwrap().slice_axis0(i).unwrap(),
+                    expected
+                );
+            }
+        }
+        assert_eq!(batched[1].value.as_tensor().unwrap().shape.dims, [2, 3, 0]);
+    }
+
+    #[test]
+    fn shared_scan_outputs_remain_unmapped() {
+        let mut scan = make_scan_sub_jaxpr_control_flow_jaxpr(true);
+        let carry = Value::scalar_i64(0);
+        let xs = make_i64_vector(&[1, 2, 3]);
+        let expected = eval_jaxpr_with_consts(&scan, &[], &[carry.clone(), xs.clone()]).unwrap();
+        // A separate mapped output makes this a vmap with both shared and
+        // mapped results. Neither scan output depends on the mapped input.
+        scan.invars.push(VarId(4));
+        scan.outvars.push(VarId(4));
+        let mapped = make_i64_vector(&[8, 9]);
+        let actual = batch_eval_jaxpr(
+            &scan,
+            &[
+                BatchTracer::unbatched(carry),
+                BatchTracer::unbatched(xs),
+                BatchTracer::batched(mapped.clone(), 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(actual.len(), 3);
+        for (output, value) in actual.iter().zip(expected) {
+            assert_eq!(output.batch_dim, None);
+            assert_eq!(output.value, value);
+        }
+        assert_eq!(actual[2].batch_dim, Some(0));
+        assert_eq!(actual[2].value, mapped);
     }
 
     #[test]
