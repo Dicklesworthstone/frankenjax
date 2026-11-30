@@ -429,7 +429,7 @@ fn metamorphic_equation_ordering_stability() {
         ProgramSpec::SinX,
     ] {
         let reference = build_program(spec);
-        let ref_fp = reference.canonical_fingerprint().to_owned();
+        let ref_fp = reference.canonical_fingerprint();
         let ref_eqn_count = reference.equations.len();
 
         for _ in 0..50 {
@@ -437,7 +437,7 @@ fn metamorphic_equation_ordering_stability() {
             assert_eq!(rebuilt.equations.len(), ref_eqn_count);
             assert_eq!(
                 rebuilt.canonical_fingerprint(),
-                &ref_fp,
+                ref_fp,
                 "equation ordering should be stable for {spec:?}"
             );
 

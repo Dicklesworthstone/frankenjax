@@ -32,7 +32,7 @@ pub fn golden_key_refs() -> Vec<GoldenKeyRef> {
     vec![
         GoldenKeyRef {
             description: "empty program, strict mode, no transforms",
-            expected_digest_hex: "e26dbe3826d170f0c5b279392919ebb7fc28d2f6165a836f59c827a65ff8540d",
+            expected_digest_hex: "2cff1652e1edc78c0df4273cd7e2d100f782e50b18856ffd2dfe436d4f7b5097",
             input: CacheKeyInput {
                 mode: CompatibilityMode::Strict,
                 backend: "cpu".to_owned(),
@@ -45,7 +45,7 @@ pub fn golden_key_refs() -> Vec<GoldenKeyRef> {
         },
         GoldenKeyRef {
             description: "empty program, hardened mode, jit transform",
-            expected_digest_hex: "5be109dd4dbf409f4bdf42d75bb797de2e474a2388610c0d591c45fa6d37fc4e",
+            expected_digest_hex: "6dade16a3171d95bac1a66781d0d77822ea2ebdcb1b7b2ab67cb26f37494249c",
             input: CacheKeyInput {
                 mode: CompatibilityMode::Hardened,
                 backend: "cpu".to_owned(),
@@ -58,7 +58,7 @@ pub fn golden_key_refs() -> Vec<GoldenKeyRef> {
         },
         GoldenKeyRef {
             description: "empty program, strict mode, custom hook",
-            expected_digest_hex: "bcf7cdbaac5a737150e3955476f3531acc94ea92c6c547f90df580610b291ca6",
+            expected_digest_hex: "2039cd90eb4751f22239187ff0b36472a873a890eb832e62e3274d1d7eddef12",
             input: CacheKeyInput {
                 mode: CompatibilityMode::Strict,
                 backend: "cpu".to_owned(),

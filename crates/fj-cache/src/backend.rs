@@ -419,8 +419,8 @@ mod tests {
     #[test]
     fn in_memory_keys_include_namespace_and_digest() {
         let mut cache = InMemoryCache::new();
-        let current_namespace_key = test_key_with_namespace("fjx-v2", "aabb");
-        let legacy_namespace_key = test_key_with_namespace("fjx-v1", "aabb");
+        let current_namespace_key = test_key_with_namespace(crate::CACHE_KEY_NAMESPACE, "aabb");
+        let legacy_namespace_key = test_key_with_namespace("fjx-v2", "aabb");
 
         cache.put(&current_namespace_key, test_artifact(b"current"));
 

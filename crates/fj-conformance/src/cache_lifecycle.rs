@@ -277,13 +277,13 @@ fn scenario_namespace_version_material() -> CacheLifecycleScenario {
         namespace: CACHE_KEY_NAMESPACE,
         digest_hex: digest_hex.clone(),
     };
-    let next = CacheKey {
-        namespace: "fjx-v3",
+    let previous = CacheKey {
+        namespace: "fjx-v2",
         digest_hex,
     };
     let current_key = current.as_string();
-    let next_key = next.as_string();
-    let separated = !matches!(current_key.cmp(&next_key), std::cmp::Ordering::Equal);
+    let previous_key = previous.as_string();
+    let separated = !matches!(current_key.cmp(&previous_key), std::cmp::Ordering::Equal);
     scenario!(
         "namespace_version_material",
         separated,
@@ -295,7 +295,7 @@ fn scenario_namespace_version_material() -> CacheLifecycleScenario {
             "namespace version aliased".to_owned()
         },
         Some(current_key),
-        Some(next_key),
+        Some(previous_key),
         &["namespace-version-material"],
     )
 }

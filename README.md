@@ -501,11 +501,14 @@ The algorithm:
 Every compilation/execution configuration gets a deterministic SHA-256 cache key:
 
 ```
-fjx-v2-<sha256hex> = SHA-256(
-    length-framed(mode, backend, transforms, compile_options, custom_hook,
-                  unknown_features, jaxpr_fingerprint)
+fjx-v3-<sha256hex>
+sha256hex = SHA-256(
+    length-framed(payload_version, mode, backend, transforms, compile_options,
+                  custom_hook, unknown_features, jaxpr_fingerprint)
 )
 ```
+
+Generation 3 includes the versioned Jaxpr fingerprint. After an upgrade, the first lookup for each program misses the previous generation’s entry and rebuilds the artifact under its new key.
 
 The Jaxpr fingerprint recursively hashes the equation structure (primitives, arities, parameters, sub-Jaxprs). Transform ordering matters: `grad,vmap` and `vmap,grad` produce different keys. Compile options are sorted (BTreeMap) for deterministic ordering, and every user-controlled string is length-framed so delimiter-like material cannot alias another configuration.
 

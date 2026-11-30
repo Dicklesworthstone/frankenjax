@@ -528,10 +528,10 @@ mod tests {
             namespace: CACHE_KEY_NAMESPACE,
             digest_hex: digest_hex.clone(),
         };
-        let next = CacheKey {
-            namespace: "fjx-v3",
+        let previous = CacheKey {
+            namespace: "fjx-v2",
             digest_hex,
         };
-        assert_ne!(current.as_string(), next.as_string());
+        assert_ne!(current.as_string(), previous.as_string());
     }
 }

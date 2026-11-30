@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-pub const CACHE_KEY_NAMESPACE: &str = "fjx-v2";
-const CACHE_KEY_PAYLOAD_VERSION: &str = "2";
+pub const CACHE_KEY_NAMESPACE: &str = "fjx-v3";
+const CACHE_KEY_PAYLOAD_VERSION: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheKeyInput {
