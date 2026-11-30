@@ -13526,6 +13526,27 @@ impl SymbolicJaxprBuilder {
         self.emit_binary(Primitive::Add, Atom::Var(a), Atom::Var(b))
     }
 
+    fn emit_balanced_eq_weight(&mut self, candidate: Atom, ans: Atom, other: Atom) -> VarId {
+        // Match the concrete JVP/VJP convention: ties share the derivative,
+        // while a NaN result (equal to neither operand) gives both weights zero.
+        // AD constants use the current derivative dtype, including F32.
+        let candidate_matches = self.emit_binary(Primitive::Eq, candidate, ans.clone());
+        let other_matches = self.emit_binary(Primitive::Eq, other, ans);
+        let numerator = self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(candidate_matches),
+            self.const_atom(1.0),
+            self.const_atom(0.0),
+        );
+        let denominator = self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(other_matches),
+            self.const_atom(2.0),
+            self.const_atom(1.0),
+        );
+        self.emit_binary(Primitive::Div, Atom::Var(numerator), Atom::Var(denominator))
+    }
+
 
     fn emit_unit_slices(&mut self, input: Atom, axis: usize, length: u32) -> Vec<Atom> {
         if length == 1 {
@@ -14251,13 +14272,12 @@ fn emit_symbolic_jvp_equation(
                 builder.emit_binary(Primitive::Add, Atom::Var(da_term), Atom::Var(db_term))
             }
         }
-        Primitive::Max => {
-            let ge = builder.emit_binary(Primitive::Ge, p(0), p(1));
-            builder.emit_ternary(Primitive::Select, Atom::Var(ge), t(0), t(1))
-        }
-        Primitive::Min => {
-            let le = builder.emit_binary(Primitive::Le, p(0), p(1));
-            builder.emit_ternary(Primitive::Select, Atom::Var(le), t(0), t(1))
+        Primitive::Max | Primitive::Min => {
+            let lhs_weight = builder.emit_balanced_eq_weight(p(0), Atom::Var(p_out[0]), p(1));
+            let rhs_weight = builder.emit_balanced_eq_weight(p(1), Atom::Var(p_out[0]), p(0));
+            let lhs = builder.emit_binary(Primitive::Mul, t(0), Atom::Var(lhs_weight));
+            let rhs = builder.emit_binary(Primitive::Mul, t(1), Atom::Var(rhs_weight));
+            builder.emit_binary(Primitive::Add, Atom::Var(lhs), Atom::Var(rhs))
         }
         Primitive::Atan2 => {
             let x2 = builder.emit_binary(Primitive::Mul, p(0), p(0));
@@ -15393,25 +15413,14 @@ fn emit_symbolic_vjp_equation(
             });
             Ok(vec![g0, g1])
         }
-        Primitive::Max => {
-            let ge = builder.emit_binary(Primitive::Ge, p(0), p(1));
-            let zero = builder.emit_zeros_like(g());
+        Primitive::Max | Primitive::Min => {
             let g0 = need_input[0].then(|| {
-                builder.emit_ternary(Primitive::Select, Atom::Var(ge), g(), Atom::Var(zero))
+                let weight = builder.emit_balanced_eq_weight(p(0), Atom::Var(p_out[0]), p(1));
+                builder.emit_binary(Primitive::Mul, g(), Atom::Var(weight))
             });
             let g1 = need_input[1].then(|| {
-                builder.emit_ternary(Primitive::Select, Atom::Var(ge), Atom::Var(zero), g())
-            });
-            Ok(vec![g0, g1])
-        }
-        Primitive::Min => {
-            let le = builder.emit_binary(Primitive::Le, p(0), p(1));
-            let zero = builder.emit_zeros_like(g());
-            let g0 = need_input[0].then(|| {
-                builder.emit_ternary(Primitive::Select, Atom::Var(le), g(), Atom::Var(zero))
-            });
-            let g1 = need_input[1].then(|| {
-                builder.emit_ternary(Primitive::Select, Atom::Var(le), Atom::Var(zero), g())
+                let weight = builder.emit_balanced_eq_weight(p(1), Atom::Var(p_out[0]), p(0));
+                builder.emit_binary(Primitive::Mul, g(), Atom::Var(weight))
             });
             Ok(vec![g0, g1])
         }
@@ -19125,6 +19134,149 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn symbolic_minmax_matches_balanced_ties_and_nonfinite_primal_rules() {
+        for primitive in [Primitive::Max, Primitive::Min] {
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(3)],
+                vec![multi_ad_equation(primitive, &[1, 2], &[3])],
+            );
+            let grad = build_grad_jaxpr(&f, &[0, 1]).unwrap();
+            let forward = build_jvp_jaxpr(&f).unwrap();
+            grad.validate_well_formed().unwrap();
+            forward.validate_well_formed().unwrap();
+            for (lhs, rhs, max_weights, min_weights) in [
+                (2.0, 2.0, [0.5, 0.5], [0.5, 0.5]),
+                (0.0, -0.0, [0.5, 0.5], [0.5, 0.5]),
+                (-3.0, 2.0, [0.0, 1.0], [1.0, 0.0]),
+                (2.0, -3.0, [1.0, 0.0], [0.0, 1.0]),
+                (f64::INFINITY, f64::INFINITY, [0.5, 0.5], [0.5, 0.5]),
+                (f64::NEG_INFINITY, f64::NEG_INFINITY, [0.5, 0.5], [0.5, 0.5]),
+                (f64::NAN, 2.0, [0.0, 0.0], [0.0, 0.0]),
+                (2.0, f64::NAN, [0.0, 0.0], [0.0, 0.0]),
+                (f64::NAN, f64::NAN, [0.0, 0.0], [0.0, 0.0]),
+            ] {
+                let weights = if primitive == Primitive::Max {
+                    max_weights
+                } else {
+                    min_weights
+                };
+                let inputs = [Value::scalar_f64(lhs), Value::scalar_f64(rhs)];
+                let expected = weights.map(Value::scalar_f64).to_vec();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                    expected
+                );
+                assert_eq!(grad_jaxpr(&f, &inputs).unwrap(), expected);
+
+                let tangents = [Value::scalar_f64(2.0), Value::scalar_f64(6.0)];
+                let args = [inputs.to_vec(), tangents.to_vec()].concat();
+                let result = fj_interpreters::eval_jaxpr(&forward, &args).unwrap();
+                let expected_tangent = Value::scalar_f64(2.0 * weights[0] + 6.0 * weights[1]);
+                assert_eq!(result[1], expected_tangent);
+                assert_eq!(
+                    jvp(&f, &inputs, &tangents).unwrap().tangents[0],
+                    expected_tangent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_minmax_balanced_ties_compose_through_second_derivatives() {
+        // The JAX tie convention fixes each local weight at 1/2, so for
+        // min(x,y)^2 or max(x,y)^2 at x=y=2 the gradient is (2,2), and
+        // differentiating either gradient gives (1/2,1/2).
+        for primitive in [Primitive::Max, Primitive::Min] {
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(4)],
+                vec![
+                    multi_ad_equation(primitive, &[1, 2], &[3]),
+                    multi_ad_equation(Primitive::Square, &[3], &[4]),
+                ],
+            );
+            let inputs = [Value::scalar_f64(2.0), Value::scalar_f64(2.0)];
+            let avals = symbolic_input_avals(&inputs);
+            for argnum in [0, 1] {
+                let first = build_grad_jaxpr_with_avals(&f, &[argnum], &avals).unwrap();
+                let second = build_grad_jaxpr_with_avals(&first, &[0, 1], &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&first, &inputs).unwrap(),
+                    vec![Value::scalar_f64(2.0)]
+                );
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&second, &inputs).unwrap(),
+                    vec![Value::scalar_f64(0.5), Value::scalar_f64(0.5)]
+                );
+            }
+            let hessian = hessian_jaxpr(&f, &inputs).unwrap();
+            assert_eq!(
+                hessian.as_tensor().unwrap().to_f64_vec().unwrap(),
+                vec![0.5; 4]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_minmax_balanced_ties_preserve_f32_broadcast_gradients_and_hvp() {
+        for (primitive, expected_gradient, expected_hvp) in [
+            (
+                Primitive::Max,
+                [0.0, 1.0, 6.0, 3.0],
+                [0.0, 6.0, 12.0, 22.0],
+            ),
+            (
+                Primitive::Min,
+                [-4.0, 1.0, 0.0, 3.0],
+                [4.0, 6.0, 0.0, 22.0],
+            ),
+        ] {
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(5)],
+                vec![
+                    multi_ad_equation(primitive, &[1, 2], &[3]),
+                    multi_ad_equation(Primitive::Square, &[3], &[4]),
+                    multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                ],
+            );
+            let inputs = [
+                shaped_ad_value(DType::F32, &[3], &[-2.0, 1.0, 3.0]),
+                Value::scalar_f32(1.0),
+            ];
+            let directions = [
+                shaped_ad_value(DType::F32, &[3], &[2.0, 4.0, 6.0]),
+                Value::scalar_f32(8.0),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let grad = build_grad_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            let expected = |values: &[f64; 4]| {
+                vec![
+                    shaped_ad_value(DType::F32, &[3], &values[..3]),
+                    Value::scalar_f32(values[3] as f32),
+                ]
+            };
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                expected(&expected_gradient)
+            );
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(
+                    &hvp,
+                    &[inputs.to_vec(), directions.to_vec()].concat(),
+                )
+                .unwrap(),
+                expected(&expected_hvp)
+            );
+        }
     }
 
     #[test]
