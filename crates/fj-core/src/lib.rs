@@ -126,6 +126,22 @@ pub enum DType {
     Complex128,
 }
 
+/// Inexact result type for a linear solve, shared by tracing and execution.
+/// Integer-only systems use the evaluator's default F64 precision.
+#[must_use]
+pub fn solve_result_dtype(a: DType, b: DType) -> DType {
+    use DType::*;
+    match (a, b) {
+        (Complex128, _) | (_, Complex128) | (Complex64, F64) | (F64, Complex64) => Complex128,
+        (Complex64, _) | (_, Complex64) => Complex64,
+        (F64, _) | (_, F64) => F64,
+        (F32, _) | (_, F32) | (F16, BF16) | (BF16, F16) => F32,
+        (F16, _) | (_, F16) => F16,
+        (BF16, _) | (_, BF16) => BF16,
+        _ => F64,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
     pub dims: Vec<u32>,

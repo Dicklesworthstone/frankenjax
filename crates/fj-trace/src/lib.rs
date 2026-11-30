@@ -3926,24 +3926,22 @@ fn infer_solve(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
         });
     }
     let n = expect_square_trailing_dims(primitive, a)?;
-    if b.shape.rank() == 0 || b.shape.dims[0] != n {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "solve: b leading dim must equal {n}, got shape {:?}",
-                b.shape.dims
-            ),
-        });
-    }
-    // eval_solve promotes integer/bool inputs to a floating dtype; the result
-    // shape matches b ([n] or [n, k]).
-    let output_dtype = match promote_dtype(a.dtype, b.dtype) {
-        dt @ (DType::F16 | DType::BF16 | DType::F32 | DType::F64) => dt,
-        _ => DType::F64,
+    let shape = match b.shape.dims.as_slice() {
+        [] if n == 1 => Shape::vector(1),
+        [rows] | [rows, _] if *rows == n => b.shape.clone(),
+        _ => {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive,
+                detail: format!(
+                    "solve: expected RHS shape [{n}] or [{n}, k], got {:?}",
+                    b.shape.dims
+                ),
+            });
+        }
     };
     Ok(vec![ShapedArray {
-        dtype: output_dtype,
-        shape: b.shape.clone(),
+        dtype: fj_core::solve_result_dtype(a.dtype, b.dtype),
+        shape,
     }])
 }
 
@@ -12178,6 +12176,63 @@ mod tests {
         let result = fj_interpreters::eval_jaxpr(&closed.jaxpr, &[input]).unwrap();
         let vals = result[0].as_tensor().unwrap().to_f64_vec().unwrap();
         assert_eq!(vals, vec![10.0, 26.0, 42.0]);
+    }
+
+    #[test]
+    fn solve_trace_and_eval_agree_on_rhs_rank_and_complex_precision() {
+        use super::{infer_solve, make_jaxpr_fallible};
+
+        let column = Shape { dims: vec![2, 1] };
+        let square = Shape { dims: vec![2, 2] };
+        let real_a = Value::Tensor(
+            TensorValue::new_f64_values(square.clone(), vec![2.0, 0.0, 0.0, 4.0]).unwrap(),
+        );
+        let complex_a = Value::Tensor(
+            TensorValue::new_complex_values(
+                DType::Complex64,
+                square,
+                vec![(2.0, 0.0), (0.0, 0.0), (0.0, 0.0), (4.0, 0.0)],
+            )
+            .unwrap(),
+        );
+        let real_column = |values| {
+            Value::Tensor(TensorValue::new_f64_values(column.clone(), values).unwrap())
+        };
+        let complex_column = |dtype, values| {
+            Value::Tensor(TensorValue::new_complex_values(dtype, column.clone(), values).unwrap())
+        };
+        let complex_b = complex_column(DType::Complex64, vec![(6.0, 4.0), (8.0, -4.0)]);
+        let expected = |dtype| complex_column(dtype, vec![(3.0, 2.0), (2.0, -1.0)]);
+        for (a, b, x) in [
+            (
+                real_a.clone(),
+                real_column(vec![6.0, 8.0]),
+                real_column(vec![3.0, 2.0]),
+            ),
+            (real_a, complex_b.clone(), expected(DType::Complex128)),
+            (complex_a, complex_b, expected(DType::Complex64)),
+        ] {
+            let inputs = [a, b];
+            let avals = inputs.iter().map(ShapedArray::from_value).collect();
+            let program = make_jaxpr_fallible(
+                |args| {
+                    let sol = args[0].solve(&args[1])?;
+                    assert_eq!(sol.aval(), &ShapedArray::from_value(&x));
+                    Ok(vec![sol])
+                },
+                avals,
+            )
+            .unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&program.jaxpr, &inputs).unwrap(),
+                [x]
+            );
+        }
+        let aval = |dims| ShapedArray {
+            dtype: DType::F64,
+            shape: Shape { dims },
+        };
+        assert!(infer_solve(&[aval(vec![2, 2]), aval(vec![2, 1, 1])]).is_err());
     }
 
     #[test]

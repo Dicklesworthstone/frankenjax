@@ -4293,21 +4293,16 @@ pub(crate) fn eval_solve(
     // supports complex). The result of a solve is inexact, so integer/bool inputs
     // promote to a floating dtype.
     let dtype_b = inputs[1].dtype();
-    if matches!(dtype_a, DType::Complex64 | DType::Complex128)
-        || matches!(dtype_b, DType::Complex64 | DType::Complex128)
-    {
-        return eval_solve_complex(primitive, &a, n, &inputs[1], dtype_a, dtype_b);
+    let output_dtype = fj_core::solve_result_dtype(dtype_a, dtype_b);
+    if matches!(output_dtype, DType::Complex64 | DType::Complex128) {
+        return eval_solve_complex(primitive, &a, n, &inputs[1], output_dtype);
     }
-    let output_dtype = match promote_dtype(dtype_a, dtype_b) {
-        dt @ (DType::F16 | DType::BF16 | DType::F32 | DType::F64) => dt,
-        _ => DType::F64,
-    };
 
     // Handle vector or matrix b
     let (b_rows, b_cols, b_elements) = match &inputs[1] {
         Value::Tensor(t) => {
-            if t.rank() == 1 {
-                let len = t.shape.dims[0] as usize;
+            if t.rank() <= 1 {
+                let len = t.shape.dims.first().copied().unwrap_or(1) as usize;
                 let elems: Vec<f64> = t.elements.iter().filter_map(|l| l.as_f64()).collect();
                 if elems.len() != len {
                     return Err(EvalError::TypeMismatch {
@@ -4383,15 +4378,10 @@ pub(crate) fn eval_solve(
         .map(|&v| linalg_literal_from_f64(output_dtype, v))
         .collect();
 
-    let shape = if b_cols == 1 {
-        Shape {
-            dims: vec![n as u32],
-        }
-    } else {
-        Shape {
-            dims: vec![n as u32, b_cols as u32],
-        }
-    };
+    let shape = inputs[1]
+        .as_tensor()
+        .filter(|rhs| rhs.rank() > 0)
+        .map_or_else(|| Shape::vector(1), |rhs| rhs.shape.clone());
 
     let tensor =
         TensorValue::new(output_dtype, shape, elements).map_err(EvalError::InvalidTensor)?;
@@ -4409,8 +4399,7 @@ fn eval_solve_complex(
     a: &[(f64, f64)],
     n: usize,
     b_val: &Value,
-    dtype_a: DType,
-    dtype_b: DType,
+    out_dtype: DType,
 ) -> Result<Value, EvalError> {
     let to_c = |lit: &Literal| -> Option<(f64, f64)> {
         lit.as_complex128()
@@ -4422,8 +4411,8 @@ fn eval_solve_complex(
         detail: "b must have numeric elements",
     };
     let (b_rows, b_cols, is_vector, b_elems): (usize, usize, bool, Vec<(f64, f64)>) = match b_val {
-        Value::Tensor(t) if t.rank() == 1 => {
-            let len = t.shape.dims[0] as usize;
+        Value::Tensor(t) if t.rank() <= 1 => {
+            let len = t.shape.dims.first().copied().unwrap_or(1) as usize;
             let e: Option<Vec<_>> = t.elements.iter().map(&to_c).collect();
             (len, 1, true, e.ok_or(numeric_err)?)
         }
@@ -4457,13 +4446,6 @@ fn eval_solve_complex(
     // Singular A divides through to inf/NaN (not an error), matching the real path.
     let x = complex_solve_system(a, &b_elems, n, b_cols);
 
-    let wide = matches!(dtype_a, DType::Complex128 | DType::F64)
-        || matches!(dtype_b, DType::Complex128 | DType::F64);
-    let out_dtype = if wide {
-        DType::Complex128
-    } else {
-        DType::Complex64
-    };
     let elements: Vec<Literal> = x
         .iter()
         .map(|&(re, im)| match out_dtype {

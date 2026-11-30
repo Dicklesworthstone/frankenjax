@@ -2363,12 +2363,8 @@ fn infer_solve_output_avals(input_avals: &[AbstractValue]) -> Vec<AbstractValue>
     let (Some(a), Some(b)) = (input_avals.first(), input_avals.get(1)) else {
         return input_avals.first().cloned().into_iter().collect();
     };
-    let dtype = match fj_lax::promote_dtype_public(a.dtype, b.dtype) {
-        dt @ (DType::F16 | DType::BF16 | DType::F32 | DType::F64) => dt,
-        _ => DType::F64,
-    };
     vec![AbstractValue {
-        dtype,
+        dtype: fj_core::solve_result_dtype(a.dtype, b.dtype),
         shape: b.shape.clone(),
     }]
 }
