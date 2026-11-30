@@ -10562,7 +10562,6 @@ fn tensor_value<'a>(value: &'a Value, context: &'static str) -> Result<&'a Tenso
 // ── Linear algebra matrix helpers ──────────────────────────────────
 
 /// Extract row-major f64 matrix data from a rank-2 tensor Value.
-
 fn extract_matrix_f64(v: &Value) -> Result<(usize, usize, Vec<f64>), AdError> {
     let t = v
         .as_tensor()

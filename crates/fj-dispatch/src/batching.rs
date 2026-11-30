@@ -577,13 +577,16 @@ fn apply_batch_rule_multi(
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<BatchTracer>, BatchError> {
     match primitive {
-        Primitive::Qr => batch_qr_multi(inputs, params),
+        // Use the same factorizations as an unbatched call, including their
+        // complex arithmetic, scale handling, and rank-deficient bases.
+        Primitive::Qr | Primitive::Svd => {
+            batch_passthrough_leading_multi(primitive, inputs, params)
+        }
         // A variadic sort applies one permutation to all keys and payloads.
         Primitive::Sort if inputs.len() > 1 => {
             batch_passthrough_leading_multi(primitive, inputs, params)
         }
         Primitive::Eigh => batch_eigh_multi(inputs, params),
-        Primitive::Svd => batch_svd_multi(inputs, params),
         // LU is multi-output (packed LU, pivots, permutation) and has no
         // stacked fast path; the generic per-slice batcher runs lu() on each
         // batch element and stacks every output, matching JAX's batched LU.
@@ -4019,367 +4022,6 @@ fn batch_cholesky(
         .map_err(|e| BatchError::TensorError(e.to_string()))
 }
 
-fn batch_qr_multi(
-    inputs: &[BatchTracer],
-    params: &BTreeMap<String, String>,
-) -> Result<Vec<BatchTracer>, BatchError> {
-    let Some((input, batch_dim)) = inputs
-        .iter()
-        .find_map(|t| t.batch_dim.map(|batch_dim| (t, batch_dim)))
-    else {
-        let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
-        return eval_primitive_multi(Primitive::Qr, &values, params)
-            .map(|outputs| outputs.into_iter().map(BatchTracer::unbatched).collect())
-            .map_err(|e| BatchError::EvalError(e.to_string()));
-    };
-
-    if inputs.len() != 1 {
-        return batch_passthrough_leading_multi(Primitive::Qr, inputs, params);
-    }
-
-    let batch_size = get_batch_size(&input.value, batch_dim)?;
-    let moved_value = if batch_dim == 0 {
-        None
-    } else {
-        Some(move_batch_dim_to_front(&input.value, batch_dim)?)
-    };
-    let value = moved_value.as_ref().unwrap_or(&input.value);
-    let tensor = value
-        .as_tensor()
-        .ok_or_else(|| BatchError::BatchDimMoveError("expected tensor for qr".to_owned()))?;
-
-    if tensor.rank() != 3 {
-        return batch_passthrough_leading_multi(Primitive::Qr, inputs, params);
-    }
-
-    if tensor.shape.dims[0] as usize != batch_size {
-        return batch_passthrough_leading_multi(Primitive::Qr, inputs, params);
-    }
-
-    let m = tensor.shape.dims[1] as usize;
-    let n = tensor.shape.dims[2] as usize;
-    let k = m.min(n);
-    let full_matrices = params
-        .get("full_matrices")
-        .is_some_and(|v| v.trim() == "true");
-    let q_cols = if full_matrices { m } else { k };
-    let r_rows = if full_matrices { m } else { k };
-    let matrix_len = m * n;
-
-    let q_len = m * q_cols;
-    let r_len = r_rows * n;
-    let mut q_f = vec![0.0_f64; batch_size * q_len];
-    let mut r_f = vec![0.0_f64; batch_size * r_len];
-
-    // Extract every batch matrix to f64 once (serial — also surfaces non-numeric
-    // elements as an error before the parallel section).
-    let mut all = Vec::with_capacity(batch_size * matrix_len);
-    for lit in &tensor.elements[..batch_size * matrix_len] {
-        all.push(lit.as_f64().ok_or_else(|| {
-            BatchError::EvalError("type mismatch for qr: expected numeric elements".to_owned())
-        })?);
-    }
-
-    // Each batch matrix is an INDEPENDENT, compute-bound O(m·n·k) Householder QR.
-    // Fan the batch out across a WORK-SCALED thread count (each thread ≥
-    // BATCH_PARALLEL_WORK_PER_THREAD; serial for small work — see batch_parallel_threads).
-    // Bit-identical: qr_decompose_matrix is deterministic given its input (it clears
-    // `r`/`tau_store`/each `v_store[j]`), so a fresh per-thread scratch matches a
-    // reused one; only the order of execution changes.
-    let thin_3x2 = m == 3 && n == 2 && !full_matrices;
-    let decompose = |b: usize, scratch: &mut QrScratch, q: &mut [f64], r: &mut [f64]| {
-        let base = b * matrix_len;
-        if thin_3x2 {
-            let a = &all[base..base + 6];
-            qr_decompose_matrix_3x2_thin(
-                [a[0], a[1], a[2], a[3], a[4], a[5]],
-                &mut scratch.q_out,
-                &mut scratch.r_out,
-            );
-        } else {
-            qr_decompose_matrix(m, n, &all[base..base + matrix_len], full_matrices, scratch);
-        }
-        q.copy_from_slice(&scratch.q_out);
-        r.copy_from_slice(&scratch.r_out);
-    };
-
-    let total_work = batch_size
-        .saturating_mul(m)
-        .saturating_mul(n)
-        .saturating_mul(k);
-    let threads = batch_parallel_threads(total_work, batch_size);
-
-    if threads <= 1 {
-        let mut scratch = QrScratch::default();
-        for b in 0..batch_size {
-            decompose(
-                b,
-                &mut scratch,
-                &mut q_f[b * q_len..(b + 1) * q_len],
-                &mut r_f[b * r_len..(b + 1) * r_len],
-            );
-        }
-    } else {
-        let per = batch_size.div_ceil(threads);
-        let decompose_ref = &decompose;
-        std::thread::scope(|scope| {
-            let mut q_rest: &mut [f64] = q_f.as_mut_slice();
-            let mut r_rest: &mut [f64] = r_f.as_mut_slice();
-            let mut start = 0usize;
-            while start < batch_size {
-                let cnt = per.min(batch_size - start);
-                let (q_chunk, q_tail) = q_rest.split_at_mut(cnt * q_len);
-                let (r_chunk, r_tail) = r_rest.split_at_mut(cnt * r_len);
-                q_rest = q_tail;
-                r_rest = r_tail;
-                let s0 = start;
-                scope.spawn(move || {
-                    let mut scratch = QrScratch::default();
-                    for j in 0..cnt {
-                        decompose_ref(
-                            s0 + j,
-                            &mut scratch,
-                            &mut q_chunk[j * q_len..(j + 1) * q_len],
-                            &mut r_chunk[j * r_len..(j + 1) * r_len],
-                        );
-                    }
-                });
-                start += cnt;
-            }
-        });
-    }
-
-    let q_elements: Vec<Literal> = q_f.into_iter().map(Literal::from_f64).collect();
-    let r_elements: Vec<Literal> = r_f.into_iter().map(Literal::from_f64).collect();
-
-    let q_shape = Shape {
-        dims: vec![batch_size as u32, m as u32, q_cols as u32],
-    };
-    let r_shape = Shape {
-        dims: vec![batch_size as u32, r_rows as u32, n as u32],
-    };
-    let q = TensorValue::new(tensor.dtype, q_shape, q_elements)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    let r = TensorValue::new(tensor.dtype, r_shape, r_elements)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    Ok(vec![q, r])
-}
-
-/// Reusable working buffers for batched Householder QR. Carrying these across
-/// every matrix in a vmapped batch removes the per-matrix heap traffic
-/// (`r.to_vec()`, the `Vec<Vec<f64>>` reflector store, `tau`, and both output
-/// buffers) that dominated the decomposition cost for small matrices.
-#[derive(Default)]
-struct QrScratch {
-    r: Vec<f64>,
-    v_store: Vec<Vec<f64>>,
-    tau_store: Vec<f64>,
-    q_out: Vec<f64>,
-    r_out: Vec<f64>,
-}
-
-fn qr_decompose_matrix_3x2_thin(a: [f64; 6], q_out: &mut Vec<f64>, r_out: &mut Vec<f64>) {
-    let mut r = a;
-
-    let mut v00 = r[0];
-    let v01 = r[2];
-    let v02 = r[4];
-    let norm_v0 = (v00 * v00 + v01 * v01 + v02 * v02).sqrt();
-    let alpha0 = if v00 >= 0.0 { -norm_v0 } else { norm_v0 };
-    v00 -= alpha0;
-    let v_norm_sq0 = v00 * v00 + v01 * v01 + v02 * v02;
-    let tau0 = if v_norm_sq0 > f64::EPSILON * 1e4 {
-        let tau = 2.0 / v_norm_sq0;
-
-        let dot = v00 * r[0] + v01 * r[2] + v02 * r[4];
-        r[0] -= tau * v00 * dot;
-        r[2] -= tau * v01 * dot;
-        r[4] -= tau * v02 * dot;
-
-        let dot = v00 * r[1] + v01 * r[3] + v02 * r[5];
-        r[1] -= tau * v00 * dot;
-        r[3] -= tau * v01 * dot;
-        r[5] -= tau * v02 * dot;
-
-        tau
-    } else {
-        v00 = 0.0;
-        0.0
-    };
-
-    let mut v10 = r[3];
-    let v11 = r[5];
-    let norm_v1 = (v10 * v10 + v11 * v11).sqrt();
-    let alpha1 = if v10 >= 0.0 { -norm_v1 } else { norm_v1 };
-    v10 -= alpha1;
-    let v_norm_sq1 = v10 * v10 + v11 * v11;
-    let tau1 = if v_norm_sq1 > f64::EPSILON * 1e4 {
-        let tau = 2.0 / v_norm_sq1;
-
-        let dot = v10 * r[3] + v11 * r[5];
-        r[3] -= tau * v10 * dot;
-        r[5] -= tau * v11 * dot;
-
-        tau
-    } else {
-        v10 = 0.0;
-        0.0
-    };
-
-    q_out.clear();
-    q_out.resize(6, 0.0);
-    q_out[0] = 1.0;
-    q_out[3] = 1.0;
-
-    if tau1.abs() >= f64::EPSILON {
-        let dot = v10 * q_out[3] + v11 * q_out[5];
-        q_out[3] -= tau1 * v10 * dot;
-        q_out[5] -= tau1 * v11 * dot;
-    }
-
-    if tau0.abs() >= f64::EPSILON {
-        let dot = v00 * q_out[0] + v01 * q_out[2] + v02 * q_out[4];
-        q_out[0] -= tau0 * v00 * dot;
-        q_out[2] -= tau0 * v01 * dot;
-        q_out[4] -= tau0 * v02 * dot;
-
-        let dot = v00 * q_out[1] + v01 * q_out[3] + v02 * q_out[5];
-        q_out[1] -= tau0 * v00 * dot;
-        q_out[3] -= tau0 * v01 * dot;
-        q_out[5] -= tau0 * v02 * dot;
-    }
-
-    r_out.clear();
-    r_out.resize(4, 0.0);
-    r_out[0] = r[0];
-    r_out[1] = r[1];
-    r_out[3] = r[3];
-
-    if r_out[0] < 0.0 {
-        r_out[0] = -r_out[0];
-        r_out[1] = -r_out[1];
-        q_out[0] = -q_out[0];
-        q_out[2] = -q_out[2];
-        q_out[4] = -q_out[4];
-    }
-    if r_out[3] < 0.0 {
-        r_out[2] = -r_out[2];
-        r_out[3] = -r_out[3];
-        q_out[1] = -q_out[1];
-        q_out[3] = -q_out[3];
-        q_out[5] = -q_out[5];
-    }
-}
-
-/// Householder QR of a single `m x n` matrix, writing Q into `scratch.q_out`
-/// and R into `scratch.r_out`. Every working buffer lives in `scratch` and is
-/// cleared+reused per call, so a batched QR over same-shaped matrices performs
-/// no per-matrix allocation. The arithmetic is identical to the prior
-/// per-call implementation — same Householder reflections applied in the same
-/// order, same `v_norm_sq` threshold, same diagonal-sign normalization — so the
-/// Q and R outputs are bit-for-bit unchanged.
-fn qr_decompose_matrix(
-    m: usize,
-    n: usize,
-    matrix: &[f64],
-    full_matrices: bool,
-    scratch: &mut QrScratch,
-) {
-    let QrScratch {
-        r,
-        v_store,
-        tau_store,
-        q_out,
-        r_out,
-    } = scratch;
-    let k = m.min(n);
-
-    r.clear();
-    r.extend_from_slice(matrix);
-    tau_store.clear();
-    while v_store.len() < k {
-        v_store.push(Vec::new());
-    }
-
-    for j in 0..k {
-        let v = &mut v_store[j];
-        v.clear();
-        v.extend((j..m).map(|i| r[i * n + j]));
-        let norm_v = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let alpha = if v[0] >= 0.0 { -norm_v } else { norm_v };
-        v[0] -= alpha;
-        let v_norm_sq: f64 = v.iter().map(|x| x * x).sum();
-
-        if v_norm_sq > f64::EPSILON * 1e4 {
-            let tau = 2.0 / v_norm_sq;
-            for col in j..n {
-                let mut dot = 0.0;
-                for (vi, row) in v.iter().zip(j..m) {
-                    dot += vi * r[row * n + col];
-                }
-                for (vi, row) in v.iter().zip(j..m) {
-                    r[row * n + col] -= tau * vi * dot;
-                }
-            }
-            tau_store.push(tau);
-        } else {
-            // Original stored a zero reflector here; tau == 0 means the Q loop
-            // skips it, so its contents do not affect the output.
-            v.iter_mut().for_each(|x| *x = 0.0);
-            tau_store.push(0.0);
-        }
-    }
-
-    let q_cols = if full_matrices { m } else { k };
-    q_out.clear();
-    q_out.resize(m * q_cols, 0.0);
-    for i in 0..q_cols.min(m) {
-        q_out[i * q_cols + i] = 1.0;
-    }
-
-    for j in (0..k).rev() {
-        let v = &v_store[j];
-        let tau = tau_store[j];
-        if tau.abs() < f64::EPSILON {
-            continue;
-        }
-
-        for col in j..q_cols {
-            let mut dot = 0.0;
-            for (vi, row) in v.iter().zip(j..m) {
-                dot += vi * q_out[row * q_cols + col];
-            }
-            for (vi, row) in v.iter().zip(j..m) {
-                q_out[row * q_cols + col] -= tau * vi * dot;
-            }
-        }
-    }
-
-    let r_rows = if full_matrices { m } else { k };
-    r_out.clear();
-    r_out.resize(r_rows * n, 0.0);
-    for i in 0..r_rows {
-        for j in i..n {
-            r_out[i * n + j] = r[i * n + j];
-        }
-    }
-
-    for i in 0..k {
-        if r_out[i * n + i] < 0.0 {
-            for j in 0..n {
-                r_out[i * n + j] = -r_out[i * n + j];
-            }
-            for row in 0..m {
-                q_out[row * q_cols + i] = -q_out[row * q_cols + i];
-            }
-        }
-    }
-}
-
 /// Fan the batched eigh out across threads only when the total work (≈ `batch·m³`
 /// decomposition flops) is large enough to amortize thread spawn (~tens of µs each).
 /// Below this, the serial loop wins.
@@ -4646,23 +4288,6 @@ struct JacobiScratch {
     eigenvectors: Vec<f64>,
     new_row_p: Vec<f64>,
     new_row_q: Vec<f64>,
-}
-
-/// Reusable working buffers for batched SVD (`A = U Σ Vᵀ` via eigendecomposition
-/// of `AᵀA`). Carrying these across every matrix in a vmapped batch removes the
-/// per-matrix heap traffic — `ata`, the Jacobi eigensolver buffers, the sort
-/// indices, `sigma`, `v_sorted`, the thin `u`, and the `u_out`/`vt` outputs —
-/// that dominated the decomposition cost for small matrices.
-#[derive(Default)]
-struct SvdScratch {
-    jacobi: JacobiScratch,
-    ata: Vec<f64>,
-    indices: Vec<usize>,
-    sigma: Vec<f64>,
-    v_sorted: Vec<f64>,
-    u: Vec<f64>,
-    u_out: Vec<f64>,
-    vt: Vec<f64>,
 }
 
 impl JacobiScratch {
@@ -4969,623 +4594,6 @@ fn jacobi_eigendecomposition_matrix_3x3_into(a: &mut [f64], scratch: &mut Jacobi
     scratch.eigenvalues[0] = a[0];
     scratch.eigenvalues[1] = a[4];
     scratch.eigenvalues[2] = a[8];
-}
-
-fn batch_svd_multi(
-    inputs: &[BatchTracer],
-    params: &BTreeMap<String, String>,
-) -> Result<Vec<BatchTracer>, BatchError> {
-    let Some((input, batch_dim)) = inputs
-        .iter()
-        .find_map(|t| t.batch_dim.map(|batch_dim| (t, batch_dim)))
-    else {
-        let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
-        return eval_primitive_multi(Primitive::Svd, &values, params)
-            .map(|outputs| outputs.into_iter().map(BatchTracer::unbatched).collect())
-            .map_err(|e| BatchError::EvalError(e.to_string()));
-    };
-
-    if inputs.len() != 1 {
-        return batch_passthrough_leading_multi(Primitive::Svd, inputs, params);
-    }
-
-    let batch_size = get_batch_size(&input.value, batch_dim)?;
-    let value = move_batch_dim_to_front(&input.value, batch_dim)?;
-    let tensor = value
-        .as_tensor()
-        .ok_or_else(|| BatchError::BatchDimMoveError("expected tensor for svd".to_owned()))?;
-
-    if tensor.rank() != 3 {
-        return batch_passthrough_leading_multi(Primitive::Svd, inputs, params);
-    }
-
-    if tensor.shape.dims[0] as usize != batch_size {
-        return batch_passthrough_leading_multi(Primitive::Svd, inputs, params);
-    }
-
-    let m = tensor.shape.dims[1] as usize;
-    let n = tensor.shape.dims[2] as usize;
-    let k = m.min(n);
-    let full_matrices = params
-        .get("full_matrices")
-        .is_some_and(|v| v.trim() == "true");
-    let u_cols = if full_matrices { m } else { k };
-    let vt_rows = if full_matrices { n } else { k };
-    let matrix_len = m * n;
-
-    if tensor.dtype == DType::F64 {
-        return batch_svd_multi_f64_outputs(
-            tensor,
-            batch_size,
-            m,
-            n,
-            k,
-            u_cols,
-            vt_rows,
-            full_matrices,
-            matrix_len,
-        );
-    }
-
-    // Non-F64 (F32/BF16/F16) SVD: the same expensive Jacobi decomposition as the
-    // F64 path, only the output literal type differs. Fan the batch out across
-    // threads (per-thread SvdScratch, disjoint U/S/Vᵀ offsets), then build the
-    // literals — bit-identical to the serial loop (deterministic per-matrix
-    // svd_decompose_matrix, fixed offsets, same `Literal::from_f64`).
-    let u_len = m * u_cols;
-    let s_len = k;
-    let vt_len = vt_rows * n;
-    let mut u_f = vec![0.0_f64; batch_size * u_len];
-    let mut s_f = vec![0.0_f64; batch_size * s_len];
-    let mut vt_f = vec![0.0_f64; batch_size * vt_len];
-
-    let mut all = Vec::with_capacity(batch_size * matrix_len);
-    for lit in &tensor.elements[..batch_size * matrix_len] {
-        all.push(lit.as_f64().ok_or_else(|| {
-            BatchError::EvalError("type mismatch for svd: expected numeric elements".to_owned())
-        })?);
-    }
-
-    let thin_3x2 = m == 3 && n == 2 && !full_matrices;
-    let decompose =
-        |b: usize, scratch: &mut SvdScratch, u: &mut [f64], s: &mut [f64], vt: &mut [f64]| {
-            let base = b * matrix_len;
-            if thin_3x2 {
-                let a = &all[base..base + 6];
-                svd_decompose_matrix_3x2_thin_into([a[0], a[1], a[2], a[3], a[4], a[5]], u, s, vt);
-            } else {
-                svd_decompose_matrix(m, n, &all[base..base + matrix_len], full_matrices, scratch);
-                u.copy_from_slice(&scratch.u_out);
-                s.copy_from_slice(&scratch.sigma);
-                vt.copy_from_slice(&scratch.vt);
-            }
-        };
-
-    let total_work = batch_size
-        .saturating_mul(m)
-        .saturating_mul(n)
-        .saturating_mul(k);
-    let threads = if batch_size >= 2 && total_work >= SVD_BATCH_PARALLEL_MIN_WORK {
-        std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1)
-            .min(batch_size)
-    } else {
-        1
-    };
-
-    if threads <= 1 {
-        let mut scratch = SvdScratch::default();
-        for b in 0..batch_size {
-            decompose(
-                b,
-                &mut scratch,
-                &mut u_f[b * u_len..(b + 1) * u_len],
-                &mut s_f[b * s_len..(b + 1) * s_len],
-                &mut vt_f[b * vt_len..(b + 1) * vt_len],
-            );
-        }
-    } else {
-        let per = batch_size.div_ceil(threads);
-        let decompose_ref = &decompose;
-        std::thread::scope(|scope| {
-            let mut u_rest: &mut [f64] = u_f.as_mut_slice();
-            let mut s_rest: &mut [f64] = s_f.as_mut_slice();
-            let mut vt_rest: &mut [f64] = vt_f.as_mut_slice();
-            let mut start = 0usize;
-            while start < batch_size {
-                let cnt = per.min(batch_size - start);
-                let (u_chunk, u_tail) = u_rest.split_at_mut(cnt * u_len);
-                let (s_chunk, s_tail) = s_rest.split_at_mut(cnt * s_len);
-                let (vt_chunk, vt_tail) = vt_rest.split_at_mut(cnt * vt_len);
-                u_rest = u_tail;
-                s_rest = s_tail;
-                vt_rest = vt_tail;
-                let s0 = start;
-                scope.spawn(move || {
-                    let mut scratch = SvdScratch::default();
-                    for j in 0..cnt {
-                        decompose_ref(
-                            s0 + j,
-                            &mut scratch,
-                            &mut u_chunk[j * u_len..(j + 1) * u_len],
-                            &mut s_chunk[j * s_len..(j + 1) * s_len],
-                            &mut vt_chunk[j * vt_len..(j + 1) * vt_len],
-                        );
-                    }
-                });
-                start += cnt;
-            }
-        });
-    }
-
-    let u_elements: Vec<Literal> = u_f.into_iter().map(Literal::from_f64).collect();
-    let s_elements: Vec<Literal> = s_f.into_iter().map(Literal::from_f64).collect();
-    let vt_elements: Vec<Literal> = vt_f.into_iter().map(Literal::from_f64).collect();
-
-    let u_shape = Shape {
-        dims: vec![batch_size as u32, m as u32, u_cols as u32],
-    };
-    let s_shape = Shape {
-        dims: vec![batch_size as u32, k as u32],
-    };
-    let vt_shape = Shape {
-        dims: vec![batch_size as u32, vt_rows as u32, n as u32],
-    };
-    let u = TensorValue::new(tensor.dtype, u_shape, u_elements)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    let s = TensorValue::new(tensor.dtype, s_shape, s_elements)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    let vt = TensorValue::new(tensor.dtype, vt_shape, vt_elements)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    Ok(vec![u, s, vt])
-}
-
-/// Fan the batched SVD out across threads only when the total work
-/// (≈ `batch·m·n·k` per-sweep flops × the Jacobi sweep count) is large enough to
-/// amortize thread spawn (~tens of µs each). Below this, the serial loop wins.
-const SVD_BATCH_PARALLEL_MIN_WORK: usize = 1 << 18;
-
-#[allow(clippy::too_many_arguments)]
-fn batch_svd_multi_f64_outputs(
-    tensor: &TensorValue,
-    batch_size: usize,
-    m: usize,
-    n: usize,
-    k: usize,
-    u_cols: usize,
-    vt_rows: usize,
-    full_matrices: bool,
-    matrix_len: usize,
-) -> Result<Vec<BatchTracer>, BatchError> {
-    let u_len = m * u_cols;
-    let s_len = k;
-    let vt_len = vt_rows * n;
-    let mut u_values = vec![0.0_f64; batch_size * u_len];
-    let mut s_values = vec![0.0_f64; batch_size * s_len];
-    let mut vt_values = vec![0.0_f64; batch_size * vt_len];
-
-    // Extract every batch matrix to f64 once (serial — also surfaces non-numeric
-    // elements as an error before the parallel section).
-    let mut all = Vec::with_capacity(batch_size * matrix_len);
-    for lit in &tensor.elements[..batch_size * matrix_len] {
-        all.push(lit.as_f64().ok_or_else(|| {
-            BatchError::EvalError("type mismatch for svd: expected numeric elements".to_owned())
-        })?);
-    }
-
-    // Each batch matrix is an INDEPENDENT, compute-bound O(m·n·k·sweeps) SVD, so fan
-    // the batch out across threads (each with its own SvdScratch) writing U/S/Vᵀ into
-    // disjoint output offsets. Bit-identical to the serial loop: every slice is
-    // decomposed by the same `svd_decompose_matrix` and stored at its fixed offset;
-    // only the order of execution changes.
-    let thin_3x2 = m == 3 && n == 2 && !full_matrices;
-    let decompose =
-        |b: usize, scratch: &mut SvdScratch, u: &mut [f64], s: &mut [f64], vt: &mut [f64]| {
-            let base = b * matrix_len;
-            if thin_3x2 {
-                let a = &all[base..base + 6];
-                svd_decompose_matrix_3x2_thin_into([a[0], a[1], a[2], a[3], a[4], a[5]], u, s, vt);
-            } else {
-                svd_decompose_matrix(m, n, &all[base..base + matrix_len], full_matrices, scratch);
-                u.copy_from_slice(&scratch.u_out);
-                s.copy_from_slice(&scratch.sigma);
-                vt.copy_from_slice(&scratch.vt);
-            }
-        };
-
-    let total_work = batch_size
-        .saturating_mul(m)
-        .saturating_mul(n)
-        .saturating_mul(k);
-    let threads = if batch_size >= 2 && total_work >= SVD_BATCH_PARALLEL_MIN_WORK {
-        std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1)
-            .min(batch_size)
-    } else {
-        1
-    };
-
-    if threads <= 1 {
-        let mut scratch = SvdScratch::default();
-        for b in 0..batch_size {
-            decompose(
-                b,
-                &mut scratch,
-                &mut u_values[b * u_len..(b + 1) * u_len],
-                &mut s_values[b * s_len..(b + 1) * s_len],
-                &mut vt_values[b * vt_len..(b + 1) * vt_len],
-            );
-        }
-    } else {
-        let per = batch_size.div_ceil(threads);
-        let decompose_ref = &decompose;
-        std::thread::scope(|scope| {
-            let mut u_rest: &mut [f64] = u_values.as_mut_slice();
-            let mut s_rest: &mut [f64] = s_values.as_mut_slice();
-            let mut vt_rest: &mut [f64] = vt_values.as_mut_slice();
-            let mut start = 0usize;
-            while start < batch_size {
-                let cnt = per.min(batch_size - start);
-                let (u_chunk, u_tail) = u_rest.split_at_mut(cnt * u_len);
-                let (s_chunk, s_tail) = s_rest.split_at_mut(cnt * s_len);
-                let (vt_chunk, vt_tail) = vt_rest.split_at_mut(cnt * vt_len);
-                u_rest = u_tail;
-                s_rest = s_tail;
-                vt_rest = vt_tail;
-                let s0 = start;
-                scope.spawn(move || {
-                    let mut scratch = SvdScratch::default();
-                    for j in 0..cnt {
-                        decompose_ref(
-                            s0 + j,
-                            &mut scratch,
-                            &mut u_chunk[j * u_len..(j + 1) * u_len],
-                            &mut s_chunk[j * s_len..(j + 1) * s_len],
-                            &mut vt_chunk[j * vt_len..(j + 1) * vt_len],
-                        );
-                    }
-                });
-                start += cnt;
-            }
-        });
-    }
-
-    let u_shape = Shape {
-        dims: vec![batch_size as u32, m as u32, u_cols as u32],
-    };
-    let s_shape = Shape {
-        dims: vec![batch_size as u32, k as u32],
-    };
-    let vt_shape = Shape {
-        dims: vec![batch_size as u32, vt_rows as u32, n as u32],
-    };
-    let u = TensorValue::new_f64_values(u_shape, u_values)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    let s = TensorValue::new_f64_values(s_shape, s_values)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    let vt = TensorValue::new_f64_values(vt_shape, vt_values)
-        .map(Value::Tensor)
-        .map(|result| BatchTracer::batched(result, 0))
-        .map_err(|e| BatchError::TensorError(e.to_string()))?;
-    Ok(vec![u, s, vt])
-}
-
-/// SVD of a single `m x n` matrix via eigendecomposition of `AᵀA`, writing U
-/// into `scratch.u_out`, the singular values into `scratch.sigma`, and Vᵀ into
-/// `scratch.vt`. Every working buffer lives in `scratch` and is cleared+reused
-/// per call, so a batched SVD over same-shaped matrices performs no per-matrix
-/// allocation (the Jacobi eigensolver reuses `scratch.jacobi`). The arithmetic
-/// is identical to the prior per-call implementation — same `AᵀA`, same Jacobi
-/// eigendecomposition, same descending `total_cmp` ordering, same σ/U/Vᵀ
-/// formulas and thresholds — so the outputs are bit-for-bit unchanged.
-fn svd_decompose_matrix(
-    m: usize,
-    n: usize,
-    a: &[f64],
-    full_matrices: bool,
-    scratch: &mut SvdScratch,
-) {
-    let SvdScratch {
-        jacobi,
-        ata,
-        indices,
-        sigma,
-        v_sorted,
-        u,
-        u_out,
-        vt,
-    } = scratch;
-    let k = m.min(n);
-
-    ata.clear();
-    ata.resize(n * n, 0.0_f64);
-    for i in 0..n {
-        for j in i..n {
-            let mut dot = 0.0;
-            for row in 0..m {
-                dot += a[row * n + i] * a[row * n + j];
-            }
-            ata[i * n + j] = dot;
-            ata[j * n + i] = dot;
-        }
-    }
-
-    jacobi_eigendecomposition_matrix_into(ata, n, jacobi);
-    let eigenvalues = &jacobi.eigenvalues;
-    let v = &jacobi.eigenvectors;
-
-    indices.clear();
-    indices.extend(0..n);
-    indices.sort_by(|&a_idx, &b_idx| eigenvalues[b_idx].total_cmp(&eigenvalues[a_idx]));
-
-    sigma.clear();
-    sigma.resize(k, 0.0_f64);
-    v_sorted.clear();
-    v_sorted.resize(n * n, 0.0_f64);
-    for (new_col, &old_col) in indices.iter().enumerate() {
-        if new_col < k {
-            sigma[new_col] = eigenvalues[old_col].max(0.0).sqrt();
-        }
-        for row in 0..n {
-            v_sorted[row * n + new_col] = v[row * n + old_col];
-        }
-    }
-
-    u.clear();
-    u.resize(m * k, 0.0_f64);
-    for i in 0..m {
-        for j in 0..k {
-            if sigma[j] > f64::EPSILON * 1e4 {
-                let mut val = 0.0;
-                for col in 0..n {
-                    val += a[i * n + col] * v_sorted[col * n + j];
-                }
-                u[i * k + j] = val / sigma[j];
-            }
-        }
-    }
-
-    let u_cols = if full_matrices { m } else { k };
-    u_out.clear();
-    if full_matrices && u_cols > k {
-        // Rare full-matrices path: keep the existing column-extension helper
-        // (its output is value-identical) and copy into the reused buffer.
-        let extended = extend_orthogonal_columns_matrix(u.as_slice(), m, k, u_cols);
-        u_out.extend_from_slice(&extended);
-    } else {
-        u_out.extend_from_slice(u);
-    }
-
-    vt.clear();
-    if full_matrices {
-        vt.resize(n * n, 0.0_f64);
-        for i in 0..n {
-            for j in 0..n {
-                vt[i * n + j] = v_sorted[j * n + i];
-            }
-        }
-    } else {
-        vt.resize(k * n, 0.0_f64);
-        for i in 0..k {
-            for j in 0..n {
-                vt[i * n + j] = v_sorted[j * n + i];
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-fn svd_decompose_matrix_3x2_thin(a: [f64; 6], scratch: &mut SvdScratch) {
-    let mut u_values = [0.0_f64; 6];
-    let mut sigma_values = [0.0_f64; 2];
-    let mut vt_values = [0.0_f64; 4];
-    svd_decompose_matrix_3x2_thin_into(a, &mut u_values, &mut sigma_values, &mut vt_values);
-
-    let SvdScratch {
-        sigma,
-        u,
-        u_out,
-        vt,
-        ..
-    } = scratch;
-
-    sigma.clear();
-    sigma.extend_from_slice(&sigma_values);
-    u.clear();
-    u.extend_from_slice(&u_values);
-    u_out.clear();
-    u_out.extend_from_slice(&u_values);
-    vt.clear();
-    vt.extend_from_slice(&vt_values);
-}
-
-fn svd_decompose_matrix_3x2_thin_into(
-    a: [f64; 6],
-    u: &mut [f64],
-    sigma: &mut [f64],
-    vt: &mut [f64],
-) {
-    debug_assert_eq!(u.len(), 6);
-    debug_assert_eq!(sigma.len(), 2);
-    debug_assert_eq!(vt.len(), 4);
-
-    let a00 = a[0];
-    let a01 = a[1];
-    let a10 = a[2];
-    let a11 = a[3];
-    let a20 = a[4];
-    let a21 = a[5];
-
-    let mut ata00 = 0.0;
-    ata00 += a00 * a00;
-    ata00 += a10 * a10;
-    ata00 += a20 * a20;
-
-    let mut ata01 = 0.0;
-    ata01 += a00 * a01;
-    ata01 += a10 * a11;
-    ata01 += a20 * a21;
-
-    let ata10 = ata01;
-
-    let mut ata11 = 0.0;
-    ata11 += a01 * a01;
-    ata11 += a11 * a11;
-    ata11 += a21 * a21;
-
-    let mut v00 = 1.0;
-    let mut v01 = 0.0;
-    let mut v10 = 0.0;
-    let mut v11 = 1.0;
-
-    let mut max_val = 0.0_f64;
-    let value = ata01.abs();
-    if value > max_val {
-        max_val = value;
-    }
-
-    if max_val >= f64::EPSILON * 1e2 {
-        let app = ata00;
-        let aqq = ata11;
-        let apq = ata01;
-
-        let theta = if (app - aqq).abs() < f64::EPSILON {
-            std::f64::consts::FRAC_PI_4
-        } else {
-            0.5 * (2.0 * apq / (app - aqq)).atan()
-        };
-
-        let (sin_t, cos_t) = theta.sin_cos();
-
-        let new_row_p0 = cos_t * ata00 + sin_t * ata10;
-        let new_row_q0 = -sin_t * ata00 + cos_t * ata10;
-        let new_row_p1 = cos_t * ata01 + sin_t * ata11;
-        let new_row_q1 = -sin_t * ata01 + cos_t * ata11;
-
-        ata00 = cos_t * new_row_p0 + sin_t * new_row_p1;
-        ata11 = -sin_t * new_row_q0 + cos_t * new_row_q1;
-
-        let vip = v00;
-        let viq = v01;
-        v00 = cos_t * vip + sin_t * viq;
-        v01 = -sin_t * vip + cos_t * viq;
-
-        let vip = v10;
-        let viq = v11;
-        v10 = cos_t * vip + sin_t * viq;
-        v11 = -sin_t * vip + cos_t * viq;
-    }
-
-    let mut col0 = 0;
-    let mut col1 = 1;
-    if ata11.total_cmp(&ata00).is_gt() {
-        std::mem::swap(&mut col0, &mut col1);
-    }
-
-    let (lambda0, lambda1) = if col0 == 0 {
-        (ata00, ata11)
-    } else {
-        (ata11, ata00)
-    };
-    let v_sorted00 = if col0 == 0 { v00 } else { v01 };
-    let v_sorted01 = if col1 == 0 { v00 } else { v01 };
-    let v_sorted10 = if col0 == 0 { v10 } else { v11 };
-    let v_sorted11 = if col1 == 0 { v10 } else { v11 };
-
-    sigma.fill(0.0);
-    sigma[0] = lambda0.max(0.0).sqrt();
-    sigma[1] = lambda1.max(0.0).sqrt();
-
-    u.fill(0.0);
-    if sigma[0] > f64::EPSILON * 1e4 {
-        let mut val = 0.0;
-        val += a00 * v_sorted00;
-        val += a01 * v_sorted10;
-        u[0] = val / sigma[0];
-
-        let mut val = 0.0;
-        val += a10 * v_sorted00;
-        val += a11 * v_sorted10;
-        u[2] = val / sigma[0];
-
-        let mut val = 0.0;
-        val += a20 * v_sorted00;
-        val += a21 * v_sorted10;
-        u[4] = val / sigma[0];
-    }
-    if sigma[1] > f64::EPSILON * 1e4 {
-        let mut val = 0.0;
-        val += a00 * v_sorted01;
-        val += a01 * v_sorted11;
-        u[1] = val / sigma[1];
-
-        let mut val = 0.0;
-        val += a10 * v_sorted01;
-        val += a11 * v_sorted11;
-        u[3] = val / sigma[1];
-
-        let mut val = 0.0;
-        val += a20 * v_sorted01;
-        val += a21 * v_sorted11;
-        u[5] = val / sigma[1];
-    }
-
-    vt[0] = v_sorted00;
-    vt[1] = v_sorted10;
-    vt[2] = v_sorted01;
-    vt[3] = v_sorted11;
-}
-
-fn extend_orthogonal_columns_matrix(u: &[f64], m: usize, k: usize, m_full: usize) -> Vec<f64> {
-    let mut result = vec![0.0_f64; m * m_full];
-
-    for i in 0..m {
-        for j in 0..k {
-            result[i * m_full + j] = u[i * k + j];
-        }
-    }
-
-    let mut added = k;
-    for basis_idx in 0..m {
-        if added >= m_full {
-            break;
-        }
-
-        let mut col = vec![0.0_f64; m];
-        col[basis_idx] = 1.0;
-
-        for j in 0..added {
-            let mut dot = 0.0;
-            for i in 0..m {
-                dot += col[i] * result[i * m_full + j];
-            }
-            for i in 0..m {
-                col[i] -= dot * result[i * m_full + j];
-            }
-        }
-
-        let norm = col.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > f64::EPSILON * 1e4 {
-            for i in 0..m {
-                result[i * m_full + added] = col[i] / norm;
-            }
-            added += 1;
-        }
-    }
-
-    result
 }
 
 fn batch_triangular_solve(
@@ -5935,6 +4943,7 @@ fn passthrough_expensive_linalg(primitive: Primitive) -> bool {
         // per-eigenvalue Hessenberg inverse iteration (its work is well above the
         // batch·n³ estimate, so the work-scaled thread count is conservative).
         Primitive::Solve | Primitive::Det | Primitive::Lu | Primitive::Slogdet | Primitive::Eig
+            | Primitive::Qr | Primitive::Svd
         // `Conv` reaches the per-slice passthrough only for the batched-KERNEL / non-leading
         // batch cases (per-example weights — hypernetworks / meta-learning); each slice is an
         // independent expensive im2col+GEMM convolution, so it fans out like the linalg ops.
@@ -5955,8 +4964,8 @@ fn passthrough_work_estimate(primitive: Primitive, batched: &Value, batch_size: 
     let total = batched.as_tensor().map(|t| t.elements.len()).unwrap_or(0);
     let per_slice = total / batch_size;
     // Iterative/heavy ops cost far more than the `n³` estimate of their leading tensor:
-    // Eig is iterative Francis QR; a Conv slice does `output·kernel` MACs ≫ its input^1.5.
-    let mult = if matches!(primitive, Primitive::Eig | Primitive::Conv) {
+    // Eig and SVD iterate over a matrix. Conv does many MACs per input element.
+    let mult = if matches!(primitive, Primitive::Eig | Primitive::Svd | Primitive::Conv) {
         16
     } else {
         1
@@ -6123,6 +5132,28 @@ fn batch_passthrough_leading_multi(
         })
         .collect();
     let values = values?;
+    if batch_size == 0 && matches!(primitive, Primitive::Qr | Primitive::Svd) {
+        // No lane can supply the factor shapes. Infer them from the unbatched
+        // operand, including the real singular-value dtype for complex SVD.
+        let avals: Vec<_> = values
+            .iter()
+            .map(|value| {
+                let mut aval = fj_trace::ShapedArray::from_value(value);
+                aval.shape.dims.remove(0);
+                aval
+            })
+            .collect();
+        return fj_trace::infer_output_avals(primitive, &avals, params)
+            .map_err(|e| BatchError::EvalError(e.to_string()))?
+            .into_iter()
+            .map(|mut aval| {
+                aval.shape.dims.insert(0, 0);
+                TensorValue::new(aval.dtype, aval.shape, vec![])
+                    .map(|t| BatchTracer::batched(Value::Tensor(t), 0))
+                    .map_err(|e| BatchError::TensorError(e.to_string()))
+            })
+            .collect();
+    }
 
     let slice_eval = |i: usize| -> Result<Vec<Value>, BatchError> {
         let slices: Result<Vec<Value>, BatchError> = values
@@ -10907,44 +9938,6 @@ mod tests {
     }
 
     #[test]
-    fn qr_3x2_thin_fast_path_matches_generic_householder_bits() {
-        let cases = [
-            [1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            [-1.5, 0.25, 0.75, -2.0, 3.0, 4.0],
-            [0.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        ];
-
-        for matrix in cases {
-            let mut expected = QrScratch::default();
-            qr_decompose_matrix(3, 2, &matrix, false, &mut expected);
-
-            let mut q = Vec::new();
-            let mut r = Vec::new();
-            qr_decompose_matrix_3x2_thin(matrix, &mut q, &mut r);
-
-            assert_eq!(
-                q.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .q_out
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                "Q mismatch for {matrix:?}"
-            );
-            assert_eq!(
-                r.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .r_out
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                "R mismatch for {matrix:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_batch_trace_qr_multi_leading_batch_dim() {
         let matrix0 = make_f64_matrix(3, 2, &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         let matrix1 = make_f64_matrix(3, 2, &[2.0, 0.0, 0.0, 2.0, 2.0, 2.0]);
@@ -11033,151 +10026,6 @@ mod tests {
 
         let err = apply_batch_rule_multi(Primitive::Qr, &[input], &BTreeMap::new()).unwrap_err();
         assert!(err.to_string().contains("expected rank-2 tensor"));
-    }
-
-    #[test]
-    fn batch_qr_parallel_path_is_bit_identical_to_serial() {
-        // A batch whose work-scaled thread count is > 1 must produce BYTE-FOR-BYTE the
-        // same Q/R as the serial per-slice factorization — qr_decompose_matrix is
-        // deterministic given its input (clears r/tau/v_store), so a fresh per-thread
-        // scratch matches a reused one regardless of execution order.
-        let (batch, m, n) = (256usize, 32usize, 32usize);
-        let k = m.min(n);
-        assert!(super::batch_parallel_threads(batch * m * n * k, batch) > 1);
-        let matrix_len = m * n;
-        let (q_len, r_len) = (m * k, k * n);
-        let mut data = Vec::with_capacity(batch * matrix_len);
-        for b in 0..batch {
-            data.extend_from_slice(&general_batch_matrix(m, n, b));
-        }
-
-        let input = BatchTracer::batched(
-            make_f64_tensor(&[batch as u32, m as u32, n as u32], &data),
-            0,
-        );
-        let outputs = apply_batch_rule_multi(Primitive::Qr, &[input], &BTreeMap::new()).unwrap();
-        let q_act = extract_f64_vec(&outputs[0].value);
-        let r_act = extract_f64_vec(&outputs[1].value);
-
-        let mut scratch = super::QrScratch::default();
-        let mut q_ref = vec![0.0f64; batch * q_len];
-        let mut r_ref = vec![0.0f64; batch * r_len];
-        for b in 0..batch {
-            super::qr_decompose_matrix(
-                m,
-                n,
-                &data[b * matrix_len..(b + 1) * matrix_len],
-                false,
-                &mut scratch,
-            );
-            q_ref[b * q_len..(b + 1) * q_len].copy_from_slice(&scratch.q_out);
-            r_ref[b * r_len..(b + 1) * r_len].copy_from_slice(&scratch.r_out);
-        }
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&q_act), bits(&q_ref), "Q not bit-identical to serial");
-        assert_eq!(bits(&r_act), bits(&r_ref), "R not bit-identical to serial");
-
-        // Sanity: a few slices reconstruct Q·R = A.
-        for b in [0usize, 1, batch / 2, batch - 1] {
-            let a = &data[b * matrix_len..(b + 1) * matrix_len];
-            for i in 0..m {
-                for j in 0..n {
-                    let mut val = 0.0;
-                    for c in 0..k {
-                        val += q_act[b * q_len + i * k + c] * r_act[b * r_len + c * n + j];
-                    }
-                    assert!((val - a[i * n + j]).abs() < 1e-9, "recon b={b} [{i},{j}]");
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark: run with --ignored --nocapture"]
-    fn bench_batch_qr_parallel_vs_serial() {
-        use std::time::Instant;
-        fn best_time(mut f: impl FnMut()) -> f64 {
-            f();
-            let mut best = f64::MAX;
-            for _ in 0..7 {
-                let t = Instant::now();
-                f();
-                best = best.min(t.elapsed().as_secs_f64());
-            }
-            best
-        }
-        let run = |batch: usize, m: usize, n: usize| {
-            let k = m.min(n);
-            let matrix_len = m * n;
-            let (q_len, r_len) = (m * k, k * n);
-            let mut all = Vec::with_capacity(batch * matrix_len);
-            for b in 0..batch {
-                all.extend_from_slice(&general_batch_matrix(m, n, b));
-            }
-            let all_ref: &[f64] = &all;
-            let serial = best_time(|| {
-                let mut scratch = super::QrScratch::default();
-                let mut q = vec![0.0f64; batch * q_len];
-                let mut r = vec![0.0f64; batch * r_len];
-                for b in 0..batch {
-                    super::qr_decompose_matrix(
-                        m,
-                        n,
-                        &all_ref[b * matrix_len..(b + 1) * matrix_len],
-                        false,
-                        &mut scratch,
-                    );
-                    q[b * q_len..(b + 1) * q_len].copy_from_slice(&scratch.q_out);
-                    r[b * r_len..(b + 1) * r_len].copy_from_slice(&scratch.r_out);
-                }
-                std::hint::black_box((q, r));
-            });
-            let threads = super::batch_parallel_threads(batch * m * n * k, batch);
-            let parallel = best_time(|| {
-                let per = batch.div_ceil(threads.max(1));
-                let mut q = vec![0.0f64; batch * q_len];
-                let mut r = vec![0.0f64; batch * r_len];
-                std::thread::scope(|scope| {
-                    let mut qr_: &mut [f64] = q.as_mut_slice();
-                    let mut rr: &mut [f64] = r.as_mut_slice();
-                    let mut start = 0usize;
-                    while start < batch {
-                        let cnt = per.min(batch - start);
-                        let (qc, qt) = qr_.split_at_mut(cnt * q_len);
-                        let (rc, rt) = rr.split_at_mut(cnt * r_len);
-                        qr_ = qt;
-                        rr = rt;
-                        let s0 = start;
-                        scope.spawn(move || {
-                            let mut scratch = super::QrScratch::default();
-                            for j in 0..cnt {
-                                let b = s0 + j;
-                                super::qr_decompose_matrix(
-                                    m,
-                                    n,
-                                    &all_ref[b * matrix_len..(b + 1) * matrix_len],
-                                    false,
-                                    &mut scratch,
-                                );
-                                qc[j * q_len..(j + 1) * q_len].copy_from_slice(&scratch.q_out);
-                                rc[j * r_len..(j + 1) * r_len].copy_from_slice(&scratch.r_out);
-                            }
-                        });
-                        start += cnt;
-                    }
-                });
-                std::hint::black_box((q, r));
-            });
-            println!(
-                "BENCH batch qr batch={batch} m={m} n={n} (threads={threads}): serial {:.3}ms -> parallel {:.3}ms = {:.2}x",
-                serial * 1e3,
-                parallel * 1e3,
-                serial / parallel
-            );
-        };
-        run(128, 32, 32);
-        run(256, 48, 48);
-        run(512, 64, 64);
     }
 
     /// Verify a multi-output vmap result against the per-slice oracle: each
@@ -12161,48 +11009,6 @@ mod tests {
     }
 
     #[test]
-    fn svd_3x2_thin_fast_path_matches_generic_bits() {
-        let cases = [
-            [1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            [1.0, 0.1, 0.0, 1.5, 0.2, 2.0],
-            [-1.5, 0.25, 0.75, -2.0, 3.0, 4.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        ];
-
-        for matrix in cases {
-            let mut expected = SvdScratch::default();
-            svd_decompose_matrix(3, 2, &matrix, false, &mut expected);
-
-            let mut fast = SvdScratch::default();
-            svd_decompose_matrix_3x2_thin(matrix, &mut fast);
-
-            assert_eq!(
-                fast.u_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .u_out
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                "U mismatch for {matrix:?}"
-            );
-            assert_eq!(
-                fast.sigma.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected
-                    .sigma
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                "sigma mismatch for {matrix:?}"
-            );
-            assert_eq!(
-                fast.vt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected.vt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "Vt mismatch for {matrix:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_batch_trace_svd_multi_leading_batch_dim() {
         let matrix0 = make_f64_matrix(2, 3, &[1.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
         let matrix1 = make_f64_matrix(2, 3, &[3.0, 0.0, 0.0, 0.0, 4.0, 0.0]);
@@ -12365,245 +11171,207 @@ mod tests {
     }
 
     #[test]
-    fn batch_svd_parallel_path_is_bit_identical_to_serial() {
-        // A batch large enough to trigger the multi-threaded fan-out
-        // (batch·m·n·k ≥ SVD_BATCH_PARALLEL_MIN_WORK) must produce BYTE-FOR-BYTE the
-        // same U/S/Vᵀ as the serial per-slice decomposition: svd_decompose_matrix is
-        // deterministic given its input (it clears/recomputes every scratch buffer
-        // and jacobi_eigendecomposition_matrix_into resets V to the identity), so a
-        // fresh per-thread scratch and a reused one yield identical results; the only
-        // thing the parallel path changes is the execution order. (The per-slice eigh
-        // oracle isn't usable here — batched SVD's max-pivot Jacobi on AᵀA and fj-lax's
-        // one-sided Jacobi are independent solvers with arbitrary U/Vᵀ column signs.)
-        let (batch, m, n) = (32usize, 24usize, 24usize);
-        let k = m.min(n);
-        assert!(batch * m * n * k >= super::SVD_BATCH_PARALLEL_MIN_WORK);
-        let matrix_len = m * n;
-        let (u_len, s_len, vt_len) = (m * k, k, k * n);
-        let mut data = Vec::with_capacity(batch * matrix_len);
-        for b in 0..batch {
-            data.extend_from_slice(&general_batch_matrix(m, n, b));
-        }
+    fn vmapped_factorizations_match_each_lane_for_rank_deficient_inputs() {
+        use crate::{DispatchRequest, dispatch};
+        use fj_core::{CompatibilityMode, TraceTransformLedger, Transform};
 
-        // Production (parallel) path.
-        let input = BatchTracer::batched(
-            make_f64_tensor(&[batch as u32, m as u32, n as u32], &data),
-            0,
-        );
-        let outputs = apply_batch_rule_multi(Primitive::Svd, &[input], &BTreeMap::new()).unwrap();
-        let u_act = extract_f64_vec(&outputs[0].value);
-        let s_act = extract_f64_vec(&outputs[1].value);
-        let vt_act = extract_f64_vec(&outputs[2].value);
-
-        // Serial reference: decompose each slice in order, one reused scratch.
-        let mut scratch = super::SvdScratch::default();
-        let mut u_ref = vec![0.0f64; batch * u_len];
-        let mut s_ref = vec![0.0f64; batch * s_len];
-        let mut vt_ref = vec![0.0f64; batch * vt_len];
-        for b in 0..batch {
-            super::svd_decompose_matrix(
-                m,
-                n,
-                &data[b * matrix_len..(b + 1) * matrix_len],
-                false,
-                &mut scratch,
-            );
-            u_ref[b * u_len..(b + 1) * u_len].copy_from_slice(&scratch.u_out);
-            s_ref[b * s_len..(b + 1) * s_len].copy_from_slice(&scratch.sigma);
-            vt_ref[b * vt_len..(b + 1) * vt_len].copy_from_slice(&scratch.vt);
-        }
-
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&u_act), bits(&u_ref), "U not bit-identical to serial");
-        assert_eq!(bits(&s_act), bits(&s_ref), "S not bit-identical to serial");
-        assert_eq!(
-            bits(&vt_act),
-            bits(&vt_ref),
-            "Vᵀ not bit-identical to serial"
-        );
-
-        // Sanity: each slice reconstructs U·diag(S)·Vᵀ = A.
-        for b in 0..batch {
-            let a = &data[b * matrix_len..(b + 1) * matrix_len];
-            for i in 0..m {
-                for j in 0..n {
-                    let mut val = 0.0;
-                    for c in 0..k {
-                        val += u_act[b * u_len + i * k + c]
-                            * s_act[b * s_len + c]
-                            * vt_act[b * vt_len + c * n + j];
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let literal = |re: f64, im: f64| match dtype {
+                DType::F32 => Literal::from_f32(re as f32),
+                DType::F64 => Literal::from_f64(re),
+                DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
+                DType::Complex128 => Literal::from_complex128(re, im),
+                _ => unreachable!(),
+            };
+            // A small rank-one tall matrix requires a nontrivial Householder
+            // reflector and a null singular vector. The second lane has rank zero.
+            let lanes: Vec<_> = [1e-8, 0.0]
+                .into_iter()
+                .map(|scale| {
+                    let data = [1.0, 0.0, 2.0, 0.0, -3.0, 0.0]
+                        .into_iter()
+                        .map(|v| literal(v * scale, v * scale * 0.5))
+                        .collect();
+                    Value::Tensor(
+                        TensorValue::new(dtype, Shape { dims: vec![3, 2] }, data).unwrap(),
+                    )
+                })
+                .collect();
+            let leading = Value::Tensor(TensorValue::stack_axis0(&lanes).unwrap());
+            for (primitive, arity) in [(Primitive::Qr, 2), (Primitive::Svd, 3)] {
+                let outvars: Vec<_> = (1..=arity).map(VarId).collect();
+                for full in [false, true] {
+                    let params = BTreeMap::from([("full_matrices".into(), full.to_string())]);
+                    let equation = Equation {
+                        primitive,
+                        inputs: smallvec![Atom::Var(VarId(0))],
+                        outputs: outvars.clone().into(),
+                        params: params.clone(),
+                        effects: vec![],
+                        sub_jaxprs: vec![],
+                    };
+                    let program =
+                        Jaxpr::new(vec![VarId(0)], vec![], outvars.clone(), vec![equation]);
+                    let reference: Vec<_> = lanes
+                        .iter()
+                        .map(|lane| {
+                            eval_primitive_multi(primitive, std::slice::from_ref(lane), &params)
+                                .unwrap()
+                        })
+                        .collect();
+                    for axis in [0, 1] {
+                        let input = move_batch_dim_from_front(&leading, axis).unwrap();
+                        let mut ledger = TraceTransformLedger::new(program.clone());
+                        ledger.push_transform(Transform::Vmap, "vmap");
+                        let response = dispatch(DispatchRequest {
+                            mode: CompatibilityMode::Strict,
+                            ledger,
+                            args: vec![input],
+                            backend: "cpu".into(),
+                            compile_options: BTreeMap::from([(
+                                "vmap_in_axes".into(),
+                                axis.to_string(),
+                            )]),
+                            custom_hook: None,
+                            unknown_incompatible_features: vec![],
+                        })
+                        .unwrap();
+                        assert_eq!(response.outputs.len(), outvars.len());
+                        for (index, actual) in response.outputs.iter().enumerate() {
+                            let tensor = actual.as_tensor().unwrap();
+                            for (lane, expected) in reference.iter().enumerate() {
+                                assert_eq!(tensor.slice_axis0(lane).unwrap(), expected[index]);
+                            }
+                        }
                     }
-                    assert!((val - a[i * n + j]).abs() < 1e-9, "recon b={b} [{i},{j}]");
                 }
             }
         }
     }
 
     #[test]
-    fn batch_svd_f32_parallel_path_is_bit_identical_to_serial() {
-        // The non-F64 (F32) SVD path runs the SAME f64 Jacobi decomposition and now
-        // also fans out across threads. With a batch above the threshold, the
-        // production U/S/Vᵀ must be BYTE-FOR-BYTE the same as the serial per-slice
-        // svd_decompose_matrix on the f32→f64-widened input.
-        let (batch, m, n) = (32usize, 24usize, 24usize);
-        let k = m.min(n);
-        assert!(batch * m * n * k >= super::SVD_BATCH_PARALLEL_MIN_WORK);
-        let matrix_len = m * n;
-        let (u_len, s_len, vt_len) = (m * k, k, k * n);
-        // f32 input data; the path widens each element via as_f64 (exact f32→f64).
-        let mut f32lits = Vec::with_capacity(batch * matrix_len);
-        let mut widened = Vec::with_capacity(batch * matrix_len);
-        for b in 0..batch {
-            for v in general_batch_matrix(m, n, b) {
-                let x = v as f32;
-                f32lits.push(Literal::from_f32(x));
-                widened.push(x as f64);
+    fn empty_factorization_batches_preserve_factor_shapes_and_dtypes() {
+        let value = Value::Tensor(
+            TensorValue::new(DType::Complex64, Shape { dims: vec![3, 0, 2] }, vec![]).unwrap(),
+        );
+        for primitive in [Primitive::Qr, Primitive::Svd] {
+            for full in [false, true] {
+                let params = BTreeMap::from([("full_matrices".into(), full.to_string())]);
+                let outputs = apply_batch_rule_multi(
+                    primitive,
+                    &[BatchTracer::batched(value.clone(), 1)],
+                    &params,
+                )
+                .unwrap();
+                let cols = if full { 3 } else { 2 };
+                let mut expected = vec![(DType::Complex64, vec![0, 3, cols])];
+                if primitive == Primitive::Svd {
+                    expected.push((DType::F32, vec![0, 2]));
+                    expected.push((DType::Complex64, vec![0, 2, 2]));
+                } else {
+                    expected.push((DType::Complex64, vec![0, cols, 2]));
+                }
+                assert_eq!(outputs.len(), expected.len());
+                for (out, (dtype, dims)) in outputs.iter().zip(expected) {
+                    assert_eq!(out.batch_dim, Some(0));
+                    let tensor = out.value.as_tensor().unwrap();
+                    assert_eq!(tensor.dtype, dtype);
+                    assert_eq!(tensor.shape.dims, dims);
+                }
             }
         }
-        let input_tensor = TensorValue::new(
-            DType::F32,
-            Shape {
-                dims: vec![batch as u32, m as u32, n as u32],
-            },
-            f32lits,
+    }
+
+    #[test]
+    fn batch_svd_parallel_results_match_serial_primitive() {
+        let (batch, n) = (32, 24);
+        let lanes: Vec<_> = (0..batch)
+            .map(|i| make_f64_matrix(n, n, &general_batch_matrix(n, n, i)))
+            .collect();
+        let value = Value::Tensor(TensorValue::stack_axis0(&lanes).unwrap());
+        let outputs = apply_batch_rule_multi(
+            Primitive::Svd,
+            &[BatchTracer::batched(value, 0)],
+            &BTreeMap::new(),
         )
         .unwrap();
-        let input = BatchTracer::batched(Value::Tensor(input_tensor), 0);
-        let outputs = apply_batch_rule_multi(Primitive::Svd, &[input], &BTreeMap::new()).unwrap();
-        let u_act = extract_f64_vec(&outputs[0].value);
-        let s_act = extract_f64_vec(&outputs[1].value);
-        let vt_act = extract_f64_vec(&outputs[2].value);
-
-        let mut scratch = super::SvdScratch::default();
-        let mut u_ref = vec![0.0f64; batch * u_len];
-        let mut s_ref = vec![0.0f64; batch * s_len];
-        let mut vt_ref = vec![0.0f64; batch * vt_len];
-        for b in 0..batch {
-            super::svd_decompose_matrix(
-                m,
-                n,
-                &widened[b * matrix_len..(b + 1) * matrix_len],
-                false,
-                &mut scratch,
-            );
-            u_ref[b * u_len..(b + 1) * u_len].copy_from_slice(&scratch.u_out);
-            s_ref[b * s_len..(b + 1) * s_len].copy_from_slice(&scratch.sigma);
-            vt_ref[b * vt_len..(b + 1) * vt_len].copy_from_slice(&scratch.vt);
+        for (i, lane) in lanes.into_iter().enumerate() {
+            let expected = eval_primitive_multi(Primitive::Svd, &[lane], &BTreeMap::new()).unwrap();
+            for (actual, expected) in outputs.iter().zip(expected) {
+                assert_eq!(
+                    actual.value.as_tensor().unwrap().slice_axis0(i).unwrap(),
+                    expected
+                );
+            }
         }
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(
-            bits(&u_act),
-            bits(&u_ref),
-            "F32 U not bit-identical to serial"
-        );
-        assert_eq!(
-            bits(&s_act),
-            bits(&s_ref),
-            "F32 S not bit-identical to serial"
-        );
-        assert_eq!(
-            bits(&vt_act),
-            bits(&vt_ref),
-            "F32 Vᵀ not bit-identical to serial"
+    }
+
+    fn bench_factorization_batch(primitive: Primitive, cases: &[(usize, usize, usize)]) {
+        use std::time::Instant;
+
+        fn best_time(mut run: impl FnMut()) -> f64 {
+            run();
+            (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    run();
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        }
+
+        let params = BTreeMap::new();
+        for &(batch, m, n) in cases {
+            let data: Vec<_> = (0..batch)
+                .flat_map(|i| general_batch_matrix(m, n, i))
+                .collect();
+            let value = make_f64_tensor(&[batch as u32, m as u32, n as u32], &data);
+            let tensor = value.as_tensor().unwrap();
+            let serial = best_time(|| {
+                let arity = if primitive == Primitive::Qr { 2 } else { 3 };
+                let mut factors: Vec<Vec<Value>> =
+                    (0..arity).map(|_| Vec::with_capacity(batch)).collect();
+                for i in 0..batch {
+                    let lane = tensor.slice_axis0(i).unwrap();
+                    let outputs = eval_primitive_multi(primitive, &[lane], &params).unwrap();
+                    for (slices, output) in factors.iter_mut().zip(outputs) {
+                        slices.push(output);
+                    }
+                }
+                for slices in factors {
+                    std::hint::black_box(TensorValue::stack_axis0(&slices).unwrap());
+                }
+            });
+            let input = [BatchTracer::batched(value.clone(), 0)];
+            let production = best_time(|| {
+                std::hint::black_box(apply_batch_rule_multi(primitive, &input, &params).unwrap());
+            });
+            println!(
+                "{} batch={batch} {m}x{n}: serial {:.3}ms, batch rule {:.3}ms, {:.2}x",
+                primitive.as_str(),
+                serial * 1e3,
+                production * 1e3,
+                serial / production,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_batch_qr_parallel_vs_serial() {
+        bench_factorization_batch(
+            Primitive::Qr,
+            &[(128, 32, 32), (256, 48, 48), (512, 64, 64)],
         );
     }
 
     #[test]
     #[ignore = "benchmark: run with --ignored --nocapture"]
     fn bench_batch_svd_parallel_vs_serial() {
-        use std::time::Instant;
-        fn best_time(mut f: impl FnMut()) -> f64 {
-            f();
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let t = Instant::now();
-                f();
-                best = best.min(t.elapsed().as_secs_f64());
-            }
-            best
-        }
-        let run = |batch: usize, m: usize, n: usize| {
-            let k = m.min(n);
-            let matrix_len = m * n;
-            let (u_len, s_len, vt_len) = (m * k, k, k * n);
-            let mut all = Vec::with_capacity(batch * matrix_len);
-            for b in 0..batch {
-                all.extend_from_slice(&general_batch_matrix(m, n, b));
-            }
-            let all_ref: &[f64] = &all;
-            let serial = best_time(|| {
-                let mut scratch = super::SvdScratch::default();
-                let mut u = vec![0.0f64; batch * u_len];
-                let mut s = vec![0.0f64; batch * s_len];
-                let mut vt = vec![0.0f64; batch * vt_len];
-                for b in 0..batch {
-                    super::svd_decompose_matrix(
-                        m,
-                        n,
-                        &all_ref[b * matrix_len..(b + 1) * matrix_len],
-                        false,
-                        &mut scratch,
-                    );
-                    u[b * u_len..(b + 1) * u_len].copy_from_slice(&scratch.u_out);
-                    s[b * s_len..(b + 1) * s_len].copy_from_slice(&scratch.sigma);
-                    vt[b * vt_len..(b + 1) * vt_len].copy_from_slice(&scratch.vt);
-                }
-                std::hint::black_box((u, s, vt));
-            });
-            let parallel = best_time(|| {
-                let threads = std::thread::available_parallelism()
-                    .map(|t| t.get())
-                    .unwrap_or(1)
-                    .min(batch);
-                let per = batch.div_ceil(threads);
-                let mut u = vec![0.0f64; batch * u_len];
-                let mut s = vec![0.0f64; batch * s_len];
-                let mut vt = vec![0.0f64; batch * vt_len];
-                std::thread::scope(|scope| {
-                    let mut ur: &mut [f64] = u.as_mut_slice();
-                    let mut sr: &mut [f64] = s.as_mut_slice();
-                    let mut vr: &mut [f64] = vt.as_mut_slice();
-                    let mut start = 0usize;
-                    while start < batch {
-                        let cnt = per.min(batch - start);
-                        let (uc, ut) = ur.split_at_mut(cnt * u_len);
-                        let (sc, st) = sr.split_at_mut(cnt * s_len);
-                        let (vc, vtail) = vr.split_at_mut(cnt * vt_len);
-                        ur = ut;
-                        sr = st;
-                        vr = vtail;
-                        let s0 = start;
-                        scope.spawn(move || {
-                            let mut scratch = super::SvdScratch::default();
-                            for j in 0..cnt {
-                                let b = s0 + j;
-                                super::svd_decompose_matrix(
-                                    m,
-                                    n,
-                                    &all_ref[b * matrix_len..(b + 1) * matrix_len],
-                                    false,
-                                    &mut scratch,
-                                );
-                                uc[j * u_len..(j + 1) * u_len].copy_from_slice(&scratch.u_out);
-                                sc[j * s_len..(j + 1) * s_len].copy_from_slice(&scratch.sigma);
-                                vc[j * vt_len..(j + 1) * vt_len].copy_from_slice(&scratch.vt);
-                            }
-                        });
-                        start += cnt;
-                    }
-                });
-                std::hint::black_box((u, s, vt));
-            });
-            println!(
-                "BENCH batch svd batch={batch} m={m} n={n}: serial {:.3}ms -> parallel {:.3}ms = {:.2}x",
-                serial * 1e3,
-                parallel * 1e3,
-                serial / parallel
-            );
-        };
-        run(64, 16, 16);
-        run(64, 32, 32);
-        run(128, 32, 32);
+        bench_factorization_batch(
+            Primitive::Svd,
+            &[(64, 16, 16), (64, 32, 32), (128, 32, 32)],
+        );
     }
 
     #[test]
@@ -13192,7 +11960,7 @@ mod tests {
             );
         }
         let mut ledger = TraceTransformLedger::new(program);
-        ledger.push_transform(Transform::Vmap, "while-lanes");
+        ledger.push_transform(Transform::Vmap, "vmap");
         let response = dispatch(DispatchRequest {
             mode: CompatibilityMode::Strict,
             ledger,
