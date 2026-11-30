@@ -1901,7 +1901,7 @@ fn forward_with_tape(jaxpr: &Jaxpr, args: &[Value]) -> Result<ForwardResult, AdE
         }
 
         let mut output_values: TapeValues = if !eqn.sub_jaxprs.is_empty() {
-            eval_sub_jaxpr_equation(eqn.primitive, &resolved, &eqn.params, &eqn.sub_jaxprs)?
+            eval_sub_jaxpr_equation(eqn, &resolved)?
                 .into_iter()
                 .collect()
         } else if let Some(output) =
@@ -2138,6 +2138,220 @@ fn parse_pad_i64_param_for_rank(
         )));
     }
     Ok(values)
+}
+
+fn slice_transpose_padding(
+    input_shape: &Shape,
+    output_shape: &Shape,
+    params: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, AdError> {
+    let rank = input_shape.rank();
+    if output_shape.rank() != rank {
+        return Err(AdError::EvalFailed(
+            "slice cotangent rank mismatch".to_owned(),
+        ));
+    }
+    let parse = |key: &str, default: Option<usize>| -> Result<Vec<usize>, AdError> {
+        let values = match params.get(key) {
+            Some(raw) if raw.trim().is_empty() && rank == 0 => Vec::new(),
+            Some(raw) => raw
+                .split(',')
+                .map(|part| part.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| AdError::EvalFailed(format!("invalid slice parameter {key}")))?,
+            None => match default {
+                Some(value) => vec![value; rank],
+                None => {
+                    return Err(AdError::EvalFailed(format!(
+                        "missing slice parameter {key}"
+                    )));
+                }
+            },
+        };
+        if values.len() != rank {
+            return Err(AdError::EvalFailed(format!(
+                "slice parameter {key} rank mismatch"
+            )));
+        }
+        Ok(values)
+    };
+    let starts = parse("start_indices", Some(0))?;
+    let limits = params
+        .contains_key("limit_indices")
+        .then(|| parse("limit_indices", None))
+        .transpose()?;
+    let strides = parse("strides", Some(1))?;
+    let mut highs = Vec::with_capacity(rank);
+    let mut interiors = Vec::with_capacity(rank);
+    for axis in 0..rank {
+        let dim = input_shape.dims[axis] as usize;
+        let count = output_shape.dims[axis] as usize;
+        let stride = strides[axis];
+        if stride == 0 || starts[axis] > dim {
+            return Err(AdError::EvalFailed(format!("invalid slice on axis {axis}")));
+        }
+        if let Some(limits) = &limits {
+            if starts[axis] > limits[axis] || limits[axis] > dim {
+                return Err(AdError::EvalFailed(format!("invalid slice on axis {axis}")));
+            }
+            if (limits[axis] - starts[axis]).div_ceil(stride) != count {
+                return Err(AdError::EvalFailed(format!(
+                    "slice cotangent shape mismatch on axis {axis}"
+                )));
+            }
+        }
+        // With zero or one selected element the stride has no effect. Avoid
+        // encoding an arbitrarily large, unused interior-padding parameter.
+        let interior = if count > 1 { stride - 1 } else { 0 };
+        // A standalone pullback may provide only the starting offsets. Its
+        // cotangent shape still determines every selected coordinate exactly.
+        let covered = count
+            .saturating_sub(1)
+            .checked_mul(interior)
+            .and_then(|spacing| count.checked_add(spacing))
+            .filter(|&extent| extent <= dim - starts[axis])
+            .ok_or_else(|| {
+                AdError::EvalFailed(format!("slice cotangent exceeds input on axis {axis}"))
+            })?;
+        highs.push(dim - starts[axis] - covered);
+        interiors.push(interior);
+    }
+    let join = |values: &[usize]| {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    Ok(BTreeMap::from([
+        ("padding_low".to_owned(), join(&starts)),
+        ("padding_high".to_owned(), join(&highs)),
+        ("padding_interior".to_owned(), join(&interiors)),
+    ]))
+}
+
+fn gather_drops_out_of_bounds(params: &BTreeMap<String, String>) -> bool {
+    params
+        .get("index_mode")
+        .is_some_and(|mode| matches!(mode.as_str(), "fill" | "drop" | "fill_or_drop"))
+}
+
+fn gather_transpose_padding(
+    operand_shape: &Shape,
+    indices_shape: &Shape,
+    gathered_shape: &Shape,
+) -> Result<Option<BTreeMap<String, String>>, AdError> {
+    let index_rank = indices_shape.rank();
+    if operand_shape.rank() == 0
+        || gathered_shape.rank() != index_rank + operand_shape.rank() - 1
+        || gathered_shape.dims[..index_rank] != indices_shape.dims
+    {
+        return Err(AdError::EvalFailed(
+            "gather cotangent shape mismatch".to_owned(),
+        ));
+    }
+    let mut highs = vec![0u32; gathered_shape.rank()];
+    for (axis, &operand_dim) in operand_shape.dims.iter().enumerate().skip(1) {
+        let output_axis = index_rank + axis - 1;
+        highs[output_axis] = operand_dim
+            .checked_sub(gathered_shape.dims[output_axis])
+            .ok_or_else(|| {
+                AdError::EvalFailed("gather cotangent exceeds operand slice".to_owned())
+            })?;
+    }
+    if highs.iter().all(|&high| high == 0) {
+        return Ok(None);
+    }
+    let zeros = std::iter::repeat_n("0", gathered_shape.rank())
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(Some(BTreeMap::from([
+        ("padding_low".to_owned(), zeros.clone()),
+        (
+            "padding_high".to_owned(),
+            highs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        ("padding_interior".to_owned(), zeros),
+    ])))
+}
+
+/// Linearized gather fills missing lanes with zero, regardless of the primal
+/// dtype's fill value (NaN for floating-point operands).
+fn gather_with_zero_fill(
+    operand: &Value,
+    indices: &Value,
+    params: &BTreeMap<String, String>,
+) -> Result<Value, AdError> {
+    let gathered = eval_primitive(
+        Primitive::Gather,
+        &[operand.clone(), indices.clone()],
+        params,
+    )
+    .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+    if !gather_drops_out_of_bounds(params) {
+        return Ok(gathered);
+    }
+    let dim = operand
+        .as_tensor()
+        .and_then(|tensor| tensor.shape.dims.first())
+        .copied()
+        .ok_or_else(|| AdError::EvalFailed("gather requires a non-scalar operand".to_owned()))?;
+    let nonnegative = eval_primitive(
+        Primitive::Ge,
+        &[indices.clone(), Value::scalar_i64(0)],
+        &BTreeMap::new(),
+    )
+    .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+    let below_bound = eval_primitive(
+        Primitive::Lt,
+        &[indices.clone(), Value::scalar_i64(i64::from(dim))],
+        &BTreeMap::new(),
+    )
+    .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+    let mut valid = eval_primitive(
+        Primitive::BitwiseAnd,
+        &[nonnegative, below_bound],
+        &BTreeMap::new(),
+    )
+    .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+    let index_rank = indices.as_tensor().map_or(0, |tensor| tensor.shape.rank());
+    let output_shape = gathered
+        .as_tensor()
+        .map_or_else(Shape::scalar, |tensor| tensor.shape.clone());
+    if output_shape.rank() > index_rank {
+        // Select accepts a scalar predicate or one with the exact result
+        // shape. Singleton axes alone do not broadcast over gathered slices.
+        let mut broadcast_params = BTreeMap::from([(
+            "shape".to_owned(),
+            output_shape
+                .dims
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )]);
+        if index_rank > 0 {
+            broadcast_params.insert(
+                "broadcast_dimensions".to_owned(),
+                (0..index_rank)
+                    .map(|axis| axis.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        valid = eval_primitive(Primitive::BroadcastInDim, &[valid], &broadcast_params)
+            .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+    }
+    eval_primitive(
+        Primitive::Select,
+        &[valid, gathered.clone(), zeros_like(&gathered)],
+        &BTreeMap::new(),
+    )
+    .map_err(|err| AdError::EvalFailed(err.to_string()))
 }
 
 fn ones_like(v: &Value) -> Value {
@@ -3711,12 +3925,42 @@ fn stack_values_axis0(
     }
 }
 
-fn eval_sub_jaxpr_equation(
-    primitive: Primitive,
+fn empty_scan_ys_for_ad(
+    equation: &Equation,
     inputs: &[Value],
-    params: &BTreeMap<String, String>,
-    sub_jaxprs: &[Jaxpr],
+    carry_count: usize,
 ) -> Result<Vec<Value>, AdError> {
+    if equation
+        .sub_jaxprs
+        .first()
+        .and_then(|body| body.invars.len().checked_sub(1))
+        != Some(carry_count)
+    {
+        return Err(AdError::EvalFailed(
+            "empty scan carry count disagrees with body input arity".to_owned(),
+        ));
+    }
+    let input_avals = inputs
+        .iter()
+        .map(fj_trace::ShapedArray::from_value)
+        .collect::<Vec<_>>();
+    let output_avals = fj_trace::infer_equation_output_avals(equation, &input_avals)
+        .map_err(|error| AdError::EvalFailed(format!("empty scan shape inference: {error}")))?;
+    output_avals
+        .into_iter()
+        .skip(carry_count)
+        .map(|aval| {
+            TensorValue::new(aval.dtype, aval.shape, vec![])
+                .map(Value::Tensor)
+                .map_err(|error| AdError::EvalFailed(error.to_string()))
+        })
+        .collect()
+}
+
+fn eval_sub_jaxpr_equation(equation: &Equation, inputs: &[Value]) -> Result<Vec<Value>, AdError> {
+    let primitive = equation.primitive;
+    let params = &equation.params;
+    let sub_jaxprs = &equation.sub_jaxprs;
     match primitive {
         Primitive::Cond => {
             if sub_jaxprs.len() < 2 || inputs.is_empty() {
@@ -3835,7 +4079,7 @@ fn eval_sub_jaxpr_equation(
             };
             if leading_dim == 0 {
                 let mut result = carries;
-                result.extend(empty_functional_scan_ys(body_orig, inputs, carry_count)?);
+                result.extend(empty_scan_ys_for_ad(equation, inputs, carry_count)?);
                 return Ok(result);
             }
 
@@ -3873,57 +4117,6 @@ fn eval_sub_jaxpr_equation(
         _ => fj_lax::eval_primitive_multi(primitive, inputs, params)
             .map_err(|e| AdError::EvalFailed(e.to_string())),
     }
-}
-
-fn empty_functional_scan_ys(
-    body: &Jaxpr,
-    inputs: &[Value],
-    carry_count: usize,
-) -> Result<Vec<Value>, AdError> {
-    if body.invars.len() != carry_count + 1
-        || inputs.len() != body.constvars.len() + carry_count + 1
-        || body.outvars.len() < carry_count
-    {
-        return Err(AdError::EvalFailed(
-            "empty functional scan input/output arity mismatch".to_owned(),
-        ));
-    }
-    let mut bindings = inputs
-        .iter()
-        .map(fj_trace::ShapedArray::from_value)
-        .collect::<Vec<_>>();
-    let scanned = bindings.last_mut().ok_or_else(|| {
-        AdError::EvalFailed("empty functional scan has no scanned input".to_owned())
-    })?;
-    if scanned.shape.dims.first() != Some(&0) {
-        return Err(AdError::EvalFailed(
-            "empty functional scan requires a zero-length leading axis".to_owned(),
-        ));
-    }
-    scanned.shape.dims.remove(0);
-    let avals = fj_trace::infer_jaxpr_var_avals(body, &bindings)
-        .map_err(|error| AdError::EvalFailed(format!("empty scan shape inference: {error}")))?;
-    for (&output, input) in body.outvars[..carry_count]
-        .iter()
-        .zip(&bindings[body.constvars.len()..])
-    {
-        if avals.get(&output) != Some(input) {
-            return Err(AdError::EvalFailed(
-                "empty scan body must preserve carry shapes and dtypes".to_owned(),
-            ));
-        }
-    }
-    body.outvars[carry_count..]
-        .iter()
-        .map(|&var| {
-            let aval = avals.get(&var).ok_or(AdError::MissingVariable(var))?;
-            let mut shape = aval.shape.clone();
-            shape.dims.insert(0, 0);
-            TensorValue::new(aval.dtype, shape, Vec::new())
-                .map(Value::Tensor)
-                .map_err(|error| AdError::EvalFailed(error.to_string()))
-        })
-        .collect()
 }
 
 fn vjp_with_sub_jaxprs(
@@ -4127,12 +4320,13 @@ fn vjp_with_sub_jaxprs(
 }
 
 fn jvp_with_sub_jaxprs(
-    primitive: Primitive,
+    equation: &Equation,
     primals: &[Value],
     tangents: &[Value],
-    params: &BTreeMap<String, String>,
-    sub_jaxprs: &[Jaxpr],
 ) -> Result<JvpResult, AdError> {
+    let primitive = equation.primitive;
+    let params = &equation.params;
+    let sub_jaxprs = &equation.sub_jaxprs;
     match primitive {
         Primitive::Cond => {
             let pred = scalar_predicate_for_ad(Primitive::Cond, "predicate", &primals[0])?;
@@ -4225,8 +4419,12 @@ fn jvp_with_sub_jaxprs(
             if leading_dim == 0 {
                 let mut out_p = carry_p;
                 let mut out_t = carry_t;
-                let empty_ys = empty_functional_scan_ys(body_orig, primals, carry_count)?;
-                out_t.extend(empty_ys.iter().map(zeros_like));
+                // Infer each primal result without running the body. Empty
+                // output tangents follow those result avals, not the xs aval.
+                let empty_ys = empty_scan_ys_for_ad(equation, primals, carry_count)?;
+                // These tensors have no elements, so they already represent
+                // zero tangents with each output's exact dtype and shape.
+                out_t.extend(empty_ys.iter().cloned());
                 out_p.extend(empty_ys);
                 return Ok(JvpResult {
                     primals: out_p,
@@ -5264,71 +5462,19 @@ pub fn vjp(
             Ok(vec![current])
         }
         Primitive::Slice => {
-            // VJP of slice: embed g into a zero tensor at the slice offsets.
-            // Preserve gradient dtype — the previous implementation funneled
-            // every element through f64 and emitted DType::F64, silently
-            // zeroing complex gradients and widening real types.
-            let input = &inputs[0];
-            match input {
+            // Transpose the actual strided read: omitted positions receive
+            // zero, including gaps between selected elements on every axis.
+            match &inputs[0] {
                 Value::Scalar(_) => Ok(vec![g.clone()]),
-                Value::Tensor(t) => {
-                    let starts: Vec<usize> = params
-                        .get("start_indices")
-                        .map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect())
-                        .unwrap_or_default();
-
-                    let g_dtype = match g {
-                        Value::Tensor(gt) => gt.dtype,
-                        Value::Scalar(lit) => dtype_for_literal(lit),
-                    };
-                    let zero_lit = zero_literal_for_dtype(g_dtype);
-
-                    let total = t.elements.len();
-                    let mut result_elements: Vec<Literal> = vec![zero_lit; total];
-
-                    let g_literals: Vec<Literal> = match g {
-                        Value::Scalar(lit) => vec![*lit],
-                        Value::Tensor(gt) => gt.elements.to_vec(),
-                    };
-
-                    let rank = t.shape.rank();
-                    let mut in_strides = vec![1_usize; rank];
-                    for i in (0..rank.saturating_sub(1)).rev() {
-                        in_strides[i] = in_strides[i + 1] * t.shape.dims[i + 1] as usize;
-                    }
-
-                    let g_shape = match g {
-                        Value::Scalar(_) => Shape::scalar(),
-                        Value::Tensor(gt) => gt.shape.clone(),
-                    };
-                    let g_dims = &g_shape.dims;
-                    let mut out_coords = vec![0_usize; rank];
-
-                    for &glit in g_literals.iter() {
-                        let mut in_flat = 0_usize;
-                        for ax in 0..rank {
-                            let start = *starts.get(ax).unwrap_or(&0);
-                            in_flat += (out_coords[ax] + start) * in_strides[ax];
-                        }
-                        if in_flat < total {
-                            result_elements[in_flat] = glit;
-                        }
-
-                        if rank > 0 {
-                            for ax in (0..rank).rev() {
-                                out_coords[ax] += 1;
-                                if out_coords[ax] < g_dims[ax] as usize {
-                                    break;
-                                }
-                                out_coords[ax] = 0;
-                            }
-                        }
-                    }
-
-                    Ok(vec![Value::Tensor(
-                        TensorValue::new(g_dtype, t.shape.clone(), result_elements)
-                            .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-                    )])
+                Value::Tensor(input) => {
+                    let output_shape = g
+                        .as_tensor()
+                        .map_or_else(Shape::scalar, |tensor| tensor.shape.clone());
+                    let padding = slice_transpose_padding(&input.shape, &output_shape, params)?;
+                    let zero = Value::Scalar(zero_literal_for_dtype(g.dtype()));
+                    let gradient = eval_primitive(Primitive::Pad, &[g.clone(), zero], &padding)
+                        .map_err(|err| AdError::EvalFailed(err.to_string()))?;
+                    Ok(vec![gradient])
                 }
             }
         }
@@ -5433,11 +5579,12 @@ pub fn vjp(
                 Value::Tensor(gt) => gt.dtype,
                 Value::Scalar(lit) => dtype_for_literal(lit),
             };
-            let total: usize = operand_shape.dims.iter().map(|d| *d as usize).product();
+            let total =
+                ad_checked_shape_element_count("gather transpose operand", &operand_shape.dims)?;
             let zero_lit = zero_literal_for_dtype(g_dtype);
             let zero_elements = vec![zero_lit; total];
             let zero_operand = Value::Tensor(
-                TensorValue::new(g_dtype, operand_shape, zero_elements)
+                TensorValue::new(g_dtype, operand_shape.clone(), zero_elements)
                     .map_err(|e| AdError::EvalFailed(e.to_string()))?,
             );
             let mut scatter_params = BTreeMap::new();
@@ -5452,10 +5599,28 @@ pub fn vjp(
                 .cloned()
                 .unwrap_or_else(|| "clip".to_owned());
             scatter_params.insert("index_mode".to_owned(), index_mode);
+            let indices_shape = indices
+                .as_tensor()
+                .map_or_else(Shape::scalar, |tensor| tensor.shape.clone());
+            let gathered_shape = g
+                .as_tensor()
+                .map_or_else(Shape::scalar, |tensor| tensor.shape.clone());
+            let updates = if let Some(padding) =
+                gather_transpose_padding(&operand_shape, &indices_shape, &gathered_shape)?
+            {
+                eval_primitive(
+                    Primitive::Pad,
+                    &[g.clone(), Value::Scalar(zero_lit)],
+                    &padding,
+                )
+                .map_err(|err| AdError::EvalFailed(err.to_string()))?
+            } else {
+                g.clone()
+            };
             // Scatter gradient into the zero tensor at the gathered indices
             let scattered = eval_primitive(
                 Primitive::Scatter,
-                &[zero_operand, indices.clone(), g.clone()],
+                &[zero_operand, indices.clone(), updates],
                 &scatter_params,
             )
             .map_err(|e| AdError::EvalFailed(e.to_string()))?;
@@ -5481,13 +5646,24 @@ pub fn vjp(
                 .collect::<Vec<_>>()
                 .join(",");
             gather_params.insert("slice_sizes".to_owned(), slice_sizes_str);
+            gather_params.insert(
+                "index_mode".to_owned(),
+                params
+                    .get("index_mode")
+                    .cloned()
+                    .unwrap_or_else(|| "fill_or_drop".to_owned()),
+            );
             // Grad w.r.t. updates: gather from g at the scatter indices
-            let grad_updates = eval_primitive(
-                Primitive::Gather,
-                &[g.clone(), indices.clone()],
-                &gather_params,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+            let grad_updates = if params.get("mode").is_some_and(|mode| mode == "add")
+                && g_shape.dims.first() == Some(&0)
+                && gather_drops_out_of_bounds(&gather_params)
+            {
+                // Every update was dropped. A gather cannot express this
+                // transpose because its leading slice size must be one.
+                zeros_like(&inputs[2])
+            } else {
+                gather_with_zero_fill(g, indices, &gather_params)?
+            };
 
             // Grad w.r.t. operand depends on the scatter mode.
             let mode = params
@@ -11184,13 +11360,7 @@ fn jvp_inner(
         }
 
         if !eqn.sub_jaxprs.is_empty() {
-            let sub_res = jvp_with_sub_jaxprs(
-                eqn.primitive,
-                &resolved_primals,
-                &resolved_tangents,
-                &eqn.params,
-                &eqn.sub_jaxprs,
-            )?;
+            let sub_res = jvp_with_sub_jaxprs(eqn, &resolved_primals, &resolved_tangents)?;
             for (idx, var) in eqn.outputs.iter().enumerate() {
                 if let Some(p) = sub_res.primals.get(idx) {
                     primal_env.insert(*var, p.clone());
@@ -11365,13 +11535,7 @@ impl LinearizedTape {
             }
 
             if !eqn.sub_jaxprs.is_empty() {
-                let sub_res = jvp_with_sub_jaxprs(
-                    eqn.primitive,
-                    &resolved_primals,
-                    &resolved_tangents,
-                    &eqn.params,
-                    &eqn.sub_jaxprs,
-                )?;
+                let sub_res = jvp_with_sub_jaxprs(eqn, &resolved_primals, &resolved_tangents)?;
                 for (idx, var) in eqn.outputs.iter().enumerate() {
                     if let Some(t) = sub_res.tangents.get(idx) {
                         let primal = self
@@ -12155,11 +12319,7 @@ fn jvp_rule(
             // is gathered at the PRIMAL indices. The indices are integer (zero
             // tangent), so passing the index tangent gathered at index 0 for every
             // output. Use the primal indices for every non-operand input.
-            let mut inputs = vec![tangents[0].clone()];
-            if primals.len() > 1 {
-                inputs.extend_from_slice(&primals[1..]);
-            }
-            ep_p(Primitive::Gather, &inputs, params)
+            gather_with_zero_fill(&tangents[0], &primals[1], params)
         }
         Primitive::Scatter => {
             // d scatter(operand, idx, updates) = scatter(d_operand, idx, d_updates):
@@ -13596,6 +13756,72 @@ impl SymbolicJaxprBuilder {
         self.emit_binary(Primitive::Div, Atom::Var(numerator), Atom::Var(denominator))
     }
 
+    fn emit_gather_with_zero_fill(
+        &mut self,
+        operand: Atom,
+        indices: Atom,
+        params: BTreeMap<String, String>,
+        operand_shape: &Shape,
+        output_shape: &Shape,
+    ) -> Result<VarId, AdError> {
+        let fill_zero = gather_drops_out_of_bounds(&params);
+        let gathered = self.emit_binary_params(Primitive::Gather, operand, indices.clone(), params);
+        if !fill_zero {
+            return Ok(gathered);
+        }
+        let dim = operand_shape.dims.first().copied().ok_or_else(|| {
+            AdError::EvalFailed("gather requires a non-scalar operand".to_owned())
+        })?;
+        let nonnegative =
+            self.emit_binary(Primitive::Ge, indices.clone(), Atom::Lit(Literal::I64(0)));
+        let below_bound = self.emit_binary(
+            Primitive::Lt,
+            indices,
+            Atom::Lit(Literal::I64(i64::from(dim))),
+        );
+        let mut valid = self.emit_binary(
+            Primitive::BitwiseAnd,
+            Atom::Var(nonnegative),
+            Atom::Var(below_bound),
+        );
+        if operand_shape.rank() > 1 {
+            let index_rank = output_shape
+                .rank()
+                .checked_sub(operand_shape.rank() - 1)
+                .ok_or_else(|| AdError::EvalFailed("gather output rank mismatch".to_owned()))?;
+            let mut broadcast_params = BTreeMap::from([(
+                "shape".to_owned(),
+                output_shape
+                    .dims
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]);
+            if index_rank > 0 {
+                broadcast_params.insert(
+                    "broadcast_dimensions".to_owned(),
+                    (0..index_rank)
+                        .map(|axis| axis.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            valid = self.emit_unary_params(
+                Primitive::BroadcastInDim,
+                Atom::Var(valid),
+                broadcast_params,
+            );
+        }
+        let zero = self.emit_zeros_like(Atom::Var(gathered));
+        Ok(self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(valid),
+            Atom::Var(gathered),
+            Atom::Var(zero),
+        ))
+    }
+
     fn emit_unit_slices(&mut self, input: Atom, axis: usize, length: u32) -> Vec<Atom> {
         if length == 1 {
             return vec![input];
@@ -14222,16 +14448,16 @@ fn emit_symbolic_scan_expansion(
             let aval = var_avals
                 .get(&output)
                 .ok_or(AdError::MissingVariable(output))?;
-            // Converting the literal is necessary for I32 too: the existing
-            // zero-literal helper represents integer zeros as I64.
-            let zero = builder.emit_unary_params(
-                Primitive::ConvertElementType,
-                Atom::Lit(zero_literal_for_dtype(aval.dtype)),
-                BTreeMap::from([("new_dtype".to_owned(), format!("{:?}", aval.dtype))]),
-            );
+            // Broadcast uses the literal's dtype. I32 needs its own scalar
+            // representation because the legacy zero helper returns I64.
+            let zero = if aval.dtype == DType::I32 {
+                Literal::I32(0)
+            } else {
+                zero_literal_for_dtype(aval.dtype)
+            };
             builder.emit_unary_params(
                 Primitive::BroadcastInDim,
-                Atom::Var(zero),
+                Atom::Lit(zero),
                 BTreeMap::from([
                     (
                         "shape".to_owned(),
@@ -14925,6 +15151,22 @@ fn emit_symbolic_jvp_equation(
             params.clone(),
         ),
         Primitive::Pad => builder.emit_binary_params(Primitive::Pad, t(0), t(1), params.clone()),
+        Primitive::Gather if gather_drops_out_of_bounds(params) => {
+            let avals = var_avals.ok_or_else(|| {
+                AdError::EvalFailed(
+                    "symbolic gather with fill/drop requires operand shapes".to_owned(),
+                )
+            })?;
+            let operand = symbolic_atom_aval(&p(0), avals)?;
+            let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
+            builder.emit_gather_with_zero_fill(
+                t(0),
+                p(1),
+                params.clone(),
+                &operand.shape,
+                &output.shape,
+            )?
+        }
         Primitive::DynamicSlice | Primitive::Gather => {
             let mut inputs = SmallVec::<[Atom; 4]>::with_capacity(p_in.len());
             inputs.push(t(0));
@@ -16165,47 +16407,10 @@ fn emit_symbolic_vjp_equation(
             if let Some(avals) = var_avals {
                 let input = symbolic_atom_aval(&p(0), avals)?;
                 let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
-                let rank = input.shape.rank();
-                if rank == 0 {
+                if input.shape.rank() == 0 {
                     return Ok(vec![Some(g_var)]);
                 }
-                if output.shape.dims.contains(&0) {
-                    return Ok(vec![Some(builder.emit_zeros_like(p(0)))]);
-                }
-                let starts = parse_pad_i64_param_for_rank(params, "start_indices", rank, 0)?;
-                let strides = parse_pad_i64_param_for_rank(params, "strides", rank, 1)?;
-                let mut highs = Vec::with_capacity(rank);
-                let mut interiors = Vec::with_capacity(rank);
-                for axis in 0..rank {
-                    let stride = strides[axis];
-                    if stride <= 0 {
-                        return Err(AdError::EvalFailed(
-                            "slice strides must be positive".to_owned(),
-                        ));
-                    }
-                    let span = (i64::from(output.shape.dims[axis]) - 1)
-                        .checked_mul(stride)
-                        .and_then(|span| span.checked_add(1))
-                        .ok_or_else(|| {
-                            AdError::EvalFailed("slice transpose span overflow".to_owned())
-                        })?;
-                    highs.push(
-                        (i64::from(input.shape.dims[axis]) - starts[axis] - span).to_string(),
-                    );
-                    interiors.push((stride - 1).to_string());
-                }
-                let padding = BTreeMap::from([
-                    (
-                        "padding_low".to_owned(),
-                        starts
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    ),
-                    ("padding_high".to_owned(), highs.join(",")),
-                    ("padding_interior".to_owned(), interiors.join(",")),
-                ]);
+                let padding = slice_transpose_padding(&input.shape, &output.shape, params)?;
                 let gradient = builder.emit_binary_params(
                     Primitive::Pad,
                     g(),
@@ -16384,29 +16589,25 @@ fn emit_symbolic_vjp_equation(
                     Some(builder.emit(Primitive::DynamicUpdateSlice, dus_inputs, BTreeMap::new()));
             }
             if need_input.get(1).copied().unwrap_or(false) {
-                let avals = var_avals.ok_or_else(|| AdError::EvalFailed(
-                    "symbolic dynamic_update_slice gradients require input shapes; use build_grad_jaxpr_with_avals".to_owned(),
-                ))?;
+                let avals = var_avals.ok_or_else(|| {
+                    AdError::EvalFailed(
+                        "symbolic dynamic_update_slice transpose requires update shapes".to_owned(),
+                    )
+                })?;
                 let update = symbolic_atom_aval(&p(1), avals)?;
-                let mut slice_inputs = SmallVec::<[Atom; 4]>::with_capacity(p_in.len() - 1);
-                slice_inputs.push(g());
-                slice_inputs.extend(p_in.iter().skip(2).cloned());
-                result[1] = Some(
-                    builder.emit(
-                        Primitive::DynamicSlice,
-                        slice_inputs,
-                        BTreeMap::from([(
-                            "slice_sizes".to_owned(),
-                            update
-                                .shape
-                                .dims
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        )]),
-                    ),
-                );
+                let mut slice_inputs = smallvec::smallvec![g()];
+                slice_inputs.extend(p_in[2..].iter().cloned());
+                let slice_params = BTreeMap::from([(
+                    "slice_sizes".to_owned(),
+                    update
+                        .shape
+                        .dims
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )]);
+                result[1] = Some(builder.emit(Primitive::DynamicSlice, slice_inputs, slice_params));
             }
             Ok(result)
         }
@@ -16421,22 +16622,76 @@ fn emit_symbolic_vjp_equation(
                     .cloned()
                     .unwrap_or_else(|| "clip".to_owned());
                 scatter_params.insert("index_mode".to_owned(), index_mode);
+                let mut updates = g_var;
+                if let Some(avals) = var_avals {
+                    let operand = symbolic_atom_aval(&p(0), avals)?;
+                    let indices = symbolic_atom_aval(&p(1), avals)?;
+                    let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
+                    if let Some(padding) =
+                        gather_transpose_padding(&operand.shape, &indices.shape, &output.shape)?
+                    {
+                        updates = builder.emit_binary_params(
+                            Primitive::Pad,
+                            g(),
+                            Atom::Lit(zero_literal_for_dtype(output.dtype)),
+                            padding,
+                        );
+                    }
+                }
                 let mut sc_inputs = SmallVec::<[Atom; 4]>::with_capacity(3);
                 sc_inputs.push(Atom::Var(zero_op));
                 sc_inputs.push(p(1));
-                sc_inputs.push(g());
+                sc_inputs.push(Atom::Var(updates));
                 result[0] = Some(builder.emit(Primitive::Scatter, sc_inputs, scatter_params));
             }
             Ok(result)
         }
         Primitive::Scatter => {
             let is_add = params.get("mode").is_some_and(|m| m == "add");
-            if !is_add || need_input.get(2).copied().unwrap_or(false) {
+            if !is_add {
                 return Err(AdError::UnsupportedPrimitive(Primitive::Scatter));
             }
             let mut result = vec![None; p_in.len()];
             if need_input[0] {
                 result[0] = Some(g_var);
+            }
+            if need_input.get(2).copied().unwrap_or(false) {
+                let avals = var_avals.ok_or_else(|| {
+                    AdError::EvalFailed(
+                        "symbolic scatter-add transpose requires operand shapes".to_owned(),
+                    )
+                })?;
+                let operand = symbolic_atom_aval(&p(0), avals)?;
+                let updates = symbolic_atom_aval(&p(2), avals)?;
+                let slice_sizes = std::iter::once("1".to_owned())
+                    .chain(operand.shape.dims.iter().skip(1).map(ToString::to_string))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let gather_params = BTreeMap::from([
+                    ("slice_sizes".to_owned(), slice_sizes),
+                    (
+                        "index_mode".to_owned(),
+                        params
+                            .get("index_mode")
+                            .cloned()
+                            .unwrap_or_else(|| "fill_or_drop".to_owned()),
+                    ),
+                ]);
+                result[2] = Some(
+                    if operand.shape.dims.first() == Some(&0)
+                        && gather_drops_out_of_bounds(&gather_params)
+                    {
+                        builder.emit_zeros_like(p(2))
+                    } else {
+                        builder.emit_gather_with_zero_fill(
+                            g(),
+                            p(1),
+                            gather_params,
+                            &operand.shape,
+                            &updates.shape,
+                        )?
+                    },
+                );
             }
             Ok(result)
         }
@@ -19814,6 +20069,490 @@ mod tests {
             assert_eq!(
                 fj_interpreters::eval_jaxpr(&value_grad, &inputs).unwrap(),
                 vec![scalar(50.0), scalar(24.0), expected[0].clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_strided_slice_gradients_and_higher_derivatives_keep_selected_coordinates() {
+        let mut slice = multi_ad_equation(Primitive::Slice, &[1], &[2]);
+        slice.params = BTreeMap::from([
+            ("start_indices".to_owned(), "0,1".to_owned()),
+            ("limit_indices".to_owned(), "3,5".to_owned()),
+            ("strides".to_owned(), "2,2".to_owned()),
+        ]);
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                slice,
+                multi_ad_equation(Primitive::Square, &[2], &[3]),
+                multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+            ],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let values: Vec<f64> = (1..=15).map(f64::from).collect();
+            let inputs = [shaped_ad_value(dtype, &[3, 5], &values)];
+            let avals = symbolic_input_avals(&inputs);
+            let mut first_values = vec![0.0; 15];
+            let mut second_values = vec![0.0; 15];
+            for index in [1, 3, 11, 13] {
+                first_values[index] = 2.0 * values[index];
+                second_values[index] = 2.0;
+            }
+            let first = shaped_ad_value(dtype, &[3, 5], &first_values);
+            let second = shaped_ad_value(dtype, &[3, 5], &second_values);
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap(), vec![first.clone()]);
+            let mut grad = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                vec![first]
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(
+                    &hvp,
+                    &[
+                        inputs[0].clone(),
+                        shaped_ad_value(dtype, &[3, 5], &[1.0; 15])
+                    ]
+                )
+                .unwrap(),
+                vec![second.clone()]
+            );
+            let reduced = VarId(max_var_id_in_jaxpr(&grad) + 1);
+            grad.equations.push(multi_ad_equation(
+                Primitive::ReduceSum,
+                &[grad.outvars[0].0],
+                &[reduced.0],
+            ));
+            grad.outvars = vec![reduced];
+            let grad_grad = build_grad_jaxpr_with_avals(&grad, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad_grad, &inputs).unwrap(),
+                vec![second]
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_empty_slice_transpose_is_zero_and_rejects_invalid_strides() {
+        let input = shaped_ad_value(DType::F32, &[4], &[1.0, 2.0, 3.0, 4.0]);
+        let empty = shaped_ad_value(DType::F32, &[0], &[]);
+        let mut params = BTreeMap::from([
+            ("start_indices".to_owned(), "2".to_owned()),
+            ("limit_indices".to_owned(), "2".to_owned()),
+            ("strides".to_owned(), "3".to_owned()),
+        ]);
+        let grads = vjp(
+            Primitive::Slice,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&empty),
+            &[],
+            &params,
+        )
+        .unwrap();
+        assert_eq!(grads, vec![shaped_ad_value(DType::F32, &[4], &[0.0; 4])]);
+        params.insert("strides".to_owned(), "0".to_owned());
+        assert!(vjp(Primitive::Slice, &[input], &[empty], &[], &params).is_err());
+    }
+
+    #[test]
+    fn indexed_pad_transpose_handles_interior_padding_cropping_and_padding_value() {
+        let mut pad = multi_ad_equation(Primitive::Pad, &[1, 2], &[3]);
+        pad.params = BTreeMap::from([
+            ("padding_low".to_owned(), "-1".to_owned()),
+            ("padding_high".to_owned(), "2".to_owned()),
+            ("padding_interior".to_owned(), "1".to_owned()),
+        ]);
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                pad,
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let inputs = [
+            Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
+            Value::scalar_f64(5.0),
+        ];
+        let expected = vec![
+            Value::vector_f64(&[0.0, 4.0, 6.0, 8.0]).unwrap(),
+            Value::scalar_f64(50.0),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let grad = build_grad_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+        assert_eq!(grad_jaxpr(&f, &inputs).unwrap(), expected);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+            expected
+        );
+        let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(
+                &hvp,
+                &[
+                    inputs.to_vec(),
+                    vec![inputs[0].clone(), Value::scalar_f64(2.0)]
+                ]
+                .concat()
+            )
+            .unwrap(),
+            vec![
+                Value::vector_f64(&[0.0, 4.0, 6.0, 8.0]).unwrap(),
+                Value::scalar_f64(20.0)
+            ]
+        );
+        let pad_grad = build_grad_jaxpr_with_avals(&f, &[1], &avals).unwrap();
+        let second = build_grad_jaxpr_with_avals(&pad_grad, &[0, 1], &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&second, &inputs).unwrap(),
+            vec![
+                Value::vector_f64(&[0.0; 4]).unwrap(),
+                Value::scalar_f64(10.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn indexed_dynamic_update_slice_transposes_update_values_and_clamped_starts() {
+        for start in [-1, 99] {
+            let mut update = multi_ad_equation(Primitive::DynamicUpdateSlice, &[1, 2], &[3]);
+            update.inputs.push(Atom::Lit(Literal::I64(start)));
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(5)],
+                vec![
+                    update,
+                    multi_ad_equation(Primitive::Square, &[3], &[4]),
+                    multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                ],
+            );
+            let inputs = [
+                Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
+                Value::vector_f64(&[5.0, 6.0]).unwrap(),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let grad = build_grad_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            let expected = vec![
+                Value::vector_f64(&[2.0, 4.0, 0.0, 0.0]).unwrap(),
+                Value::vector_f64(&[10.0, 12.0]).unwrap(),
+            ];
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap(), expected);
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                expected
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            let directions = vec![
+                Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
+                Value::vector_f64(&[2.0, 3.0]).unwrap(),
+            ];
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp, &[inputs.to_vec(), directions].concat()).unwrap(),
+                vec![
+                    Value::vector_f64(&[2.0, 4.0, 0.0, 0.0]).unwrap(),
+                    Value::vector_f64(&[4.0, 6.0]).unwrap()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_partial_gather_transpose_preserves_rows_duplicate_indices_and_hessian() {
+        let mut gather = multi_ad_equation(Primitive::Gather, &[1, 2], &[3]);
+        gather
+            .params
+            .insert("slice_sizes".to_owned(), "1,2".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                gather,
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let inputs = [
+            shaped_ad_value(
+                DType::F32,
+                &[3, 4],
+                &(1..=12).map(f64::from).collect::<Vec<_>>(),
+            ),
+            Value::vector_i64(&[2, 0, 99]).unwrap(),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let expected = shaped_ad_value(
+            DType::F32,
+            &[3, 4],
+            &[2.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 36.0, 40.0, 0.0, 0.0],
+        );
+        assert_eq!(grad_jaxpr(&f, &inputs).unwrap()[0], expected);
+        let grad = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+            vec![expected]
+        );
+        let hvp = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+        let directions = vec![
+            shaped_ad_value(DType::F32, &[3, 4], &[1.0; 12]),
+            Value::vector_i64(&[0; 3]).unwrap(),
+        ];
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&hvp, &[inputs.to_vec(), directions].concat()).unwrap(),
+            vec![shaped_ad_value(
+                DType::F32,
+                &[3, 4],
+                &[2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0]
+            )]
+        );
+    }
+
+    #[test]
+    fn indexed_gather_fill_jvp_zeroes_only_out_of_bounds_lanes() {
+        let mut gather = multi_ad_equation(Primitive::Gather, &[1, 2], &[3]);
+        gather.params = BTreeMap::from([
+            ("slice_sizes".to_owned(), "1".to_owned()),
+            ("index_mode".to_owned(), "fill_or_drop".to_owned()),
+        ]);
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3)],
+            vec![gather],
+        );
+        let inputs = [
+            Value::vector_f64(&[2.0, f64::NAN, 4.0]).unwrap(),
+            Value::vector_i64(&[1, -1, 3]).unwrap(),
+        ];
+        let tangents = [
+            Value::vector_f64(&[5.0, 7.0, 11.0]).unwrap(),
+            Value::vector_i64(&[0; 3]).unwrap(),
+        ];
+        let expected = Value::vector_f64(&[7.0, 0.0, 0.0]).unwrap();
+        assert_eq!(
+            jvp(&f, &inputs, &tangents).unwrap().tangents,
+            vec![expected.clone()]
+        );
+        let forward = build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&forward, &[inputs.to_vec(), tangents.to_vec()].concat())
+                .unwrap()[1],
+            expected
+        );
+    }
+
+    #[test]
+    fn indexed_gather_fill_jvp_broadcasts_validity_over_partial_tensor_slices() {
+        for (indices, expected_dims, expected_values) in [
+            (
+                Value::vector_i64(&[1, -1, 3]).unwrap(),
+                vec![3, 2],
+                vec![5.0, 6.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (Value::scalar_i64(-1), vec![2], vec![0.0, 0.0]),
+            (
+                Value::Tensor(
+                    TensorValue::new(DType::I64, Shape::scalar(), vec![Literal::I64(-1)]).unwrap(),
+                ),
+                vec![2],
+                vec![0.0, 0.0],
+            ),
+            (
+                Value::Tensor(
+                    TensorValue::new(DType::I64, Shape::scalar(), vec![Literal::I64(1)]).unwrap(),
+                ),
+                vec![2],
+                vec![5.0, 6.0],
+            ),
+        ] {
+            let mut gather = multi_ad_equation(Primitive::Gather, &[1, 2], &[3]);
+            gather.params = BTreeMap::from([
+                ("slice_sizes".to_owned(), "1,2".to_owned()),
+                ("index_mode".to_owned(), "fill_or_drop".to_owned()),
+            ]);
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(3)],
+                vec![gather],
+            );
+            let inputs = [shaped_ad_value(DType::F32, &[3, 4], &[1.0; 12]), indices];
+            let tangents = [
+                shaped_ad_value(
+                    DType::F32,
+                    &[3, 4],
+                    &(1..=12).map(f64::from).collect::<Vec<_>>(),
+                ),
+                zeros_like(&inputs[1]),
+            ];
+            let expected = shaped_ad_value(DType::F32, &expected_dims, &expected_values);
+            assert_eq!(
+                jvp(&f, &inputs, &tangents).unwrap().tangents,
+                vec![expected.clone()]
+            );
+            let forward = build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(
+                    &forward,
+                    &[inputs.to_vec(), tangents.to_vec()].concat()
+                )
+                .unwrap()[1],
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_scatter_add_tensor_update_cotangents_broadcast_validity_masks() {
+        for (index_mode, gradient_values, hvp_values) in [
+            (
+                "fill_or_drop",
+                [26.0, 48.0, 0.0, 0.0, 0.0, 0.0],
+                [2.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            ("clip", [26.0, 48.0, 62.0, 84.0, 110.0, 132.0], [2.0; 6]),
+        ] {
+            let mut scatter = multi_ad_equation(Primitive::Scatter, &[1, 2, 3], &[4]);
+            scatter.params = BTreeMap::from([
+                ("mode".to_owned(), "add".to_owned()),
+                ("index_mode".to_owned(), index_mode.to_owned()),
+            ]);
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2), VarId(3)],
+                vec![],
+                vec![VarId(6)],
+                vec![
+                    scatter,
+                    multi_ad_equation(Primitive::Square, &[4], &[5]),
+                    multi_ad_equation(Primitive::ReduceSum, &[5], &[6]),
+                ],
+            );
+            let inputs = [
+                shaped_ad_value(DType::F64, &[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                Value::vector_i64(&[1, -1, 4]).unwrap(),
+                shaped_ad_value(DType::F64, &[3, 2], &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            ];
+            let expected = shaped_ad_value(DType::F64, &[3, 2], &gradient_values);
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap()[2], expected);
+            let avals = symbolic_input_avals(&inputs);
+            let grad = build_grad_jaxpr_with_avals(&f, &[2], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                vec![expected]
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[2], &avals).unwrap();
+            let directions = [
+                zeros_like(&inputs[0]),
+                zeros_like(&inputs[1]),
+                ones_like(&inputs[2]),
+            ];
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp, &[inputs.to_vec(), directions.to_vec()].concat())
+                    .unwrap(),
+                vec![shaped_ad_value(DType::F64, &[3, 2], &hvp_values)],
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_empty_scatter_add_has_zero_update_cotangents_and_rejects_invalid_modes() {
+        let inputs = [
+            shaped_ad_value(DType::F32, &[0, 2], &[]),
+            Value::vector_i64(&[0, -1]).unwrap(),
+            shaped_ad_value(DType::F32, &[2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        ];
+        let expected = shaped_ad_value(DType::F32, &[2, 2], &[0.0; 4]);
+        for index_mode in [None, Some("fill"), Some("drop"), Some("fill_or_drop")] {
+            let mut scatter = multi_ad_equation(Primitive::Scatter, &[1, 2, 3], &[4]);
+            scatter.params.insert("mode".to_owned(), "add".to_owned());
+            if let Some(mode) = index_mode {
+                scatter
+                    .params
+                    .insert("index_mode".to_owned(), mode.to_owned());
+            }
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2), VarId(3)],
+                vec![],
+                vec![VarId(5)],
+                vec![scatter, multi_ad_equation(Primitive::ReduceSum, &[4], &[5])],
+            );
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap()[2], expected);
+            let grad =
+                build_grad_jaxpr_with_avals(&f, &[2], &symbolic_input_avals(&inputs)).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                vec![expected.clone()]
+            );
+        }
+        let invalid = BTreeMap::from([
+            ("mode".to_owned(), "add".to_owned()),
+            ("index_mode".to_owned(), "invalid-mode".to_owned()),
+        ]);
+        assert!(
+            vjp(
+                Primitive::Scatter,
+                &inputs,
+                &[inputs[0].clone()],
+                &[],
+                &invalid
+            )
+            .is_err()
+        );
+        assert!(eval_primitive(Primitive::Scatter, &inputs, &invalid).is_err());
+    }
+
+    #[test]
+    fn indexed_scatter_add_update_gradients_preserve_drop_and_clip_policies() {
+        for (index_mode, expected_update_gradient, expected_update_hvp) in [
+            (None, [8.0, 8.0, 0.0, 0.0], [4.0, 4.0, 0.0, 0.0]),
+            (Some("clip"), [8.0, 8.0, 8.0, 12.0], [4.0, 4.0, 2.0, 2.0]),
+        ] {
+            let mut scatter = multi_ad_equation(Primitive::Scatter, &[1, 2, 3], &[4]);
+            scatter.params.insert("mode".to_owned(), "add".to_owned());
+            if let Some(mode) = index_mode {
+                scatter
+                    .params
+                    .insert("index_mode".to_owned(), mode.to_owned());
+            }
+            let f = Jaxpr::new(
+                vec![VarId(1), VarId(2), VarId(3)],
+                vec![],
+                vec![VarId(6)],
+                vec![
+                    scatter,
+                    multi_ad_equation(Primitive::Square, &[4], &[5]),
+                    multi_ad_equation(Primitive::ReduceSum, &[5], &[6]),
+                ],
+            );
+            let inputs = [
+                Value::vector_f64(&[1.0, 1.0, 2.0]).unwrap(),
+                Value::vector_i64(&[1, 1, -1, 99]).unwrap(),
+                Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let expected = Value::vector_f64(&expected_update_gradient).unwrap();
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap()[2], expected);
+            let grad = build_grad_jaxpr_with_avals(&f, &[2], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                vec![expected]
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[2], &avals).unwrap();
+            let directions = vec![
+                Value::vector_f64(&[0.0; 3]).unwrap(),
+                Value::vector_i64(&[0; 4]).unwrap(),
+                Value::vector_f64(&[1.0; 4]).unwrap(),
+            ];
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp, &[inputs.to_vec(), directions].concat()).unwrap(),
+                vec![Value::vector_f64(&expected_update_hvp).unwrap()]
             );
         }
     }
@@ -35691,6 +36430,43 @@ mod tests {
             vec![zero, (5.0, -1.0), (6.0, -2.0), zero],
             "Slice VJP must embed g at start=1, preserving Complex64 dtype"
         );
+
+        params.insert("strides".to_owned(), "2".to_owned());
+        let strided = super::vjp_single(
+            Primitive::Slice,
+            std::slice::from_ref(&original),
+            &g,
+            &params,
+        )
+        .expect("cotangent shape determines a strided pullback without limits");
+        let zero_literal = fj_core::Literal::from_complex64(0.0, 0.0);
+        let cotangent = g.as_tensor().unwrap();
+        assert_eq!(
+            strided[0],
+            Value::Tensor(
+                TensorValue::new(
+                    fj_core::DType::Complex64,
+                    fj_core::Shape { dims: vec![4] },
+                    vec![
+                        zero_literal,
+                        cotangent.elements[0],
+                        zero_literal,
+                        cotangent.elements[1]
+                    ],
+                )
+                .unwrap()
+            )
+        );
+        params.insert("strides".to_owned(), usize::MAX.to_string());
+        assert!(
+            super::vjp_single(
+                Primitive::Slice,
+                std::slice::from_ref(&original),
+                &g,
+                &params,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -37458,7 +38234,7 @@ mod tests {
         let mut scan = multi_ad_equation(Primitive::Scan, &[0, 1, 2], &[3, 4, 5]);
         scan.params.insert("num_carry".to_owned(), "1".to_owned());
         scan.sub_jaxprs = vec![body];
-        let function = Jaxpr::new(
+        let mut function = Jaxpr::new(
             vec![VarId(0), VarId(1), VarId(2)],
             vec![],
             vec![VarId(3), VarId(4), VarId(5)],
@@ -37481,27 +38257,32 @@ mod tests {
             Value::scalar_f64(7.0),
             zeros_like(&primals[2]),
         ];
-        let (values, _) = record_vjp_tape(&function, &primals).unwrap();
-        let concrete_jvp = jvp(&function, &primals, &tangents).unwrap();
-        let symbolic =
-            build_jvp_jaxpr_with_avals(&function, &symbolic_input_avals(&primals)).unwrap();
-        symbolic.validate_well_formed().unwrap();
-        let bindings = primals.iter().chain(&tangents).cloned().collect::<Vec<_>>();
-        let outputs = fj_interpreters::eval_jaxpr(&symbolic, &bindings).unwrap();
-        for group in [&values[..], &concrete_jvp.primals[..], &outputs[..3]] {
-            assert_eq!(group[0].as_f64_scalar(), Some(9.0));
-            assert_eq!(group[1].dtype(), DType::Complex64);
-            assert_eq!(group[1].as_tensor().unwrap().shape.dims, [0, 2, 3]);
-            assert!(group[1].as_tensor().unwrap().elements.is_empty());
-            assert_eq!(group[2].dtype(), DType::I32);
-            assert_eq!(group[2].as_tensor().unwrap().shape.dims, [0]);
-        }
-        for group in [&concrete_jvp.tangents[..], &outputs[3..]] {
-            assert_eq!(group[0].as_f64_scalar(), Some(7.0));
-            assert_eq!(group[1].dtype(), DType::Complex64);
-            assert_eq!(group[1].as_tensor().unwrap().shape.dims, [0, 2, 3]);
-            assert_eq!(group[2].dtype(), DType::I32);
-            assert_eq!(group[2].as_tensor().unwrap().shape.dims, [0]);
+        for dtype in [DType::I32, DType::I64, DType::U32, DType::U64, DType::Bool] {
+            function.equations[0].sub_jaxprs[0].equations[2]
+                .params
+                .insert("new_dtype".to_owned(), format!("{dtype:?}"));
+            let (values, _) = record_vjp_tape(&function, &primals).unwrap();
+            let concrete_jvp = jvp(&function, &primals, &tangents).unwrap();
+            let symbolic =
+                build_jvp_jaxpr_with_avals(&function, &symbolic_input_avals(&primals)).unwrap();
+            symbolic.validate_well_formed().unwrap();
+            let bindings = primals.iter().chain(&tangents).cloned().collect::<Vec<_>>();
+            let outputs = fj_interpreters::eval_jaxpr(&symbolic, &bindings).unwrap();
+            for group in [&values[..], &concrete_jvp.primals[..], &outputs[..3]] {
+                assert_eq!(group[0].as_f64_scalar(), Some(9.0));
+                assert_eq!(group[1].dtype(), DType::Complex64);
+                assert_eq!(group[1].as_tensor().unwrap().shape.dims, [0, 2, 3]);
+                assert!(group[1].as_tensor().unwrap().elements.is_empty());
+                assert_eq!(group[2].dtype(), dtype);
+                assert_eq!(group[2].as_tensor().unwrap().shape.dims, [0]);
+            }
+            for group in [&concrete_jvp.tangents[..], &outputs[3..]] {
+                assert_eq!(group[0].as_f64_scalar(), Some(7.0));
+                assert_eq!(group[1].dtype(), DType::Complex64);
+                assert_eq!(group[1].as_tensor().unwrap().shape.dims, [0, 2, 3]);
+                assert_eq!(group[2].dtype(), dtype);
+                assert_eq!(group[2].as_tensor().unwrap().shape.dims, [0]);
+            }
         }
         let mut loss = function;
         loss.outvars = vec![VarId(3)];

@@ -705,7 +705,8 @@ fn dense_width_changing_bitcast_tensor(
 }
 
 /// Reshape: change the shape of a tensor without changing its data.
-/// Params: `new_shape` (comma-separated dims, -1 for a single inferred axis).
+/// Params: `new_shape` (comma-separated dims, empty for rank zero, or -1 for a
+/// single inferred axis).
 fn resolve_reshape_dims(
     primitive: Primitive,
     shape_spec: &[i64],
@@ -824,7 +825,16 @@ pub(crate) fn eval_reshape(
         });
     }
 
-    let shape_spec = parse_i64_param(primitive, "new_shape", params)?;
+    // An explicitly empty dimension list denotes a scalar shape. Keep missing
+    // parameters and malformed nonempty lists on the normal strict parse path.
+    let shape_spec = if params
+        .get("new_shape")
+        .is_some_and(|raw| raw.trim().is_empty())
+    {
+        Vec::new()
+    } else {
+        parse_i64_param(primitive, "new_shape", params)?
+    };
 
     match &inputs[0] {
         Value::Scalar(lit) => {

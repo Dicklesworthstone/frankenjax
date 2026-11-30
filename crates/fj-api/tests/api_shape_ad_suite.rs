@@ -1439,3 +1439,68 @@ fn complex_rectangular_lstsq_differentiates_matrix_phase_and_residual() {
         check(&grads[1], &[(0.0, -1.0), zero, zero]);
     }
 }
+
+#[test]
+fn strided_slice_model_gradients_compose_through_jit_vmap_and_higher_orders() {
+    for dtype in [DType::F32, DType::F64] {
+        let x = tensor(dtype, &[6], &[1., 2., 3., 4., 5., 6.]);
+        let loss = fj_trace::make_jaxpr_fallible(
+            |inputs| {
+                let selected = inputs[0].slice(&[0], &[6], Some(&[2]))?;
+                Ok(vec![(&selected * &selected).reduce_sum(None)?])
+            },
+            vec![fj_trace::ShapedArray::from_value(&x)],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let expected = [2., 0., 6., 0., 10., 0.];
+        let direct = grad(loss.clone()).call(vec![x.clone()]).unwrap();
+        assert_eq!(direct[0].dtype(), dtype);
+        assert_values(&direct[0], &expected);
+
+        for (transforms, expected) in [
+            (vec![Transform::Jit, Transform::Grad], expected),
+            (
+                vec![Transform::Grad, Transform::Grad],
+                [2., 0., 2., 0., 2., 0.],
+            ),
+        ] {
+            let response = compose(loss.clone(), transforms)
+                .with_finite_diff_grad_fallback(false)
+                .call_with_evidence(vec![x.clone()])
+                .unwrap();
+            assert_eq!(response.outputs[0].dtype(), dtype);
+            assert_values(&response.outputs[0], &expected);
+            response.composition_proof.verify().unwrap();
+        }
+
+        let curvature = hessian(loss.clone()).call(vec![x]).unwrap();
+        let expected_hessian: Vec<_> = (0..36)
+            .map(|i| {
+                if i / 6 == i % 6 && (i / 6) % 2 == 0 {
+                    2.
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        assert_values(&curvature, &expected_hessian);
+
+        let batch = tensor(
+            dtype,
+            &[2, 6],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        );
+        let response = compose(loss, vec![Transform::Jit, Transform::Vmap, Transform::Grad])
+            .with_finite_diff_grad_fallback(false)
+            .call_with_evidence(vec![batch])
+            .unwrap();
+        assert_eq!(response.outputs[0].dtype(), dtype);
+        assert_eq!(response.outputs[0].as_tensor().unwrap().shape.dims, [2, 6]);
+        assert_values(
+            &response.outputs[0],
+            &[2., 0., 6., 0., 10., 0., 14., 0., 18., 0., 22., 0.],
+        );
+        response.composition_proof.verify().unwrap();
+    }
+}

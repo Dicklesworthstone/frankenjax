@@ -1721,3 +1721,216 @@ fn egraph_optimize_flag_off_by_default() {
     .unwrap();
     assert_eq!(r_default.outputs, vec![Value::scalar_i64(10)]);
 }
+
+fn empty_scan_program(reverse: bool) -> Jaxpr {
+    let body = Jaxpr::new(
+        vec![VarId(11), VarId(12), VarId(13)],
+        vec![VarId(10)],
+        vec![VarId(11), VarId(12), VarId(14), VarId(15)],
+        vec![
+            Equation {
+                // An empty scan must infer this output without executing the
+                // unregistered call, even though it is a returned body value.
+                primitive: Primitive::CustomCall,
+                inputs: vec![Atom::Var(VarId(10))].into(),
+                outputs: vec![VarId(14)].into(),
+                params: BTreeMap::from([(
+                    "target".to_owned(),
+                    "empty_scan_must_not_execute_body".to_owned(),
+                )]),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            },
+            Equation {
+                primitive: Primitive::ReduceSum,
+                inputs: vec![Atom::Var(VarId(13))].into(),
+                outputs: vec![VarId(15)].into(),
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            },
+        ],
+    );
+    Jaxpr::new(
+        (0..4).map(VarId).collect(),
+        vec![],
+        (4..8).map(VarId).collect(),
+        vec![Equation {
+            primitive: Primitive::Scan,
+            inputs: (0..4).map(|id| Atom::Var(VarId(id))).collect(),
+            outputs: (4..8).map(VarId).collect(),
+            params: BTreeMap::from([("reverse".to_owned(), reverse.to_string())]),
+            sub_jaxprs: vec![body],
+            effects: vec![],
+        }],
+    )
+}
+
+fn empty_scan_args() -> Vec<Value> {
+    vec![
+        Value::Tensor(
+            TensorValue::new(
+                DType::F32,
+                Shape { dims: vec![2, 3] },
+                (0..6).map(|x| Literal::from_f32(x as f32)).collect(),
+            )
+            .unwrap(),
+        ),
+        Value::scalar_f64(7.0),
+        Value::vector_i64(&[3, 4]).unwrap(),
+        make_f64_tensor(&[0, 4], &[]),
+    ]
+}
+
+fn assert_empty_scan_ys(outputs: &[Value], first_shape: &[u32], second_shape: &[u32]) {
+    assert_eq!(outputs.len(), 4);
+    for (value, dtype, shape) in [
+        (&outputs[2], DType::F32, first_shape),
+        (&outputs[3], DType::F64, second_shape),
+    ] {
+        let tensor = value.as_tensor().unwrap();
+        assert_eq!(tensor.dtype, dtype);
+        assert_eq!(tensor.shape.dims, shape);
+        assert!(tensor.elements.is_empty());
+    }
+}
+
+#[test]
+fn empty_scan_infers_each_output_without_executing_body() {
+    for reverse in [false, true] {
+        let program = empty_scan_program(reverse);
+        let args = empty_scan_args();
+        let expected = fj_interpreters::eval_jaxpr(&program, &args).unwrap();
+        assert_eq!(expected[..2], args[1..3]);
+        assert_empty_scan_ys(&expected, &[0, 2, 3], &[0]);
+        let mut ttl = TraceTransformLedger::new(program);
+        ttl.push_transform(Transform::Jit, "empty-scan-jit");
+        let response = dispatch(DispatchRequest {
+            mode: CompatibilityMode::Strict,
+            ledger: ttl,
+            args,
+            backend: "cpu".to_owned(),
+            compile_options: BTreeMap::new(),
+            custom_hook: None,
+            unknown_incompatible_features: vec![],
+        })
+        .unwrap();
+        assert_eq!(response.outputs, expected);
+        response.composition_proof.verify().unwrap();
+    }
+}
+
+#[test]
+fn empty_scan_vmap_handles_nonleading_axes_captures_and_multiple_carries() {
+    for reverse in [false, true] {
+        let mut args = empty_scan_args();
+        args[1] = Value::vector_f64(&[7.0, 9.0]).unwrap();
+        // Axis 1 is the batch; axis 0 is the zero-length scan dimension.
+        args[3] = make_f64_tensor(&[0, 2, 4], &[]);
+        let mut request =
+            make_vmap_request_with_axes(empty_scan_program(reverse), args, "none,0,none,1");
+        request
+            .ledger
+            .push_transform(Transform::Jit, "empty-scan-inner-jit");
+        request
+            .compile_options
+            .insert("vmap_out_axes".to_owned(), "0,1,-1,1".to_owned());
+        let response = dispatch(request).unwrap();
+        assert_eq!(response.outputs[0], Value::vector_f64(&[7.0, 9.0]).unwrap());
+        assert_eq!(response.outputs[1], make_i64_matrix(2, 2, &[3, 3, 4, 4]));
+        assert_empty_scan_ys(&response.outputs, &[0, 2, 3, 2], &[0, 2]);
+        response.composition_proof.verify().unwrap();
+    }
+}
+
+#[test]
+fn empty_scan_rejects_invalid_body_carry_shape_without_executing_it() {
+    let mut program = empty_scan_program(false);
+    // A matrix capture cannot replace the scalar carry, even for no iterations.
+    program.equations[0].sub_jaxprs[0].outvars[0] = VarId(10);
+    let args = empty_scan_args();
+    let error = fj_interpreters::eval_jaxpr(&program, &args).unwrap_err();
+    assert!(
+        error.to_string().contains("carry shapes and dtypes"),
+        "{error}"
+    );
+    let mut args = args;
+    args[3] = make_f64_tensor(&[2, 0, 4], &[]);
+    let request = make_vmap_request_with_axes(program, args, "none,none,none,0");
+    let error = dispatch(request).unwrap_err();
+    assert!(
+        error.to_string().contains("carry shapes and dtypes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn empty_scan_jvp_and_pullback_preserve_each_output_aval() {
+    // JAX 0.9.2: zero iterations forward each carry's tangent/cotangent,
+    // while every empty y retains its own body result shape and dtype.
+    for reverse in [false, true] {
+        let program = empty_scan_program(reverse);
+        let mut args = empty_scan_args();
+        args[2] = Value::vector_f32(&[3.0, 4.0]).unwrap();
+        let tangents = vec![
+            args[0].clone(),
+            Value::scalar_f64(-2.5),
+            Value::vector_f32(&[8.0, -3.0]).unwrap(),
+            args[3].clone(),
+        ];
+
+        let result = fj_ad::jvp(&program, &args, &tangents).unwrap();
+        assert_eq!(result.primals[..2], args[1..3]);
+        assert_eq!(result.tangents[..2], tangents[1..3]);
+        assert_empty_scan_ys(&result.primals, &[0, 2, 3], &[0]);
+        assert_empty_scan_ys(&result.tangents, &[0, 2, 3], &[0]);
+
+        let (outputs, tape) = fj_ad::record_vjp_tape(&program, &args).unwrap();
+        assert_eq!(outputs, result.primals);
+        let cotangents = vec![
+            Value::scalar_f64(1.75),
+            Value::vector_f32(&[2.0, -1.0]).unwrap(),
+            outputs[2].clone(),
+            outputs[3].clone(),
+        ];
+        let gradients = tape.backward_multi(&cotangents).unwrap();
+        assert_eq!(gradients.len(), args.len());
+        assert_eq!(gradients[1..3], cotangents[..2]);
+        assert_eq!(gradients[3], args[3]);
+        let capture_gradient = gradients[0].as_tensor().unwrap();
+        assert_eq!(capture_gradient.dtype, DType::F32);
+        assert_eq!(capture_gradient.shape.dims, vec![2, 3]);
+        assert_eq!(
+            capture_gradient.elements.to_vec(),
+            vec![Literal::from_f32(0.0); 6]
+        );
+
+        // A correctly typed empty body result must not accept a cotangent
+        // with the xs layout, which the old empty-scan fallback returned.
+        let mut wrong_cotangents = cotangents;
+        wrong_cotangents[2] = args[3].clone();
+        assert!(matches!(
+            tape.backward_multi(&wrong_cotangents),
+            Err(fj_ad::AdError::InvalidPullbackCotangent(_))
+        ));
+    }
+}
+
+#[test]
+fn empty_scan_ad_validates_carry_avals_without_running_body() {
+    for reverse in [false, true] {
+        let mut program = empty_scan_program(reverse);
+        program.equations[0].sub_jaxprs[0].outvars[0] = VarId(10);
+        let args = empty_scan_args();
+        let error = fj_ad::jvp(&program, &args, &args).unwrap_err();
+        assert!(
+            error.to_string().contains("carry shapes and dtypes"),
+            "{error}"
+        );
+        let error = fj_ad::record_vjp_tape(&program, &args).unwrap_err();
+        assert!(
+            error.to_string().contains("carry shapes and dtypes"),
+            "{error}"
+        );
+    }
+}
