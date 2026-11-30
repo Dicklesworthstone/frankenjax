@@ -6,8 +6,8 @@
 #![allow(clippy::cloned_ref_to_slice_refs)]
 
 use fj_core::{
-    Atom, DType, Equation, Jaxpr, Literal, LiteralBuffer, Primitive, Shape, TensorValue, Value,
-    VarId,
+    AbstractValue, Atom, DType, Equation, Jaxpr, Literal, LiteralBuffer, Primitive, Shape,
+    TensorValue, Value, VarId,
 };
 use fj_lax::{eval_igamma_grad_a, eval_primitive, eval_primitive_multi};
 use smallvec::SmallVec;
@@ -825,25 +825,6 @@ impl AdValueStore {
             Self::Dense(values) => values.get_mut(var.0 as usize).and_then(Option::take),
             Self::Sparse(values) => values.remove(var),
         }
-    }
-
-    fn to_var_dtypes(&self) -> BTreeMap<VarId, DType> {
-        let mut out = BTreeMap::new();
-        match self {
-            Self::Dense(values) => {
-                for (idx, slot) in values.iter().enumerate() {
-                    if let Some(val) = slot {
-                        out.insert(VarId(idx as u32), val.dtype());
-                    }
-                }
-            }
-            Self::Sparse(values) => {
-                for (&var, val) in values {
-                    out.insert(var, val.dtype());
-                }
-            }
-        }
-        out
     }
 
     fn add_or_insert(&mut self, var: VarId, cotangent: Value) -> Result<(), AdError> {
@@ -11305,7 +11286,11 @@ fn jvp_inner(
                     primal_env.insert(*var, p.clone());
                 }
                 if let Some(t) = sub_res.tangents.get(idx) {
-                    tangent_env.insert(*var, t.clone());
+                    let primal = sub_res
+                        .primals
+                        .get(idx)
+                        .ok_or(AdError::MissingVariable(*var))?;
+                    tangent_env.insert(*var, unpromote_cotangent_to(t.clone(), primal.dtype())?);
                 } else if let Some(p) = sub_res.primals.get(idx) {
                     tangent_env.insert(*var, zeros_like(p));
                 }
@@ -11328,12 +11313,13 @@ fn jvp_inner(
             )?;
             for (idx, var) in eqn.outputs.iter().enumerate() {
                 primal_env.insert(*var, primal_outs[idx].clone());
+                let tangent = tangent_outs
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| zeros_like(&primal_outs[idx]));
                 tangent_env.insert(
                     *var,
-                    tangent_outs
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| zeros_like(&primal_outs[idx])),
+                    unpromote_cotangent_to(tangent, primal_outs[idx].dtype())?,
                 );
             }
         } else {
@@ -11350,6 +11336,10 @@ fn jvp_inner(
                     eqn.primitive.as_str()
                 ))
             })?;
+            // AD-internal scalar constants must not widen the tangent stream.
+            // Normalize each binding before consumers such as Concatenate see
+            // it, just as reverse mode restores each input cotangent's dtype.
+            let tangent_out = unpromote_cotangent_to(tangent_out, primal_out.dtype())?;
             primal_env.insert(out_var, primal_out);
             tangent_env.insert(out_var, tangent_out);
         }
@@ -11474,7 +11464,13 @@ impl LinearizedTape {
                 )?;
                 for (idx, var) in eqn.outputs.iter().enumerate() {
                     if let Some(t) = sub_res.tangents.get(idx) {
-                        tangent_env.insert(*var, t.clone());
+                        let primal = self
+                            .primal_env
+                            .get(var)
+                            .or_else(|| sub_res.primals.get(idx))
+                            .ok_or(AdError::MissingVariable(*var))?;
+                        tangent_env
+                            .insert(*var, unpromote_cotangent_to(t.clone(), primal.dtype())?);
                     } else if let Some(p) = self
                         .primal_env
                         .get(var)
@@ -11504,12 +11500,13 @@ impl LinearizedTape {
                     &eqn.params,
                 )?;
                 for (idx, var) in eqn.outputs.iter().enumerate() {
+                    let tangent = tangent_outs
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| zeros_like(&primal_outs[idx]));
                     tangent_env.insert(
                         *var,
-                        tangent_outs
-                            .get(idx)
-                            .cloned()
-                            .unwrap_or_else(|| zeros_like(&primal_outs[idx])),
+                        unpromote_cotangent_to(tangent, primal_outs[idx].dtype())?,
                     );
                 }
             } else {
@@ -11519,7 +11516,14 @@ impl LinearizedTape {
                     &resolved_tangents,
                     &eqn.params,
                 )?;
-                tangent_env.insert(eqn.outputs[0], tangent_out);
+                let primal = self
+                    .primal_env
+                    .get(&eqn.outputs[0])
+                    .ok_or(AdError::MissingVariable(eqn.outputs[0]))?;
+                tangent_env.insert(
+                    eqn.outputs[0],
+                    unpromote_cotangent_to(tangent_out, primal.dtype())?,
+                );
             }
         }
 
@@ -13437,6 +13441,113 @@ pub fn grad_first(jaxpr: &Jaxpr, args: &[Value]) -> Result<f64, AdError> {
 
 // ── Symbolic Jaxpr-to-Jaxpr Differentiation (JVP / VJP / Grad) ─────
 
+fn symbolic_atom_aval(
+    atom: &Atom,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<AbstractValue, AdError> {
+    match atom {
+        Atom::Var(var) => avals
+            .get(var)
+            .cloned()
+            .ok_or(AdError::MissingVariable(*var)),
+        Atom::Lit(literal) => Ok(AbstractValue {
+            dtype: Value::Scalar(*literal).dtype(),
+            shape: Shape::scalar(),
+        }),
+    }
+}
+
+fn infer_symbolic_primal_avals(
+    jaxpr: &Jaxpr,
+    input_avals: &[AbstractValue],
+) -> Result<BTreeMap<VarId, AbstractValue>, AdError> {
+    if input_avals.len() != jaxpr.invars.len() {
+        return Err(AdError::InputArity {
+            expected: jaxpr.invars.len(),
+            actual: input_avals.len(),
+        });
+    }
+    if !jaxpr.constvars.is_empty() {
+        return Err(AdError::EvalFailed(
+            "shape-aware differentiation requires constvars to be bound as inputs".to_owned(),
+        ));
+    }
+    let inputs: Vec<_> = input_avals
+        .iter()
+        .map(|aval| fj_trace::ShapedArray {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect();
+    fj_trace::infer_jaxpr_var_avals(jaxpr, &inputs)
+        .map_err(|error| AdError::EvalFailed(format!("symbolic shape inference: {error}")))
+        .map(|avals| {
+            avals
+                .into_iter()
+                .map(|(var, aval)| {
+                    (
+                        var,
+                        AbstractValue {
+                            dtype: aval.dtype,
+                            shape: aval.shape,
+                        },
+                    )
+                })
+                .collect()
+        })
+}
+
+fn symbolic_input_avals(values: &[Value]) -> Vec<AbstractValue> {
+    values
+        .iter()
+        .map(|value| AbstractValue {
+            dtype: value.dtype(),
+            shape: match value {
+                Value::Scalar(_) => Shape::scalar(),
+                Value::Tensor(tensor) => tensor.shape.clone(),
+            },
+        })
+        .collect()
+}
+
+struct SymbolicShapeContext {
+    avals: BTreeMap<VarId, AbstractValue>,
+    inferred_equations: usize,
+}
+
+impl SymbolicShapeContext {
+    fn infer_pending(&mut self, builder: &SymbolicJaxprBuilder) -> Result<(), AdError> {
+        for equation in &builder.equations[self.inferred_equations..] {
+            let inputs = equation
+                .inputs
+                .iter()
+                .map(|atom| {
+                    symbolic_atom_aval(atom, &self.avals).map(|aval| fj_trace::ShapedArray {
+                        dtype: aval.dtype,
+                        shape: aval.shape,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let outputs =
+                fj_trace::infer_equation_output_avals(equation, &inputs).map_err(|error| {
+                    AdError::EvalFailed(format!("symbolic derivative shape inference: {error}"))
+                })?;
+            self.avals.extend(
+                equation
+                    .outputs
+                    .iter()
+                    .copied()
+                    .zip(outputs.into_iter().map(|aval| AbstractValue {
+                        dtype: aval.dtype,
+                        shape: aval.shape,
+                    })),
+            );
+        }
+        self.inferred_equations = builder.equations.len();
+        Ok(())
+    }
+}
+
 struct SymbolicJaxprBuilder {
     next_var: u32,
     equations: Vec<fj_core::Equation>,
@@ -13546,6 +13657,65 @@ impl SymbolicJaxprBuilder {
 
     fn emit_add_cotangents(&mut self, a: VarId, b: VarId) -> VarId {
         self.emit_binary(Primitive::Add, Atom::Var(a), Atom::Var(b))
+    }
+
+    fn emit_unbroadcast_to(
+        &mut self,
+        cotangent: VarId,
+        cotangent_shape: &Shape,
+        target: Atom,
+        target_shape: &Shape,
+    ) -> Result<VarId, AdError> {
+        if cotangent_shape == target_shape {
+            return Ok(cotangent);
+        }
+        let Some(leading_axes) = cotangent_shape.rank().checked_sub(target_shape.rank()) else {
+            return Err(AdError::EvalFailed(format!(
+                "cannot unbroadcast cotangent {:?} to input {:?}",
+                cotangent_shape.dims, target_shape.dims
+            )));
+        };
+        let mut axes: Vec<usize> = (0..leading_axes).collect();
+        for (target_axis, &target_size) in target_shape.dims.iter().enumerate() {
+            let axis = leading_axes + target_axis;
+            let cotangent_size = cotangent_shape.dims[axis];
+            if target_size == 1 && cotangent_size != 1 {
+                axes.push(axis);
+            } else if cotangent_size != target_size {
+                return Err(AdError::EvalFailed(format!(
+                    "cannot unbroadcast cotangent {:?} to input {:?}",
+                    cotangent_shape.dims, target_shape.dims
+                )));
+            }
+        }
+        let mut result = cotangent;
+        if !axes.is_empty() {
+            let params = BTreeMap::from([(
+                "axes".to_owned(),
+                axes.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]);
+            result = self.emit_unary_params(Primitive::ReduceSum, Atom::Var(result), params);
+        }
+        let reduced_shape = Shape {
+            dims: cotangent_shape
+                .dims
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, &size)| (!axes.contains(&axis)).then_some(size))
+                .collect(),
+        };
+        if reduced_shape != *target_shape {
+            result = self.emit_binary_params(
+                Primitive::Reshape,
+                Atom::Var(result),
+                target,
+                BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+            );
+        }
+        Ok(result)
     }
 
     fn emit_broadcast_reduced_to(
@@ -14642,6 +14812,7 @@ fn emit_symbolic_vjp_outputs(
     output_cotangents: &[Option<VarId>],
     need_input: &[bool],
     var_dtypes: &BTreeMap<VarId, DType>,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Vec<Option<VarId>>, AdError> {
     let p_in = &eqn.inputs;
     let p_out = &eqn.outputs;
@@ -14697,12 +14868,25 @@ fn emit_symbolic_vjp_outputs(
                         branch_dtypes.insert(branch_out, dtype);
                     }
                 }
+                let branch_avals = var_avals
+                    .map(|avals| {
+                        let inputs = p_in[1..]
+                            .iter()
+                            .map(|atom| symbolic_atom_aval(atom, avals))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        infer_symbolic_primal_avals(&branch, &inputs)
+                    })
+                    .transpose()?;
+                if let Some(avals) = &branch_avals {
+                    branch_dtypes.extend(avals.iter().map(|(&var, aval)| (var, aval.dtype)));
+                }
                 build_reverse_jaxpr_internal(
                     &branch,
                     &active_branch_argnums,
                     false,
                     Some(&seeded_outputs),
                     &branch_dtypes,
+                    branch_avals.as_ref(),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -14759,6 +14943,73 @@ fn emit_symbolic_vjp_outputs(
             cotangents,
             concat_params,
         ))]);
+    }
+
+    if eqn.primitive == Primitive::Concatenate {
+        let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::Concatenate))?;
+        if p_out.len() != 1 || p_in.is_empty() {
+            return Err(AdError::UnsupportedPrimitive(Primitive::Concatenate));
+        }
+        let Some(cotangent) = output_cotangents[0] else {
+            return Ok(vec![None; p_in.len()]);
+        };
+        if p_in.len() == 1 {
+            return Ok(vec![need_input[0].then_some(cotangent)]);
+        }
+        let inputs = p_in
+            .iter()
+            .map(|atom| symbolic_atom_aval(atom, avals))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rank = inputs[0].shape.rank();
+        let raw_axis = params
+            .get("dimension")
+            .map(|raw| {
+                raw.trim().parse::<i64>().map_err(|_| {
+                    AdError::EvalFailed(format!("invalid concatenate dimension: '{raw}'"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let axis = if raw_axis < 0 {
+            raw_axis + rank as i64
+        } else {
+            raw_axis
+        };
+        if axis < 0 || axis >= rank as i64 {
+            return Err(AdError::EvalFailed(format!(
+                "concatenate dimension {raw_axis} out of range for rank {rank}"
+            )));
+        }
+        let axis = axis as usize;
+        let sizes = inputs
+            .iter()
+            .map(|aval| {
+                aval.shape
+                    .dims
+                    .get(axis)
+                    .map(ToString::to_string)
+                    .ok_or_else(|| {
+                        AdError::EvalFailed("concatenate operand rank mismatch".to_owned())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs: SmallVec<[VarId; 2]> = (0..p_in.len()).map(|_| builder.fresh_var()).collect();
+        builder.equations.push(Equation {
+            primitive: Primitive::Split,
+            inputs: smallvec::smallvec![Atom::Var(cotangent)],
+            outputs: outputs.clone(),
+            params: BTreeMap::from([
+                ("axis".to_owned(), axis.to_string()),
+                ("sizes".to_owned(), sizes.join(",")),
+            ]),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        });
+        return Ok(outputs
+            .into_iter()
+            .zip(need_input)
+            .map(|(var, &needed)| needed.then_some(var))
+            .collect());
     }
 
     // Applying a single-output rule to result zero of a multi-output primitive
@@ -15744,17 +15995,24 @@ fn build_grad_jaxpr_internal(
     argnums: &[usize],
     include_value: bool,
     var_dtypes: &BTreeMap<VarId, DType>,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Jaxpr, AdError> {
     if jaxpr.outvars.len() != 1 {
         return Err(AdError::NonScalarGradientOutput);
     }
     let out_var = jaxpr.outvars[0];
+    if var_avals
+        .and_then(|avals| avals.get(&out_var))
+        .is_some_and(|aval| aval.shape.rank() != 0)
+    {
+        return Err(AdError::NonScalarGradientOutput);
+    }
     for eqn in &jaxpr.equations {
         if eqn.outputs.contains(&out_var) && equation_obviously_non_scalar_output(eqn) {
             return Err(AdError::NonScalarGradientOutput);
         }
     }
-    build_reverse_jaxpr_internal(jaxpr, argnums, include_value, None, var_dtypes)
+    build_reverse_jaxpr_internal(jaxpr, argnums, include_value, None, var_dtypes, var_avals)
 }
 
 /// Shared reverse transform for scalar gradients and arbitrary pullbacks.
@@ -15766,6 +16024,7 @@ fn build_reverse_jaxpr_internal(
     include_value: bool,
     cotangent_outputs: Option<&[usize]>,
     var_dtypes: &BTreeMap<VarId, DType>,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<Jaxpr, AdError> {
     if lookup_custom_jaxpr_vjp(jaxpr).is_some()
         || jaxpr
@@ -15846,6 +16105,10 @@ fn build_reverse_jaxpr_internal(
         builder.equations.push(eqn.clone());
     }
 
+    let mut shape_context = var_avals.map(|avals| SymbolicShapeContext {
+        avals: avals.clone(),
+        inferred_equations: builder.equations.len(),
+    });
     let mut invars = jaxpr.invars.clone();
     let mut adjoints: std::collections::BTreeMap<VarId, VarId> = std::collections::BTreeMap::new();
     for &output in seeded_outputs {
@@ -15854,6 +16117,14 @@ fn build_reverse_jaxpr_internal(
         let seed_var = if cotangent_outputs.is_some() {
             let seed = builder.fresh_var();
             invars.push(seed);
+            if let Some(context) = &mut shape_context {
+                let aval = context
+                    .avals
+                    .get(&out_var)
+                    .cloned()
+                    .ok_or(AdError::MissingVariable(out_var))?;
+                context.avals.insert(seed, aval);
+            }
             seed
         } else if useful.contains(&out_var) {
             builder.emit_unary(Primitive::Copy, builder.const_atom(1.0))
@@ -15910,9 +16181,28 @@ fn build_reverse_jaxpr_internal(
             &output_cotangents,
             &need_input,
             var_dtypes,
+            var_avals,
         )?;
+        if let Some(context) = &mut shape_context {
+            context.infer_pending(&builder)?;
+        }
         for (atom, maybe_cot) in eqn.inputs.iter().zip(input_grads) {
             if let (Atom::Var(v), Some(cot_var)) = (atom, maybe_cot) {
+                let cot_var = if let Some(context) = &shape_context {
+                    let cotangent = context
+                        .avals
+                        .get(&cot_var)
+                        .ok_or(AdError::MissingVariable(cot_var))?;
+                    let target = context.avals.get(v).ok_or(AdError::MissingVariable(*v))?;
+                    builder.emit_unbroadcast_to(
+                        cot_var,
+                        &cotangent.shape,
+                        Atom::Var(*v),
+                        &target.shape,
+                    )?
+                } else {
+                    cot_var
+                };
                 // Transpose of implicit dtype promotion.
                 let cot_var = match var_dtypes.get(v).copied() {
                     Some(in_dtype)
@@ -15964,6 +16254,9 @@ fn build_reverse_jaxpr_internal(
 
     let outvars =
         canonicalize_symbolic_outvars(&mut builder, &invars, &jaxpr.constvars, raw_outvars);
+    if let Some(context) = &mut shape_context {
+        context.infer_pending(&builder)?;
+    }
     let equations = dce_equations(builder.equations, &outvars);
 
     Ok(Jaxpr::new(
@@ -15994,7 +16287,14 @@ pub fn build_vjp_jaxpr_with_dtypes(
     var_dtypes: &BTreeMap<VarId, DType>,
 ) -> Result<Jaxpr, AdError> {
     let output_indices: Vec<usize> = (0..jaxpr.outvars.len()).collect();
-    build_reverse_jaxpr_internal(jaxpr, argnums, false, Some(&output_indices), var_dtypes)
+    build_reverse_jaxpr_internal(
+        jaxpr,
+        argnums,
+        false,
+        Some(&output_indices),
+        var_dtypes,
+        None,
+    )
 }
 
 /// Build a symbolic gradient `Jaxpr` differentiating `jaxpr` with respect to `argnums`.
@@ -16003,12 +16303,12 @@ pub fn build_vjp_jaxpr_with_dtypes(
 /// elimination so inactive branches (e.g., `exp(y)` when differentiating `sin(x) + exp(y)`
 /// w.r.t. `x`) are completely pruned from the returned `Jaxpr`.
 pub fn build_grad_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdError> {
-    build_grad_jaxpr_internal(jaxpr, argnums, false, &BTreeMap::new())
+    build_grad_jaxpr_internal(jaxpr, argnums, false, &BTreeMap::new(), None)
 }
 
 /// Build a symbolic `value_and_grad` `Jaxpr` returning `[value, grad_0, ...]` for `argnums`.
 pub fn build_value_and_grad_jaxpr(jaxpr: &Jaxpr, argnums: &[usize]) -> Result<Jaxpr, AdError> {
-    build_grad_jaxpr_internal(jaxpr, argnums, true, &BTreeMap::new())
+    build_grad_jaxpr_internal(jaxpr, argnums, true, &BTreeMap::new(), None)
 }
 
 /// [`build_grad_jaxpr`] for a `jaxpr` whose variable dtypes are known.
@@ -16026,7 +16326,7 @@ pub fn build_grad_jaxpr_with_dtypes(
     argnums: &[usize],
     var_dtypes: &BTreeMap<VarId, DType>,
 ) -> Result<Jaxpr, AdError> {
-    build_grad_jaxpr_internal(jaxpr, argnums, false, var_dtypes)
+    build_grad_jaxpr_internal(jaxpr, argnums, false, var_dtypes, None)
 }
 
 /// [`build_value_and_grad_jaxpr`] for a `jaxpr` whose variable dtypes are known;
@@ -16036,7 +16336,73 @@ pub fn build_value_and_grad_jaxpr_with_dtypes(
     argnums: &[usize],
     var_dtypes: &BTreeMap<VarId, DType>,
 ) -> Result<Jaxpr, AdError> {
-    build_grad_jaxpr_internal(jaxpr, argnums, true, var_dtypes)
+    build_grad_jaxpr_internal(jaxpr, argnums, true, var_dtypes, None)
+}
+
+fn build_reverse_jaxpr_with_avals_internal(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+    include_value: bool,
+    cotangent_outputs: Option<&[usize]>,
+) -> Result<Jaxpr, AdError> {
+    let var_avals = infer_symbolic_primal_avals(jaxpr, input_avals)?;
+    let var_dtypes = var_avals
+        .iter()
+        .map(|(&var, aval)| (var, aval.dtype))
+        .collect();
+    if cotangent_outputs.is_none() {
+        build_grad_jaxpr_internal(jaxpr, argnums, include_value, &var_dtypes, Some(&var_avals))
+    } else {
+        build_reverse_jaxpr_internal(
+            jaxpr,
+            argnums,
+            include_value,
+            cotangent_outputs,
+            &var_dtypes,
+            Some(&var_avals),
+        )
+    }
+}
+
+/// Build a gradient using the shapes and dtypes of the primal inputs.
+///
+/// Unlike the untyped and dtype-only builders, this transposes implicit
+/// broadcasting by summing cotangents back to each operand's exact shape.
+/// Known operand sizes also enable the Concatenate transpose. The input avals
+/// must correspond to `jaxpr.invars`; captured constvars must first be bound as
+/// explicit inputs. Unsupported or inconsistent shape inference is an error.
+pub fn build_grad_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    build_reverse_jaxpr_with_avals_internal(jaxpr, argnums, input_avals, false, None)
+}
+
+/// Shape-aware form of [`build_value_and_grad_jaxpr`].
+/// See [`build_grad_jaxpr_with_avals`] for the input binding and shape contract.
+pub fn build_value_and_grad_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    build_reverse_jaxpr_with_avals_internal(jaxpr, argnums, input_avals, true, None)
+}
+
+/// Shape-aware symbolic pullback with inputs `[primals..., output_cotangents...]`.
+///
+/// `input_avals` describes only the original primal inputs. Every cotangent
+/// supplied to the returned program must match its corresponding primal output
+/// shape and dtype. Input cotangents are reduced to their original operand
+/// shapes, including scalar and singleton dimensions.
+pub fn build_vjp_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    argnums: &[usize],
+    input_avals: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    let outputs: Vec<_> = (0..jaxpr.outvars.len()).collect();
+    build_reverse_jaxpr_with_avals_internal(jaxpr, argnums, input_avals, false, Some(&outputs))
 }
 
 /// Transform `jaxpr` into its symbolic forward-mode JVP `Jaxpr` (`2N` inputs: `[primals..., tangents...]`,
@@ -16213,9 +16579,11 @@ pub fn hvp(jaxpr: &Jaxpr, primals: &[Value], tangents: &[Value]) -> Result<Vec<V
             actual: tangents.len(),
         });
     }
+    let input_avals = symbolic_input_avals(primals);
+    let argnums: Vec<_> = (0..jaxpr.invars.len()).collect();
     if lookup_custom_jaxpr_jvp(jaxpr).is_none()
         && lookup_custom_jaxpr_vjp(jaxpr).is_none()
-        && let Ok(grad_ir) = grad_to_jaxpr(jaxpr)
+        && let Ok(grad_ir) = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals)
         && let Ok(jvp_res) = jvp(&grad_ir, primals, tangents)
     {
         return Ok(jvp_res.tangents);
@@ -18264,7 +18632,7 @@ pub fn hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
 
 /// Compute the exact analytical Hessian of a scalar-valued `Jaxpr` using
 /// symbolic forward-over-reverse differentiation (`linearize_jaxpr` + `pushforward`
-/// over `build_grad_jaxpr_with_dtypes`).
+/// over `build_grad_jaxpr_with_avals`).
 pub fn symbolic_hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
     if args.is_empty() {
         return Err(AdError::InputArity {
@@ -18284,12 +18652,8 @@ pub fn symbolic_hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, Ad
         ));
     }
     let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
-    let var_dtypes = if args.iter().all(|v| v.dtype() == DType::F64) {
-        BTreeMap::new()
-    } else {
-        forward_with_tape(jaxpr, args)?.2.to_var_dtypes()
-    };
-    let grad_ir = build_grad_jaxpr_with_dtypes(jaxpr, &argnums, &var_dtypes)?;
+    let input_avals = symbolic_input_avals(args);
+    let grad_ir = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals)?;
     let (_, linearized) = linearize_jaxpr(&grad_ir, args)?;
     let zero_tangents: Vec<Value> = args.iter().map(zeros_like).collect();
     let mut hessian = vec![0.0_f64; input_dim * input_dim];
@@ -18325,14 +18689,8 @@ fn try_symbolic_hessian_jaxpr(
         return Ok(None);
     }
     let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
-    let var_dtypes = if args.iter().all(|v| v.dtype() == DType::F64) {
-        BTreeMap::new()
-    } else if let Ok((_, _, env)) = forward_with_tape(jaxpr, args) {
-        env.to_var_dtypes()
-    } else {
-        return Ok(None);
-    };
-    let Ok(grad_ir) = build_grad_jaxpr_with_dtypes(jaxpr, &argnums, &var_dtypes) else {
+    let input_avals = symbolic_input_avals(args);
+    let Ok(grad_ir) = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals) else {
         return Ok(None);
     };
     let Ok((_, linearized)) = linearize_jaxpr(&grad_ir, args) else {
@@ -18486,6 +18844,314 @@ mod tests {
         );
         assert!(fj_interpreters::eval_jaxpr(&pullback, &args[..4]).is_err());
         assert!(build_vjp_jaxpr(&f, &[2]).is_err());
+    }
+
+    fn shaped_ad_value(dtype: DType, dims: &[u32], values: &[f64]) -> Value {
+        Value::Tensor(
+            TensorValue::new(
+                dtype,
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                values
+                    .iter()
+                    .map(|&value| match dtype {
+                        DType::F32 => Literal::from_f32(value as f32),
+                        _ => Literal::from_f64(value),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn symbolic_avals_unbroadcast_scalar_bias_and_exact_higher_derivatives() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Add, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::Square, &[3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        for dtype in [DType::F64, DType::F32] {
+            let scalar = |x: f64| match dtype {
+                DType::F32 => Value::scalar_f32(x as f32),
+                _ => Value::scalar_f64(x),
+            };
+            let inputs = [shaped_ad_value(dtype, &[3], &[1.0, 2.0, 3.0]), scalar(2.0)];
+            let avals = symbolic_input_avals(&inputs);
+            let grad = build_grad_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            grad.validate_well_formed().unwrap();
+            let expected = vec![
+                shaped_ad_value(dtype, &[3], &[6.0, 8.0, 10.0]),
+                scalar(24.0),
+            ];
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                expected
+            );
+            assert_eq!(grad_jaxpr(&f, &inputs).unwrap(), expected);
+            let direction = [shaped_ad_value(dtype, &[3], &[1.0, -2.0, 0.5]), scalar(3.0)];
+            assert_eq!(
+                hvp(&f, &inputs, &direction).unwrap(),
+                vec![shaped_ad_value(dtype, &[3], &[8.0, 2.0, 7.0]), scalar(17.0)]
+            );
+            let hessian = symbolic_hessian_jaxpr(&f, &inputs).unwrap();
+            assert_eq!(
+                flatten_value_to_f64(&hessian).unwrap(),
+                vec![
+                    2.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 2.0, 6.0,
+                ]
+            );
+            let value_grad = build_value_and_grad_jaxpr_with_avals(&f, &[1, 0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&value_grad, &inputs).unwrap(),
+                vec![scalar(50.0), scalar(24.0), expected[0].clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_avals_reduce_leading_singleton_and_empty_broadcast_axes() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                multi_ad_equation(Primitive::Mul, &[1, 2], &[3]),
+                multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+            ],
+        );
+        let inputs = [
+            shaped_ad_value(DType::F64, &[2, 1, 3], &[3.0; 6]),
+            shaped_ad_value(DType::F64, &[4, 3], &[2.0; 12]),
+        ];
+        let grad =
+            build_grad_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&inputs)).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+            vec![
+                shaped_ad_value(DType::F64, &[2, 1, 3], &[8.0; 6]),
+                shaped_ad_value(DType::F64, &[4, 3], &[6.0; 12]),
+            ]
+        );
+        let mut empty_f = f;
+        empty_f.equations[0].primitive = Primitive::Add;
+        let inputs = [
+            shaped_ad_value(DType::F64, &[0, 3], &[]),
+            shaped_ad_value(DType::F64, &[1, 3], &[f64::INFINITY; 3]),
+        ];
+        let grad =
+            build_grad_jaxpr_with_avals(&empty_f, &[0, 1], &symbolic_input_avals(&inputs)).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+            vec![
+                shaped_ad_value(DType::F64, &[0, 3], &[]),
+                shaped_ad_value(DType::F64, &[1, 3], &[0.0; 3]),
+            ]
+        );
+    }
+
+    #[test]
+    fn jvp_preserves_f32_tangents_before_mixed_nonlinear_concatenation() {
+        // A final output cast would be too late: Square's F64 derivative
+        // constant used to make Concatenate see mixed F64/F32 tangent inputs.
+        let mut square_shape = multi_ad_equation(Primitive::Reshape, &[3], &[4]);
+        square_shape
+            .params
+            .insert("new_shape".to_owned(), "1".to_owned());
+        let mut linear_shape = multi_ad_equation(Primitive::Reshape, &[2], &[5]);
+        linear_shape
+            .params
+            .insert("new_shape".to_owned(), "1".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(6)],
+            vec![
+                multi_ad_equation(Primitive::Square, &[1], &[3]),
+                square_shape,
+                linear_shape,
+                multi_ad_equation(Primitive::Concatenate, &[4, 5], &[6]),
+            ],
+        );
+        let inputs = [Value::scalar_f32(2.0), Value::scalar_f32(3.0)];
+        let direction = [Value::scalar_f32(1.0), Value::scalar_f32(2.0)];
+        let expected = vec![shaped_ad_value(DType::F32, &[2], &[4.0, 2.0])];
+        assert_eq!(jvp(&f, &inputs, &direction).unwrap().tangents, expected);
+        let (_, linearized) = linearize_jaxpr(&f, &inputs).unwrap();
+        assert_eq!(linearized.pushforward(&direction).unwrap(), expected);
+    }
+
+    #[test]
+    fn symbolic_avals_select_reduces_scalar_branch_cotangent() {
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Select, &[1, 2, 3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let inputs = [
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Bool,
+                    Shape::vector(3),
+                    vec![
+                        Literal::Bool(true),
+                        Literal::Bool(false),
+                        Literal::Bool(true),
+                    ],
+                )
+                .unwrap(),
+            ),
+            Value::scalar_f64(2.0),
+            Value::vector_f64(&[5.0, 6.0, 7.0]).unwrap(),
+        ];
+        let grad =
+            build_grad_jaxpr_with_avals(&f, &[1, 2], &symbolic_input_avals(&inputs)).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+            vec![
+                Value::scalar_f64(2.0),
+                Value::vector_f64(&[0.0, 1.0, 0.0]).unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn symbolic_avals_concatenate_weighted_pullback_and_reverse_over_reverse() {
+        let mut concatenate = multi_ad_equation(Primitive::Concatenate, &[1, 2, 3], &[4]);
+        concatenate
+            .params
+            .insert("dimension".to_owned(), "-1".to_owned());
+        let concat = Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4)],
+            vec![concatenate],
+        );
+        let inputs = [
+            shaped_ad_value(DType::F64, &[2, 1], &[1.0, 2.0]),
+            shaped_ad_value(DType::F64, &[2, 0], &[]),
+            shaped_ad_value(DType::F64, &[2, 2], &[3.0, 4.0, 5.0, 6.0]),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let pullback = build_vjp_jaxpr_with_avals(&concat, &[0, 1, 2], &avals).unwrap();
+        pullback.validate_well_formed().unwrap();
+        let mut weighted_inputs = inputs.to_vec();
+        weighted_inputs.push(shaped_ad_value(
+            DType::F64,
+            &[2, 3],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        ));
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&pullback, &weighted_inputs).unwrap(),
+            vec![
+                shaped_ad_value(DType::F64, &[2, 1], &[1.0, 4.0]),
+                shaped_ad_value(DType::F64, &[2, 0], &[]),
+                shaped_ad_value(DType::F64, &[2, 2], &[2.0, 3.0, 5.0, 6.0]),
+            ]
+        );
+        let mut loss = concat;
+        loss.equations
+            .push(multi_ad_equation(Primitive::Square, &[4], &[5]));
+        loss.equations
+            .push(multi_ad_equation(Primitive::ReduceSum, &[5], &[6]));
+        loss.outvars = vec![VarId(6)];
+        let mut grad = build_grad_jaxpr_with_avals(&loss, &[0, 1, 2], &avals).unwrap();
+        let mut next = max_var_id_in_jaxpr(&grad) + 1;
+        let mut sums = Vec::new();
+        for &output in &grad.outvars {
+            grad.equations.push(multi_ad_equation(
+                Primitive::ReduceSum,
+                &[output.0],
+                &[next],
+            ));
+            sums.push(next);
+            next += 1;
+        }
+        grad.equations.push(multi_ad_equation(
+            Primitive::Add,
+            &[sums[0], sums[1]],
+            &[next],
+        ));
+        grad.equations.push(multi_ad_equation(
+            Primitive::Add,
+            &[next, sums[2]],
+            &[next + 1],
+        ));
+        grad.outvars = vec![VarId(next + 1)];
+        let second = build_grad_jaxpr_with_avals(&grad, &[0, 1, 2], &avals).unwrap();
+        second.validate_well_formed().unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&second, &inputs).unwrap(),
+            vec![
+                shaped_ad_value(DType::F64, &[2, 1], &[2.0; 2]),
+                shaped_ad_value(DType::F64, &[2, 0], &[]),
+                shaped_ad_value(DType::F64, &[2, 2], &[2.0; 4]),
+            ]
+        );
+        let hessian = symbolic_hessian_jaxpr(&loss, &inputs).unwrap();
+        let expected: Vec<_> = (0..36)
+            .map(|i| if i / 6 == i % 6 { 2.0 } else { 0.0 })
+            .collect();
+        assert_eq!(flatten_value_to_f64(&hessian).unwrap(), expected);
+    }
+
+    #[test]
+    fn symbolic_avals_validate_inputs_and_scalar_gradient_output() {
+        let identity = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
+        assert!(matches!(
+            build_grad_jaxpr_with_avals(&identity, &[0], &[]),
+            Err(AdError::InputArity {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            build_grad_jaxpr_with_avals(
+                &identity,
+                &[0],
+                &[AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape::vector(1),
+                }]
+            ),
+            Err(AdError::NonScalarGradientOutput)
+        ));
+    }
+
+    #[test]
+    fn symbolic_avals_cond_unbroadcasts_captured_scalar_in_each_branch() {
+        for (predicate, scalar_gradient, vector_gradient) in
+            [(true, 13.0, [12.0, -18.0]), (false, -19.0, [36.0, 81.0])]
+        {
+            let mut f = captured_multi_cond(predicate);
+            f.equations
+                .push(multi_ad_equation(Primitive::ReduceSum, &[4], &[5]));
+            f.outvars = vec![VarId(5)];
+            let inputs = [
+                Value::scalar_f64(3.0),
+                Value::vector_f64(&[2.0, -3.0]).unwrap(),
+            ];
+            let grad =
+                build_grad_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&inputs)).unwrap();
+            grad.validate_well_formed().unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap(),
+                vec![
+                    Value::scalar_f64(scalar_gradient),
+                    Value::vector_f64(&vector_gradient).unwrap()
+                ]
+            );
+        }
     }
 
     fn captured_multi_cond(use_true_branch: bool) -> Jaxpr {

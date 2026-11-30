@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 fj-core = { package = "frankenjax-core", version = "=0.1.0", path = "../fj-core" }
 fj-lax = { package = "frankenjax-lax", version = "=0.1.0", path = "../fj-lax" }
+fj-trace = { path = "../fj-trace" }
 smallvec = { workspace = true }
 
 [dev-dependencies]

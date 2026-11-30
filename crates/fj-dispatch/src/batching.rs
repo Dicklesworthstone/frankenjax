@@ -842,9 +842,73 @@ fn batch_select(
     inputs: &[BatchTracer],
     params: &BTreeMap<String, String>,
 ) -> Result<BatchTracer, BatchError> {
-    let (cond, on_true, on_false, out_batch_dim) =
-        harmonize_ternary(&inputs[0], &inputs[1], &inputs[2])?;
-    let result = eval_primitive(Primitive::Select, &[cond, on_true, on_false], params)
+    let [predicate, on_true, on_false] = inputs else {
+        return Err(BatchError::EvalError(format!(
+            "select expects 3 inputs, got {}",
+            inputs.len(),
+        )));
+    };
+    let mut batch_size = None;
+    let mut logical_shape: Option<Vec<u32>> = None;
+    for input in inputs {
+        let mut dims = match &input.value {
+            Value::Scalar(_) => Vec::new(),
+            Value::Tensor(tensor) => tensor.shape.dims.clone(),
+        };
+        if let Some(axis) = input.batch_dim {
+            let size = get_batch_size(&input.value, axis)?;
+            if let Some(expected) = batch_size
+                && size != expected
+            {
+                return Err(BatchError::EvalError(format!(
+                    "select batch size mismatch: expected {expected}, got {size}",
+                )));
+            }
+            batch_size = Some(size);
+            dims.remove(axis);
+        }
+        if !dims.is_empty() {
+            if let Some(expected) = &logical_shape
+                && *expected != dims
+            {
+                return Err(BatchError::EvalError(
+                    "select requires non-scalar per-element inputs to have the same shape"
+                        .to_owned(),
+                ));
+            }
+            logical_shape = Some(dims);
+        }
+    }
+
+    let (cond, on_true, on_false, out_batch_dim) = harmonize_ternary(predicate, on_true, on_false)?;
+    let values = if let Some(batch_size) = batch_size {
+        let batch_dimension = u32::try_from(batch_size).map_err(|_| {
+            BatchError::TensorError("select batch dimension is too large".to_owned())
+        })?;
+        let mut target_dims = vec![batch_dimension];
+        target_dims.extend(logical_shape.unwrap_or_default());
+        let broadcast_params = BTreeMap::from([("shape".to_owned(), format_csv(&target_dims))]);
+        // Harmonization pads logical scalars to [B, 1, ...], which Select
+        // cannot implicitly broadcast. Expand those scalar lanes fully, after
+        // checking that all non-scalar logical shapes match exactly.
+        [cond, on_true, on_false]
+            .into_iter()
+            .map(|value| {
+                if value
+                    .as_tensor()
+                    .is_some_and(|tensor| tensor.shape.dims == target_dims)
+                {
+                    Ok(value)
+                } else {
+                    eval_primitive(Primitive::BroadcastInDim, &[value], &broadcast_params)
+                        .map_err(|e| BatchError::EvalError(e.to_string()))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![cond, on_true, on_false]
+    };
+    let result = eval_primitive(Primitive::Select, &values, params)
         .map_err(|e| BatchError::EvalError(e.to_string()))?;
     Ok(BatchTracer {
         value: result,
@@ -12554,6 +12618,153 @@ mod tests {
         assert_eq!(result.batch_dim, Some(0));
         let vals = extract_f64_vec(&result.value);
         assert_eq!(vals, vec![10.0, 0.0, 30.0]);
+    }
+
+    #[test]
+    fn batch_select_expands_scalar_lanes_and_preserves_axis_placement() {
+        for (batch_dim, data) in [
+            (
+                0,
+                vec![
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+                ],
+            ),
+            (
+                1,
+                vec![
+                    1.0, 2.0, 3.0, 7.0, 8.0, 9.0, 4.0, 5.0, 6.0, 10.0, 11.0, 12.0,
+                ],
+            ),
+        ] {
+            let result = apply_batch_rule(
+                Primitive::Select,
+                &[
+                    BatchTracer::batched(make_i64_vector(&[1, 0]), 0),
+                    BatchTracer::batched(make_f64_tensor(&[2, 2, 3], &data), batch_dim),
+                    BatchTracer::unbatched(make_f64_tensor(&[], &[-1.0])),
+                ],
+                &BTreeMap::new(),
+            )
+            .expect("mapped scalar predicate selects an entire logical matrix");
+            assert_eq!(result.batch_dim, Some(0));
+            assert_eq!(result.value.as_tensor().unwrap().shape.dims, vec![2, 2, 3]);
+            assert_eq!(
+                extract_f64_vec(&result.value),
+                vec![
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0
+                ]
+            );
+        }
+
+        let predicate = Value::Tensor(
+            TensorValue::new(
+                DType::Bool,
+                Shape { dims: vec![2, 2] },
+                vec![
+                    Literal::Bool(true),
+                    Literal::Bool(false),
+                    Literal::Bool(false),
+                    Literal::Bool(true),
+                ],
+            )
+            .unwrap(),
+        );
+        let result = apply_batch_rule(
+            Primitive::Select,
+            &[
+                BatchTracer::unbatched(predicate),
+                BatchTracer::batched(make_f64_vector(&[10.0, 20.0]), 0),
+                BatchTracer::unbatched(Value::scalar_f64(-3.0)),
+            ],
+            &BTreeMap::new(),
+        )
+        .expect("each mapped scalar branch broadcasts over the shared predicate");
+        assert_eq!(result.value.as_tensor().unwrap().shape.dims, vec![2, 2, 2]);
+        assert_eq!(
+            extract_f64_vec(&result.value),
+            vec![10.0, -3.0, -3.0, 10.0, 20.0, -3.0, -3.0, 20.0]
+        );
+    }
+
+    #[test]
+    fn batch_select_broadcasts_typed_scalar_templates_and_empty_shapes() {
+        let predicate = Value::Tensor(
+            TensorValue::new(
+                DType::Bool,
+                Shape { dims: vec![2, 2] },
+                vec![
+                    Literal::Bool(true),
+                    Literal::Bool(false),
+                    Literal::Bool(false),
+                    Literal::Bool(true),
+                ],
+            )
+            .unwrap(),
+        );
+        let scalar = Value::Scalar(Literal::from_f32(7.0));
+        let rank_zero =
+            Value::Tensor(TensorValue::new_f32_values(Shape::scalar(), vec![-3.0]).unwrap());
+        let result = apply_batch_rule(
+            Primitive::Select,
+            &[
+                BatchTracer::batched(predicate, 0),
+                BatchTracer::unbatched(scalar),
+                BatchTracer::unbatched(rank_zero),
+            ],
+            &BTreeMap::new(),
+        )
+        .expect("a typed zero/one template retains the full predicate shape");
+        assert_eq!(result.value.dtype(), DType::F32);
+        assert_eq!(result.value.as_tensor().unwrap().shape.dims, vec![2, 2]);
+        assert_eq!(extract_f64_vec(&result.value), vec![7.0, -3.0, -3.0, 7.0]);
+
+        for dims in [vec![0, 2, 3], vec![2, 0, 3], vec![0, 0, 3]] {
+            let predicate = Value::Tensor(
+                TensorValue::new(DType::Bool, Shape { dims: dims.clone() }, vec![]).unwrap(),
+            );
+            let result = apply_batch_rule(
+                Primitive::Select,
+                &[
+                    BatchTracer::batched(predicate, 0),
+                    BatchTracer::unbatched(Value::Scalar(Literal::from_f32(0.0))),
+                    BatchTracer::unbatched(Value::Tensor(
+                        TensorValue::new_f32_values(Shape::scalar(), vec![1.0]).unwrap(),
+                    )),
+                ],
+                &BTreeMap::new(),
+            )
+            .expect("empty batch and logical dimensions broadcast without values");
+            assert_eq!(result.value.dtype(), DType::F32);
+            assert_eq!(result.value.as_tensor().unwrap().shape.dims, dims);
+            assert!(result.value.as_tensor().unwrap().elements.is_empty());
+        }
+    }
+
+    #[test]
+    fn batch_select_rejects_non_scalar_broadcasting_and_batch_mismatch() {
+        let err = apply_batch_rule(
+            Primitive::Select,
+            &[
+                BatchTracer::batched(make_i64_vector(&[1, 0]), 0),
+                BatchTracer::unbatched(make_f64_matrix(2, 3, &[1.0; 6])),
+                BatchTracer::unbatched(make_f64_matrix(1, 3, &[2.0; 3])),
+            ],
+            &BTreeMap::new(),
+        )
+        .expect_err("singleton tensor axes do not broaden the Select contract");
+        assert!(err.to_string().contains("non-scalar per-element inputs"));
+
+        let err = apply_batch_rule(
+            Primitive::Select,
+            &[
+                BatchTracer::batched(make_i64_vector(&[1, 0]), 0),
+                BatchTracer::batched(make_f64_vector(&[1.0, 2.0, 3.0]), 0),
+                BatchTracer::unbatched(Value::scalar_f64(0.0)),
+            ],
+            &BTreeMap::new(),
+        )
+        .expect_err("different mapped lengths cannot be aligned");
+        assert!(err.to_string().contains("batch size mismatch"));
     }
 
     #[test]

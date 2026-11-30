@@ -1816,6 +1816,23 @@ impl GradWrapped {
         fj_ad::build_grad_jaxpr(&self.jaxpr, argnums).map_err(ApiError::from)
     }
 
+    /// Lower a gradient for known input shapes and dtypes. Broadcasted
+    /// cotangents are reduced to each input's original shape, and the
+    /// resulting program remains available for JIT and higher derivatives.
+    pub fn to_grad_jaxpr_with_avals(
+        &self,
+        input_avals: &[AbstractValue],
+    ) -> Result<Jaxpr, ApiError> {
+        let default_argnums = [0usize];
+        let argnums: &[usize] = if self.argnums.is_empty() {
+            &default_argnums
+        } else {
+            &self.argnums
+        };
+        fj_ad::build_grad_jaxpr_with_avals(&self.jaxpr, argnums, input_avals)
+            .map_err(ApiError::from)
+    }
+
     /// Compose: `grad(jit(f))`.
     #[must_use]
     pub fn compose_jit(self) -> ComposedTransform {

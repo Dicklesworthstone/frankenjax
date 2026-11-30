@@ -2064,28 +2064,20 @@ fn build_lowered_composition_proof(
                     argnums
                 };
                 let primal_eqn_count = current_jaxpr.equations.len();
-                let in_shaped: Vec<fj_trace::ShapedArray> = current_in_avals
-                    .iter()
-                    .map(|a| fj_trace::ShapedArray {
-                        dtype: a.dtype,
-                        shape: a.shape.clone(),
-                    })
-                    .collect();
-                let in_dtypes = infer_jaxpr_var_dtypes(&current_jaxpr, &in_shaped);
                 let is_outer_value_and_grad =
                     !has_outer_grad && wants_value_and_grad(&request.compile_options);
                 let mut grad_jaxpr = if is_outer_value_and_grad {
-                    fj_ad::build_value_and_grad_jaxpr_with_dtypes(
+                    fj_ad::build_value_and_grad_jaxpr_with_avals(
                         &current_jaxpr,
                         &effective_argnums,
-                        &in_dtypes,
+                        &current_in_avals,
                     )
                     .ok()?
                 } else {
-                    fj_ad::build_grad_jaxpr_with_dtypes(
+                    fj_ad::build_grad_jaxpr_with_avals(
                         &current_jaxpr,
                         &effective_argnums,
-                        &in_dtypes,
+                        &current_in_avals,
                     )
                     .ok()?
                 };
@@ -2756,12 +2748,6 @@ fn execute_grad(
         if effective_tail.is_empty() {
             return execute_symbolic_grad(root_jaxpr, args, compile_options);
         }
-        if !allows_finite_diff_grad_fallback(compile_options) {
-            return Err(TransformExecutionError::FiniteDiffGradFallbackDisabled {
-                tail: transform_tail_summary(tail),
-            }
-            .into());
-        }
         if effective_tail
             .iter()
             .all(|transform| matches!(transform, Transform::Grad | Transform::Jit))
@@ -2798,6 +2784,12 @@ fn execute_grad(
                 device,
                 compile_options,
             );
+        }
+        if !allows_finite_diff_grad_fallback(compile_options) {
+            return Err(TransformExecutionError::FiniteDiffGradFallbackDisabled {
+                tail: transform_tail_summary(tail),
+            }
+            .into());
         }
         args[0]
             .as_f64_scalar()
@@ -2847,9 +2839,9 @@ fn append_reduce_sum_to_scalar(jaxpr: &mut Jaxpr) {
     jaxpr.outvars[0] = reduced_var;
 }
 
-/// Lower a chain of `grad`s symbolically. `in_avals` are the avals the lowered
-/// body is evaluated at (per slice under vmap); when known they keep an
-/// F32/BF16/F16 backward pass and its gradients in the input dtype.
+/// Lower a chain of `grad`s symbolically. `in_avals` describe the lowered
+/// body's arguments (per slice under vmap), so every cotangent is reduced
+/// back to the input's shape and converted to its dtype before accumulation.
 fn try_lower_symbolic_grad_chain(
     root_jaxpr: &Jaxpr,
     grad_transforms: &[Transform],
@@ -2876,14 +2868,12 @@ fn try_lower_symbolic_grad_chain(
     let mut current = root_jaxpr.clone();
     for step in 0..grad_count {
         let is_outer = step + 1 == grad_count;
-        let var_dtypes = symbolic_grad_var_dtypes(&current, in_avals);
         current = if is_outer && outer_include_value {
-            fj_ad::build_value_and_grad_jaxpr_with_dtypes(&current, outer_argnums, &var_dtypes)
-                .ok()?
+            build_symbolic_gradient(&current, outer_argnums, true, in_avals).ok()?
         } else if is_outer {
-            fj_ad::build_grad_jaxpr_with_dtypes(&current, outer_argnums, &var_dtypes).ok()?
+            build_symbolic_gradient(&current, outer_argnums, false, in_avals).ok()?
         } else {
-            fj_ad::build_grad_jaxpr_with_dtypes(&current, &[inner_argnum], &var_dtypes).ok()?
+            build_symbolic_gradient(&current, &[inner_argnum], false, in_avals).ok()?
         };
         if reduce_tensor_steps && (!is_outer || reduce_final_step) {
             append_reduce_sum_to_scalar(&mut current);
@@ -2951,6 +2941,11 @@ fn infer_jaxpr_var_avals(
     jaxpr: &Jaxpr,
     in_avals: &[fj_trace::ShapedArray],
 ) -> BTreeMap<VarId, fj_trace::ShapedArray> {
+    if let Ok(avals) = fj_trace::infer_jaxpr_var_avals(jaxpr, in_avals) {
+        return avals;
+    }
+    // Preserve best-effort typing for unsupported abstract operations in
+    // non-AD dispatch paths. Shape-aware differentiation itself is strict.
     let mut avals: BTreeMap<VarId, fj_trace::ShapedArray> = jaxpr
         .invars
         .iter()
@@ -2985,20 +2980,6 @@ fn infer_jaxpr_var_avals(
     avals
 }
 
-/// Dtype of every variable of `jaxpr` that shape inference can type from the
-/// input avals. Variables it cannot type (unknown inputs, or primitives whose
-/// result depends on a sub-jaxpr) are left out, and the symbolic gradient
-/// builders treat them as untyped.
-fn infer_jaxpr_var_dtypes(
-    jaxpr: &Jaxpr,
-    in_avals: &[fj_trace::ShapedArray],
-) -> BTreeMap<VarId, DType> {
-    infer_jaxpr_var_avals(jaxpr, in_avals)
-        .into_iter()
-        .map(|(var, aval)| (var, aval.dtype))
-        .collect()
-}
-
 /// Avals a symbolically lowered gradient body is evaluated at: one vmapped
 /// slice of each argument under `in_axes`, or each whole argument when there is
 /// no vmap. `None` when an axis is malformed or missing.
@@ -3015,15 +2996,32 @@ fn grad_input_avals(
         .collect()
 }
 
-/// Variable dtypes for the symbolic gradient builders, empty (untyped
-/// lowering) when the input avals are unknown.
-fn symbolic_grad_var_dtypes(
+/// Build a gradient with the real input shapes whenever they are available.
+/// The legacy untyped path remains available for callers without avals.
+fn build_symbolic_gradient(
     jaxpr: &Jaxpr,
+    argnums: &[usize],
+    include_value: bool,
     in_avals: Option<&[fj_trace::ShapedArray]>,
-) -> BTreeMap<VarId, DType> {
-    in_avals
-        .map(|avals| infer_jaxpr_var_dtypes(jaxpr, avals))
-        .unwrap_or_default()
+) -> Result<Jaxpr, fj_ad::AdError> {
+    if let Some(avals) = in_avals {
+        let inputs: Vec<AbstractValue> = avals
+            .iter()
+            .map(|aval| AbstractValue {
+                dtype: aval.dtype,
+                shape: aval.shape.clone(),
+            })
+            .collect();
+        if include_value {
+            fj_ad::build_value_and_grad_jaxpr_with_avals(jaxpr, argnums, &inputs)
+        } else {
+            fj_ad::build_grad_jaxpr_with_avals(jaxpr, argnums, &inputs)
+        }
+    } else if include_value {
+        fj_ad::build_value_and_grad_jaxpr(jaxpr, argnums)
+    } else {
+        fj_ad::build_grad_jaxpr(jaxpr, argnums)
+    }
 }
 
 fn execute_symbolic_grad_vmap(
@@ -3046,29 +3044,25 @@ fn execute_symbolic_grad_vmap(
         (Some(Value::Tensor(_)), _) => true,
         _ => false,
     };
-    // The symbolic builders need variable dtypes to keep an F32/BF16/F16
-    // backward pass (and its gradients) in the input dtype; infer them from the
-    // per-slice avals each lowered body is evaluated at.
+    // Use each real per-slice shape throughout the gradient chain so shared
+    // scalars and broadcasted tensors receive correctly reduced cotangents.
     let slice_avals = grad_input_avals(args, Some(in_axes.as_slice()));
     for _ in 0..tail_grads {
-        let var_dtypes = symbolic_grad_var_dtypes(&current, slice_avals.as_deref());
-        current = fj_ad::build_grad_jaxpr_with_dtypes(&current, &[first_argnum], &var_dtypes)
+        current = build_symbolic_gradient(&current, &[first_argnum], false, slice_avals.as_deref())
             .map_err(|e| TransformExecutionError::TensorBuild(format!("AD lowering error: {e}")))?;
         if per_slice_is_tensor {
             append_reduce_sum_to_scalar(&mut current);
         }
     }
 
-    let var_dtypes = symbolic_grad_var_dtypes(&current, slice_avals.as_deref());
-    let lowered = if include_value {
-        fj_ad::build_value_and_grad_jaxpr_with_dtypes(&current, &argnums, &var_dtypes)
-    } else {
-        fj_ad::build_grad_jaxpr_with_dtypes(&current, &argnums, &var_dtypes)
-    }
-    .map_err(|e| match e {
-        fj_ad::AdError::NonScalarGradientOutput => TransformExecutionError::NonScalarGradientOutput,
-        other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
-    })?;
+    let lowered =
+        build_symbolic_gradient(&current, &argnums, include_value, slice_avals.as_deref())
+            .map_err(|e| match e {
+                fj_ad::AdError::NonScalarGradientOutput => {
+                    TransformExecutionError::NonScalarGradientOutput
+                }
+                other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
+            })?;
 
     let mut vmap_opts = compile_options.clone();
     vmap_opts.remove("vmap_out_axes");
@@ -3360,7 +3354,6 @@ fn execute_vmap(
             .all(|t| matches!(t, Transform::Grad | Transform::Jit))
         && tail.contains(&Transform::Grad);
     if grad_only_tail {
-        let grad_count = tail.iter().filter(|&&t| t == Transform::Grad).count();
         let (argnums, explicit_argnums) = parse_grad_argnums(compile_options, args.len())?;
         let include_value = wants_value_and_grad(compile_options);
         let outer_argnums: Vec<usize> = if include_value && !explicit_argnums {
@@ -3374,8 +3367,7 @@ fn execute_vmap(
             (Some(Value::Tensor(_)), _) => true,
             _ => false,
         };
-        if (grad_count == 1 || allows_finite_diff_grad_fallback(compile_options))
-            && custom_vjp_rule_key(compile_options).is_none()
+        if custom_vjp_rule_key(compile_options).is_none()
             && vmap_per_slice_output_guaranteed_scalar(root_jaxpr, args, &in_axes)
             && let Some(lowered) = try_lower_symbolic_grad_chain(
                 root_jaxpr,
@@ -4304,13 +4296,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_grad_grad_can_deny_finite_diff_fallback() {
+    fn dispatch_grad_grad_is_exact_when_finite_diff_is_disabled() {
         let mut compile_options = BTreeMap::new();
         compile_options.insert(
             "allow_finite_diff_grad_fallback".to_owned(),
             "deny".to_owned(),
         );
-        let err = dispatch(DispatchRequest {
+        let response = dispatch(DispatchRequest {
             mode: CompatibilityMode::Strict,
             ledger: ledger(ProgramSpec::Square, &[Transform::Grad, Transform::Grad]),
             args: vec![Value::scalar_f64(3.0)],
@@ -4319,18 +4311,14 @@ mod tests {
             custom_hook: None,
             unknown_incompatible_features: vec![],
         })
-        .expect_err("finite-difference fallback should be gateable");
+        .expect("exact symbolic derivatives do not require finite-difference permission");
 
-        assert!(matches!(
-            err,
-            DispatchError::TransformExecution(
-                TransformExecutionError::FiniteDiffGradFallbackDisabled { .. }
-            )
-        ));
+        assert_eq!(response.outputs, vec![Value::scalar_f64(2.0)]);
+        response.composition_proof.verify().unwrap();
     }
 
     #[test]
-    fn dispatch_vmap_grad_grad_preserves_finite_diff_fallback_denial() {
+    fn dispatch_vmap_grad_grad_is_exact_when_finite_diff_is_disabled() {
         let mut compile_options = BTreeMap::new();
         compile_options.insert(
             "allow_finite_diff_grad_fallback".to_owned(),
@@ -4338,7 +4326,7 @@ mod tests {
         );
         compile_options.insert("vmap_in_axes".to_owned(), "0".to_owned());
 
-        let err = dispatch(DispatchRequest {
+        let response = dispatch(DispatchRequest {
             mode: CompatibilityMode::Strict,
             ledger: ledger(
                 ProgramSpec::Square,
@@ -4350,14 +4338,13 @@ mod tests {
             custom_hook: None,
             unknown_incompatible_features: vec![],
         })
-        .expect_err("vmap tail must preserve finite-difference fallback denial");
+        .expect("vmap of exact higher derivatives needs no finite-difference fallback");
 
-        assert!(matches!(
-            err,
-            DispatchError::TransformExecution(
-                TransformExecutionError::FiniteDiffGradFallbackDisabled { .. }
-            )
-        ));
+        assert_eq!(
+            response.outputs,
+            vec![Value::vector_f64(&[2.0, 2.0, 2.0]).unwrap()]
+        );
+        response.composition_proof.verify().unwrap();
     }
 
     #[test]

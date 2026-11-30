@@ -7430,6 +7430,205 @@ pub fn infer_output_avals_with_arity(
     )
 }
 
+/// Infer every variable in a program without evaluating primal data.
+///
+/// Bindings are ordered as `[constvars..., invars...]`. Ordinary closed
+/// programs have no constvars; control-flow callers supply their captures as
+/// leading bindings. Missing inputs, unknown variables, and incompatible
+/// branch or loop results are errors rather than guessed shapes.
+pub fn infer_jaxpr_var_avals(
+    jaxpr: &Jaxpr,
+    input_avals: &[ShapedArray],
+) -> Result<BTreeMap<VarId, ShapedArray>, TraceError> {
+    if input_avals.len() != jaxpr.constvars.len() + jaxpr.invars.len() {
+        return Err(TraceError::InvalidAbstractValue);
+    }
+    let mut env = BTreeMap::new();
+    for (&var, aval) in jaxpr.constvars.iter().chain(&jaxpr.invars).zip(input_avals) {
+        if env.insert(var, aval.clone()).is_some() {
+            return Err(TraceError::OutputShadowing {
+                tracer_id: TracerId(var.0),
+            });
+        }
+    }
+    for equation in &jaxpr.equations {
+        let inputs = equation
+            .inputs
+            .iter()
+            .map(|atom| match atom {
+                Atom::Var(var) => env.get(var).cloned().ok_or(TraceError::UnboundTracerInput {
+                    tracer_id: TracerId(var.0),
+                }),
+                Atom::Lit(literal) => Ok(ShapedArray::from_value(&Value::Scalar(*literal))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = infer_equation_output_avals(equation, &inputs)?;
+        for (&var, aval) in equation.outputs.iter().zip(outputs) {
+            if env.insert(var, aval).is_some() {
+                return Err(TraceError::OutputShadowing {
+                    tracer_id: TracerId(var.0),
+                });
+            }
+        }
+    }
+    for &var in &jaxpr.outvars {
+        if !env.contains_key(&var) {
+            return Err(TraceError::UnresolvedOutvar {
+                tracer_id: TracerId(var.0),
+            });
+        }
+    }
+    Ok(env)
+}
+
+fn infer_bound_jaxpr_outputs(
+    jaxpr: &Jaxpr,
+    bindings: &[ShapedArray],
+) -> Result<Vec<ShapedArray>, TraceError> {
+    let env = infer_jaxpr_var_avals(jaxpr, bindings)?;
+    jaxpr
+        .outvars
+        .iter()
+        .map(|var| {
+            env.get(var).cloned().ok_or(TraceError::UnresolvedOutvar {
+                tracer_id: TracerId(var.0),
+            })
+        })
+        .collect()
+}
+
+/// Infer one equation, including captured and nested control-flow programs.
+/// Every branch is checked statically; no branch or loop body is executed.
+pub fn infer_equation_output_avals(
+    equation: &Equation,
+    inputs: &[ShapedArray],
+) -> Result<Vec<ShapedArray>, TraceError> {
+    let primitive = equation.primitive;
+    let invalid = |detail: String| TraceError::ShapeInferenceFailed { primitive, detail };
+    if inputs.len() != equation.inputs.len() {
+        return Err(invalid(format!(
+            "expected {} input avals, got {}",
+            equation.inputs.len(),
+            inputs.len()
+        )));
+    }
+    if equation.sub_jaxprs.is_empty() {
+        return infer_output_avals_with_arity(
+            primitive,
+            inputs,
+            &equation.params,
+            equation.outputs.len(),
+        );
+    }
+    let outputs = match primitive {
+        Primitive::Cond | Primitive::Switch => {
+            if primitive == Primitive::Cond && equation.sub_jaxprs.len() != 2 {
+                return Err(invalid("cond requires two branches".to_owned()));
+            }
+            let Some((selector, bindings)) = inputs.split_first() else {
+                return Err(invalid("conditional requires a selector input".to_owned()));
+            };
+            if selector.shape.rank() != 0 {
+                return Err(invalid("conditional selector must be scalar".to_owned()));
+            }
+            let mut branches = equation.sub_jaxprs.iter();
+            let first = branches
+                .next()
+                .ok_or_else(|| invalid("conditional requires at least one branch".to_owned()))?;
+            let outputs = infer_bound_jaxpr_outputs(first, bindings)?;
+            for branch in branches {
+                let other = infer_bound_jaxpr_outputs(branch, bindings)?;
+                if other != outputs {
+                    return Err(invalid(format!(
+                        "conditional branches have different output avals: {outputs:?} vs {other:?}"
+                    )));
+                }
+            }
+            outputs
+        }
+        Primitive::While => {
+            if equation.sub_jaxprs.len() != 2 {
+                return Err(invalid(
+                    "while requires condition and body programs".to_owned(),
+                ));
+            }
+            let condition = &equation.sub_jaxprs[0];
+            let body = &equation.sub_jaxprs[1];
+            let constants = condition.constvars.len() + body.constvars.len();
+            if inputs.len() < constants {
+                return Err(invalid("while capture binding count mismatch".to_owned()));
+            }
+            let (captures, carries) = inputs.split_at(constants);
+            let (condition_captures, body_captures) = captures.split_at(condition.constvars.len());
+            let condition_inputs: Vec<_> =
+                condition_captures.iter().chain(carries).cloned().collect();
+            let condition_outputs = infer_bound_jaxpr_outputs(condition, &condition_inputs)?;
+            if condition_outputs.len() != 1 || condition_outputs[0].shape.rank() != 0 {
+                return Err(invalid("while condition must return one scalar".to_owned()));
+            }
+            let body_inputs: Vec<_> = body_captures.iter().chain(carries).cloned().collect();
+            let body_outputs = infer_bound_jaxpr_outputs(body, &body_inputs)?;
+            if body_outputs != carries {
+                return Err(invalid(
+                    "while body must preserve carry shapes and dtypes".to_owned(),
+                ));
+            }
+            carries.to_vec()
+        }
+        Primitive::Scan => {
+            if equation.sub_jaxprs.len() != 1 {
+                return Err(invalid("scan requires one body program".to_owned()));
+            }
+            let body = &equation.sub_jaxprs[0];
+            let carries = body
+                .invars
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| invalid("scan body requires a scanned input".to_owned()))?;
+            let constants = body.constvars.len();
+            if inputs.len() != constants + carries + 1 {
+                return Err(invalid("scan input binding count mismatch".to_owned()));
+            }
+            let (prefix, scanned) = inputs.split_at(constants + carries);
+            let Some((&length, element_dims)) = scanned[0].shape.dims.split_first() else {
+                return Err(invalid("scan input must have a leading axis".to_owned()));
+            };
+            let mut body_inputs = prefix.to_vec();
+            body_inputs.push(ShapedArray {
+                dtype: scanned[0].dtype,
+                shape: Shape {
+                    dims: element_dims.to_vec(),
+                },
+            });
+            let body_outputs = infer_bound_jaxpr_outputs(body, &body_inputs)?;
+            if body_outputs.len() < carries || body_outputs[..carries] != prefix[constants..] {
+                return Err(invalid(
+                    "scan body must preserve carry shapes and dtypes".to_owned(),
+                ));
+            }
+            let mut outputs = body_outputs[..carries].to_vec();
+            for mut aval in body_outputs.into_iter().skip(carries) {
+                aval.shape.dims.insert(0, length);
+                outputs.push(aval);
+            }
+            outputs
+        }
+        _ => {
+            return Err(invalid(
+                "sub-programs are not supported for this primitive".to_owned(),
+            ));
+        }
+    };
+    if outputs.len() != equation.outputs.len() {
+        return Err(invalid(format!(
+            "inferred {} outputs for {} bindings",
+            outputs.len(),
+            equation.outputs.len()
+        )));
+    }
+    Ok(outputs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -7453,6 +7652,109 @@ mod tests {
 
     const PACKET_ID: &str = "FJ-P2C-001";
     const SUITE_ID: &str = "fj-trace";
+
+    #[test]
+    fn recursive_inference_binds_cond_captures_and_rejects_branch_shape_mismatch() {
+        let equation = |primitive, inputs: &[u32], outputs: &[u32]| Equation {
+            primitive,
+            inputs: inputs.iter().map(|&var| Atom::Var(VarId(var))).collect(),
+            outputs: outputs.iter().map(|&var| VarId(var)).collect(),
+            params: BTreeMap::new(),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        };
+        let branch = Jaxpr::new(
+            vec![VarId(11)],
+            vec![VarId(10)],
+            vec![VarId(12)],
+            vec![equation(Primitive::Add, &[10, 11], &[12])],
+        );
+        let mut conditional = equation(Primitive::Cond, &[0, 1, 2], &[3]);
+        conditional.sub_jaxprs = vec![branch.clone(), branch];
+        let mut f = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3)],
+            vec![conditional],
+        );
+        let aval = |dims: &[u32]| ShapedArray {
+            dtype: DType::F32,
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
+        };
+        let inputs = [
+            ShapedArray {
+                dtype: DType::Bool,
+                shape: Shape::scalar(),
+            },
+            aval(&[1, 3]),
+            aval(&[2, 3]),
+        ];
+        let env = super::infer_jaxpr_var_avals(&f, &inputs).unwrap();
+        assert_eq!(env.get(&VarId(3)), Some(&aval(&[2, 3])));
+        f.equations[0].sub_jaxprs[1].equations[0] = equation(Primitive::Copy, &[10], &[12]);
+        assert!(super::infer_jaxpr_var_avals(&f, &inputs).is_err());
+        assert!(super::infer_jaxpr_var_avals(&f, &inputs[..2]).is_err());
+    }
+
+    #[test]
+    fn recursive_inference_preserves_loop_carries_and_zero_length_scan_outputs() {
+        let equation = |primitive, inputs: &[u32], outputs: &[u32]| Equation {
+            primitive,
+            inputs: inputs.iter().map(|&var| Atom::Var(VarId(var))).collect(),
+            outputs: outputs.iter().map(|&var| VarId(var)).collect(),
+            params: BTreeMap::new(),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        };
+        let aval = |dims: &[u32]| ShapedArray {
+            dtype: DType::F32,
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
+        };
+        let condition = Jaxpr::new(
+            vec![VarId(10)],
+            vec![],
+            vec![VarId(11)],
+            vec![equation(Primitive::ReduceSum, &[10], &[11])],
+        );
+        let body = Jaxpr::new(
+            vec![VarId(20)],
+            vec![VarId(30)],
+            vec![VarId(21)],
+            vec![equation(Primitive::Add, &[20, 30], &[21])],
+        );
+        let mut loop_equation = equation(Primitive::While, &[1, 2], &[3]);
+        loop_equation.sub_jaxprs = vec![condition, body];
+        assert_eq!(
+            super::infer_equation_output_avals(&loop_equation, &[aval(&[]), aval(&[2])]).unwrap(),
+            vec![aval(&[2])]
+        );
+        let body = Jaxpr::new(
+            vec![VarId(11), VarId(12)],
+            vec![VarId(10)],
+            vec![VarId(14), VarId(15)],
+            vec![
+                equation(Primitive::ReduceSum, &[12], &[13]),
+                equation(Primitive::Add, &[11, 13], &[14]),
+                equation(Primitive::Mul, &[10, 12], &[15]),
+            ],
+        );
+        let mut scan = equation(Primitive::Scan, &[1, 2, 3], &[4, 5]);
+        scan.sub_jaxprs = vec![body];
+        assert_eq!(
+            super::infer_equation_output_avals(&scan, &[aval(&[]), aval(&[]), aval(&[0, 2])])
+                .unwrap(),
+            vec![aval(&[]), aval(&[0, 2])]
+        );
+        scan.sub_jaxprs[0].outvars[0] = VarId(15);
+        assert!(
+            super::infer_equation_output_avals(&scan, &[aval(&[]), aval(&[]), aval(&[0, 2])])
+                .is_err()
+        );
+    }
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")

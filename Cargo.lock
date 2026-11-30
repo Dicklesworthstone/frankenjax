@@ -902,6 +902,7 @@ version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
  "fj-interpreters",
+ "fj-trace",
  "frankenjax-core",
  "frankenjax-lax",
  "frankenjax-test-utils",
