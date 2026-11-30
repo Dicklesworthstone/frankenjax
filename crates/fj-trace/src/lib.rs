@@ -1169,9 +1169,22 @@ impl SimpleTraceContext {
                         detail: format!("expected 3 inputs, got {}", inputs.len()),
                     });
                 }
-                let cond_matches =
-                    inputs[0].shape == inputs[1].shape || inputs[0].shape == Shape::scalar();
-                if !cond_matches || inputs[1].shape != inputs[2].shape {
+                if matches!(inputs[0].dtype, DType::Complex64 | DType::Complex128) {
+                    return Err(TraceError::ShapeInferenceFailed {
+                        primitive,
+                        detail: "select condition must be boolean or numeric".to_owned(),
+                    });
+                }
+                // Scalars broadcast across a shared tensor shape for either
+                // branch and for the predicate, matching the evaluator.
+                let shape = inputs
+                    .iter()
+                    .find(|input| input.shape != Shape::scalar())
+                    .map_or_else(Shape::scalar, |input| input.shape.clone());
+                if inputs
+                    .iter()
+                    .any(|input| input.shape != Shape::scalar() && input.shape != shape)
+                {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
                         detail: format!(
@@ -1182,7 +1195,7 @@ impl SimpleTraceContext {
                 }
                 Ok(vec![ShapedArray {
                     dtype: promote_dtype(inputs[1].dtype, inputs[2].dtype),
-                    shape: inputs[1].shape.clone(),
+                    shape,
                 }])
             }
             Primitive::SelectN => {
@@ -7803,6 +7816,43 @@ mod tests {
                 Ok(Vec::new())
             },
         );
+    }
+
+
+    #[test]
+    fn infer_select_broadcasts_scalar_predicates_and_branches() {
+        let scalar_bool = ShapedArray {
+            dtype: DType::Bool,
+            shape: Shape::scalar(),
+        };
+        let scalar_f32 = ShapedArray {
+            dtype: DType::F32,
+            shape: Shape::scalar(),
+        };
+        for shape in [Shape::vector(3), Shape { dims: vec![0, 3] }] {
+            let tensor_f32 = ShapedArray {
+                dtype: DType::F32,
+                shape: shape.clone(),
+            };
+            let tensor_bool = ShapedArray {
+                dtype: DType::Bool,
+                shape: shape.clone(),
+            };
+            for inputs in [
+                vec![scalar_bool.clone(), scalar_bool.clone(), tensor_f32.clone()],
+                vec![scalar_bool.clone(), tensor_f32.clone(), scalar_bool.clone()],
+                vec![tensor_bool.clone(), scalar_f32.clone(), tensor_f32.clone()],
+                vec![tensor_bool, scalar_f32.clone(), scalar_f32.clone()],
+            ] {
+                let outputs = SimpleTraceContext::infer_primitive_output_avals(
+                    Primitive::Select,
+                    &inputs,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(outputs, vec![tensor_f32.clone()]);
+            }
+        }
     }
 
     #[test]

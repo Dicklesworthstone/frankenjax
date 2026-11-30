@@ -17671,6 +17671,218 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn select_scalar_branch_masks_nonfinite_tensor_without_widening() {
+        let template = Value::Tensor(
+            TensorValue::new_f32_values(
+                Shape { dims: vec![2, 2] },
+                vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+            )
+            .unwrap(),
+        );
+        for (predicate, on_true, on_false) in [
+            (true, Value::scalar_bool(false), template.clone()),
+            (false, template, Value::scalar_bool(false)),
+        ] {
+            let output = eval_primitive(
+                Primitive::Select,
+                &[Value::scalar_bool(predicate), on_true, on_false],
+                &no_params(),
+            )
+            .unwrap();
+            let tensor = output.as_tensor().unwrap();
+            assert_eq!(tensor.dtype, DType::F32);
+            assert_eq!(tensor.shape.dims, vec![2, 2]);
+            for element in tensor.elements.iter() {
+                assert_eq!(*element, Literal::from_f32(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn select_tensor_condition_broadcasts_rank_zero_branch() {
+        let condition = Value::Tensor(
+            TensorValue::new(
+                DType::Bool,
+                Shape::vector(3),
+                vec![
+                    Literal::Bool(true),
+                    Literal::Bool(false),
+                    Literal::Bool(true),
+                ],
+            )
+            .unwrap(),
+        );
+        let scalar = Value::Tensor(
+            TensorValue::new_f32_values(Shape::scalar(), vec![5.0]).unwrap(),
+        );
+        let other = Value::Tensor(
+            TensorValue::new_f32_values(Shape::vector(3), vec![1.0, 2.0, 3.0]).unwrap(),
+        );
+        let output = eval_primitive(
+            Primitive::Select,
+            &[condition, scalar, other],
+            &no_params(),
+        )
+        .unwrap();
+        assert_eq!(output.dtype(), DType::F32);
+        assert_eq!(
+            output.as_tensor().unwrap().to_f64_vec().unwrap(),
+            vec![5.0, 2.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn select_scalar_predicate_promotes_either_tensor_branch() {
+        let on_true = Value::vector_i64(&[1, 2]).unwrap();
+        let on_false = Value::vector_f64(&[3.5, 4.5]).unwrap();
+        for (predicate, expected) in [(true, vec![1.0, 2.0]), (false, vec![3.5, 4.5])] {
+            let output = eval_primitive(
+                Primitive::Select,
+                &[
+                    Value::scalar_bool(predicate),
+                    on_true.clone(),
+                    on_false.clone(),
+                ],
+                &no_params(),
+            )
+            .unwrap();
+            assert_eq!(output.dtype(), DType::F64);
+            assert_eq!(output.as_tensor().unwrap().to_f64_vec().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn select_empty_tensor_keeps_shape_and_validates_predicate() {
+        let template = Value::Tensor(
+            TensorValue::new_f32_values(Shape { dims: vec![0, 3] }, vec![]).unwrap(),
+        );
+        let output = eval_primitive(
+            Primitive::Select,
+            &[
+                Value::scalar_bool(true),
+                Value::scalar_bool(false),
+                template.clone(),
+            ],
+            &no_params(),
+        )
+        .unwrap();
+        assert_eq!(output.dtype(), DType::F32);
+        assert_eq!(output.as_tensor().unwrap().shape.dims, vec![0, 3]);
+        assert!(output.as_tensor().unwrap().elements.is_empty());
+        let error = eval_primitive(
+            Primitive::Select,
+            &[
+                Value::Scalar(Literal::from_complex64(1.0, 0.0)),
+                Value::scalar_bool(false),
+                template,
+            ],
+            &no_params(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            EvalError::TypeMismatch {
+                primitive: Primitive::Select,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn select_boolean_shape_constants_preserve_every_dtype() {
+        let typed = |dtype: DType, number: f64| match dtype {
+            DType::Bool => Literal::Bool(number != 0.0),
+            DType::I32 => Literal::I32(number as i32),
+            DType::I64 => Literal::I64(number as i64),
+            DType::U32 => Literal::U32(number as u32),
+            DType::U64 => Literal::U64(number as u64),
+            DType::BF16 => Literal::from_bf16_f64(number),
+            DType::F16 => Literal::from_f16_f64(number),
+            DType::F32 => Literal::from_f32(number as f32),
+            DType::F64 => Literal::from_f64(number),
+            DType::Complex64 => Literal::from_complex64(number as f32, 0.0),
+            DType::Complex128 => Literal::from_complex128(number, 0.0),
+        };
+        for dtype in [
+            DType::Bool,
+            DType::I32,
+            DType::I64,
+            DType::U32,
+            DType::U64,
+            DType::BF16,
+            DType::F16,
+            DType::F32,
+            DType::F64,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            let template = Value::Tensor(
+                TensorValue::new(dtype, Shape::vector(2), vec![typed(dtype, 7.0); 2])
+                    .unwrap(),
+            );
+            for flag in [false, true] {
+                let output = eval_primitive(
+                    Primitive::Select,
+                    &[
+                        Value::scalar_bool(true),
+                        Value::scalar_bool(flag),
+                        template.clone(),
+                    ],
+                    &no_params(),
+                )
+                .unwrap();
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, dtype);
+                assert_eq!(tensor.shape, Shape::vector(2));
+                let expected = typed(dtype, f64::from(u8::from(flag)));
+                assert!(tensor.elements.iter().all(|element| *element == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn select_mixed_branch_preserves_nan_payload_and_signed_zero() {
+        let values = [Literal::F32Bits(0x7f80_0001), Literal::F32Bits(0x8000_0000)];
+        let template = Value::Tensor(
+            TensorValue::new(DType::F32, Shape::vector(2), values.to_vec()).unwrap(),
+        );
+        let output = eval_primitive(
+            Primitive::Select,
+            &[Value::scalar_bool(false), Value::scalar_bool(false), template],
+            &no_params(),
+        )
+        .unwrap();
+        let tensor = output.as_tensor().unwrap();
+        assert_eq!(tensor.dtype, DType::F32);
+        assert_eq!(tensor.elements.iter().copied().collect::<Vec<_>>(), values);
+    }
+
+    #[test]
+    fn select_mixed_branches_reject_malformed_tensor_storage() {
+        for (shape, elements) in [
+            (Shape::scalar(), vec![]),
+            (Shape::vector(2), vec![Literal::from_f32(1.0)]),
+        ] {
+            let malformed = Value::Tensor(TensorValue {
+                dtype: DType::F32,
+                shape,
+                elements: elements.into(),
+            });
+            let error = eval_primitive(
+                Primitive::Select,
+                &[Value::scalar_bool(true), Value::scalar_bool(false), malformed],
+                &no_params(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                EvalError::InvalidTensor(fj_core::ValueError::ElementCountMismatch { .. })
+            ));
+        }
+    }
+
     #[test]
     fn select_scalar_cond_tensor_values() {
         let on_true = Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap();

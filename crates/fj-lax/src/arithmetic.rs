@@ -3489,6 +3489,28 @@ fn select_literal_as_dtype(
     integer_detail: &'static str,
     unsigned_detail: &'static str,
 ) -> Result<Literal, EvalError> {
+    if literal_dtype(value) == dtype {
+        return Ok(value);
+    }
+    // Bool is the bottom of the promotion lattice, but Literal's numeric
+    // accessors intentionally do not coerce it. Select must perform that
+    // promotion explicitly, including for shape-preserving AD constants.
+    if let Literal::Bool(flag) = value {
+        let number = f64::from(u8::from(flag));
+        return Ok(match dtype {
+            DType::F64 | DType::F32 | DType::BF16 | DType::F16 => {
+                real_literal_from_f64(dtype, number)
+            }
+            DType::I64 => Literal::I64(i64::from(flag)),
+            DType::I32 => Literal::I32(i32::from(flag)),
+            DType::U32 => Literal::U32(u32::from(flag)),
+            DType::U64 => Literal::U64(u64::from(flag)),
+            DType::Bool => Literal::Bool(flag),
+            DType::Complex64 | DType::Complex128 => {
+                complex_literal_from_f64_parts(dtype, number, 0.0)
+            }
+        });
+    }
     match dtype {
         DType::F64 | DType::F32 | DType::BF16 | DType::F16 => {
             let f_val = value.as_f64().ok_or(EvalError::TypeMismatch {
@@ -10285,6 +10307,13 @@ pub(crate) fn eval_select(primitive: Primitive, inputs: &[Value]) -> Result<Valu
         });
     }
 
+    if matches!(inputs[0].dtype(), DType::Complex64 | DType::Complex128) {
+        return Err(EvalError::TypeMismatch {
+            primitive,
+            detail: "select condition must be boolean or numeric",
+        });
+    }
+
     match (&inputs[0], &inputs[1], &inputs[2]) {
         (Value::Scalar(cond), Value::Scalar(on_true), Value::Scalar(on_false)) => {
             let c = select_bool_condition(primitive, *cond)?;
@@ -10302,13 +10331,9 @@ pub(crate) fn eval_select(primitive: Primitive, inputs: &[Value]) -> Result<Valu
             )?;
             Ok(Value::Scalar(promoted_val))
         }
-        (Value::Tensor(cond), Value::Tensor(on_true), Value::Tensor(on_false)) => {
-            if cond.shape != on_true.shape || cond.shape != on_false.shape {
-                return Err(EvalError::Unsupported {
-                    primitive,
-                    detail: "select requires all inputs to have the same shape".to_owned(),
-                });
-            }
+        (Value::Tensor(cond), Value::Tensor(on_true), Value::Tensor(on_false))
+            if cond.shape == on_true.shape && cond.shape == on_false.shape =>
+        {
             if cond.dtype == DType::Bool
                 && on_true.dtype == DType::Bool
                 && on_false.dtype == DType::Bool
@@ -10410,25 +10435,110 @@ pub(crate) fn eval_select(primitive: Primitive, inputs: &[Value]) -> Result<Valu
             )?))
         }
         // Scalar cond + tensor on_true + tensor on_false
-        (Value::Scalar(cond), Value::Tensor(on_true), Value::Tensor(on_false)) => {
-            if on_true.shape != on_false.shape {
+        (Value::Scalar(cond), Value::Tensor(on_true), Value::Tensor(on_false))
+            if on_true.shape == on_false.shape =>
+        {
+            let flag = select_bool_condition(primitive, *cond)?;
+            let selected = if flag { on_true } else { on_false };
+            let dtype = promote_dtype(on_true.dtype, on_false.dtype);
+            if selected.dtype == dtype {
+                return Ok(Value::Tensor(selected.clone()));
+            }
+            let elements = selected
+                .elements
+                .iter()
+                .map(|&value| {
+                    select_literal_as_dtype(
+                        primitive,
+                        value,
+                        dtype,
+                        "expected numeric tensor elements for select",
+                        "expected integer tensor elements for select",
+                        "expected unsigned tensor elements for select",
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Tensor(TensorValue::new(
+                dtype,
+                selected.shape.clone(),
+                elements,
+            )?))
+        }
+        // A scalar branch broadcasts to the tensor shape, regardless of whether
+        // the predicate is scalar or tensor. In particular, selecting a scalar
+        // zero against a tensor must not read or perform arithmetic on the
+        // unselected tensor's elements: this is also used by symbolic AD.
+        _ => {
+            for value in inputs {
+                if let Value::Tensor(tensor) = value {
+                    let expected_count = tensor.shape.element_count().ok_or_else(|| {
+                        EvalError::InvalidTensor(fj_core::ValueError::ShapeOverflow {
+                            shape: tensor.shape.clone(),
+                        })
+                    })?;
+                    if expected_count != tensor.elements.len() as u64 {
+                        return Err(EvalError::InvalidTensor(
+                            fj_core::ValueError::ElementCountMismatch {
+                                shape: tensor.shape.clone(),
+                                expected_count,
+                                actual_count: tensor.elements.len(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let tensor = inputs
+                .iter()
+                .filter_map(|input| input.as_tensor())
+                .max_by_key(|tensor| tensor.rank())
+                .ok_or_else(|| EvalError::Unsupported {
+                    primitive,
+                    detail: "select requires a scalar or tensor input".to_owned(),
+                })?;
+            if inputs.iter().any(|input| {
+                input
+                    .as_tensor()
+                    .is_some_and(|other| other.rank() != 0 && other.shape != tensor.shape)
+            }) {
                 return Err(EvalError::Unsupported {
                     primitive,
-                    detail: "select requires on_true and on_false to have the same shape"
-                        .to_owned(),
+                    detail: "select requires all tensor inputs to have the same shape".to_owned(),
                 });
             }
-            let flag = select_bool_condition(primitive, *cond)?;
-            if flag {
-                Ok(Value::Tensor(on_true.clone()))
-            } else {
-                Ok(Value::Tensor(on_false.clone()))
+            let dtype = promote_dtype(inputs[1].dtype(), inputs[2].dtype());
+            let literal_at = |value: &Value, index: usize| match value {
+                Value::Scalar(literal) => *literal,
+                Value::Tensor(tensor) => tensor.elements[if tensor.rank() == 0 { 0 } else { index }],
+            };
+            let scalar_condition = match &inputs[0] {
+                Value::Scalar(condition) => Some(select_bool_condition(primitive, *condition)?),
+                Value::Tensor(condition) if condition.rank() == 0 => {
+                    Some(select_bool_condition(primitive, condition.elements[0])?)
+                }
+                Value::Tensor(_) => None,
+            };
+            let mut elements = Vec::with_capacity(tensor.elements.len());
+            for index in 0..tensor.elements.len() {
+                let flag = match scalar_condition {
+                    Some(flag) => flag,
+                    None => select_bool_condition(primitive, literal_at(&inputs[0], index))?,
+                };
+                let selected = &inputs[if flag { 1 } else { 2 }];
+                elements.push(select_literal_as_dtype(
+                    primitive,
+                    literal_at(selected, index),
+                    dtype,
+                    "expected numeric tensor elements for select",
+                    "expected integer tensor elements for select",
+                    "expected unsigned tensor elements for select",
+                )?);
             }
+            Ok(Value::Tensor(TensorValue::new(
+                dtype,
+                tensor.shape.clone(),
+                elements,
+            )?))
         }
-        _ => Err(EvalError::Unsupported {
-            primitive,
-            detail: "select requires matching scalar/tensor kinds".to_owned(),
-        }),
     }
 }
 
