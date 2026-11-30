@@ -17115,7 +17115,7 @@ fn matrix_value(rows: usize, cols: usize, entries: Vec<f64>) -> Result<Value, Ad
 /// Output layout is row-major `[output_dim, input_dim]`, where both dimensions
 /// are flattened over all output/input values in argument order.
 pub fn jacobian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
-    jacobian_jaxpr_inner(jaxpr, args, None)
+    jacobian_jaxpr_inner(jaxpr, args, None, true)
 }
 
 /// Compute Jacobian using a wrapper-scoped custom JVP rule when present.
@@ -17124,7 +17124,7 @@ pub fn jacobian_jaxpr_with_custom_jvp_key(
     args: &[Value],
     rule_key: &str,
 ) -> Result<Value, AdError> {
-    jacobian_jaxpr_inner(jaxpr, args, Some(rule_key))
+    jacobian_jaxpr_inner(jaxpr, args, Some(rule_key), true)
 }
 
 /// Compute Jacobian matrix exclusively via forward-mode AD (`jacfwd` semantics).
@@ -17132,7 +17132,7 @@ pub fn jacobian_jaxpr_with_custom_jvp_key(
 /// Always uses forward-mode pushforwards (and honors registered custom JVP rules),
 /// regardless of whether `output_dim < input_dim`.
 pub fn jacfwd_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
-    jacfwd_jaxpr_inner(jaxpr, args, None)
+    jacobian_jaxpr_inner(jaxpr, args, None, false)
 }
 
 /// Compute forward-mode Jacobian (`jacfwd`) using a wrapper-scoped custom JVP rule when present.
@@ -17141,7 +17141,7 @@ pub fn jacfwd_jaxpr_with_custom_jvp_key(
     args: &[Value],
     rule_key: &str,
 ) -> Result<Value, AdError> {
-    jacfwd_jaxpr_inner(jaxpr, args, Some(rule_key))
+    jacobian_jaxpr_inner(jaxpr, args, Some(rule_key), false)
 }
 
 /// Compute Jacobian matrix exclusively via reverse-mode AD (`jacrev` semantics).
@@ -17624,6 +17624,7 @@ fn jacobian_jaxpr_inner(
     jaxpr: &Jaxpr,
     args: &[Value],
     custom_jvp_rule_key: Option<&str>,
+    allow_reverse: bool,
 ) -> Result<Value, AdError> {
     if args.is_empty() {
         return Err(AdError::InputArity {
@@ -17655,7 +17656,11 @@ fn jacobian_jaxpr_inner(
     // entries are 0. So K passes (1 for the common single-arg case) instead of
     // input_dim — bit-identical diagonals to the O(N) column loop below, off-blocks
     // exactly 0. Requires each input to share the output's length (square blocks).
-    if jaxpr_is_elementwise_diagonal(jaxpr) {
+    // A user-defined pushforward can mix coordinates even for an elementwise
+    // primal. Its pullback can also differ from the built-in transpose.
+    let builtin_derivatives = custom_jvp_rule_key.is_none()
+        && with_registry_read(|registry| !jaxpr_has_derivative_override(jaxpr, registry));
+    if builtin_derivatives && jaxpr_is_elementwise_diagonal(jaxpr) {
         let mut jacobian: Option<Vec<f64>> = None;
         let mut output_dim = 0usize;
         let mut col_offset = 0usize;
@@ -17701,11 +17706,7 @@ fn jacobian_jaxpr_inner(
     // column path (different float accumulation order — within Jacobian's tolerance
     // parity, and matching JAX's own jacrev choice for wide functions). Falls
     // through to the column path otherwise.
-    if jaxpr.outvars.len() == 1
-        && custom_jvp_rule_key.is_none()
-        && lookup_custom_jaxpr_jvp(jaxpr).is_none()
-        && lookup_custom_jaxpr_vjp(jaxpr).is_none()
-    {
+    if allow_reverse && builtin_derivatives && jaxpr.outvars.len() == 1 {
         let probe = jvp_inner(jaxpr, args, &zero_tangents, custom_jvp_rule_key)?;
         if let Some(out_template) = probe.primals.first() {
             let output_dim = flatten_values_to_f64(&probe.primals)?.len();
@@ -17815,76 +17816,27 @@ fn jacobian_jaxpr_inner(
     )
 }
 
-fn jacfwd_jaxpr_inner(
-    jaxpr: &Jaxpr,
-    args: &[Value],
-    custom_jvp_rule_key: Option<&str>,
-) -> Result<Value, AdError> {
-    if args.is_empty() {
-        return Err(AdError::InputArity {
-            expected: 1,
-            actual: 0,
-        });
-    }
-
-    let input_lengths = args
-        .iter()
-        .map(flatten_value_to_f64)
-        .map(|res| res.map(|flat| flat.len()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let input_dim = input_lengths.iter().sum::<usize>();
-    if input_dim == 0 {
-        return Err(AdError::EvalFailed(
-            "jacobian requires at least one differentiable input dimension".to_owned(),
-        ));
-    }
-
-    let zero_tangents = args.iter().map(zeros_like).collect::<Vec<_>>();
-
-    if jaxpr_is_elementwise_diagonal(jaxpr)
-        && custom_jvp_rule_key.is_none()
-        && lookup_custom_jaxpr_jvp(jaxpr).is_none()
+fn jaxpr_has_derivative_override(jaxpr: &Jaxpr, registry: &CustomDerivativeRegistry) -> bool {
+    if registry.vjp_rules.is_empty()
+        && registry.jvp_rules.is_empty()
+        && registry.jaxpr_vjp_rules.is_empty()
+        && registry.jaxpr_jvp_rules.is_empty()
     {
-        let mut jacobian: Option<Vec<f64>> = None;
-        let mut output_dim = 0usize;
-        let mut col_offset = 0usize;
-        let mut ok = true;
-        for k in 0..args.len() {
-            let mut tangents = zero_tangents.clone();
-            tangents[k] = ones_like(&args[k]);
-            let jvp_result = jvp_inner(jaxpr, args, &tangents, custom_jvp_rule_key)?;
-            let diag = flatten_values_to_f64(&jvp_result.tangents)?;
-            if jacobian.is_none() {
-                output_dim = diag.len();
-                jacobian = Some(vec![0.0_f64; output_dim * input_dim]);
-            } else if diag.len() != output_dim {
-                ok = false;
-                break;
-            }
-            if input_lengths[k] != output_dim {
-                ok = false;
-                break;
-            }
-            if let Some(jac) = jacobian.as_mut() {
-                for i in 0..output_dim {
-                    jac[i * input_dim + col_offset + i] = diag[i];
-                }
-            }
-            col_offset += input_lengths[k];
-        }
-        if ok && let Some(jac) = jacobian {
-            return matrix_value(output_dim, input_dim, jac);
+        return false;
+    }
+    if !registry.jaxpr_vjp_rules.is_empty() || !registry.jaxpr_jvp_rules.is_empty() {
+        let key = jaxpr.canonical_fingerprint();
+        if registry.jaxpr_jvp_rules.contains_key(&key)
+            || registry.jaxpr_vjp_rules.contains_key(&key)
+        {
+            return true;
         }
     }
-
-    jacfwd_from_prepared(
-        jaxpr,
-        args,
-        &input_lengths,
-        input_dim,
-        &zero_tangents,
-        custom_jvp_rule_key,
-    )
+    jaxpr.equations.iter().any(|eq| {
+        registry.jvp_rules.contains_key(&eq.primitive)
+            || registry.vjp_rules.contains_key(&eq.primitive)
+            || eq.sub_jaxprs.iter().any(|sub| jaxpr_has_derivative_override(sub, registry))
+    })
 }
 
 fn jacfwd_from_prepared(
@@ -36830,6 +36782,47 @@ mod tests {
         for v in hvp_chol_out {
             assert!(v.abs() < 1e-10, "expected 0 Hessian of tr(L L^T), got {v}");
         }
+    }
+
+    #[test]
+    fn jacobians_respect_cross_coordinate_custom_pushforwards() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Square, &[1], &[2])],
+        );
+        let args = [tensor_f64(&[2], &[2.0, 3.0])];
+        let crossed = |t: &Value| {
+            let values = flatten_value_to_f64(t)?;
+            Ok(tensor_f64(&[2], &[2.0 * values[1], 3.0 * values[0]]))
+        };
+        let expected = [0.0, 2.0, 3.0, 0.0];
+        register_custom_jvp(Primitive::Square, move |_, tangents, _| crossed(&tangents[0]));
+        for matrix in [jacobian_jaxpr(&f, &args), jacfwd_jaxpr(&f, &args)] {
+            assert_tensor_f64(&matrix.unwrap(), &[2, 2], &expected);
+        }
+        let wide = Jaxpr::new(
+            f.invars.clone(),
+            vec![],
+            vec![VarId(3)],
+            vec![f.equations[0].clone(), multi_ad_equation(Primitive::ReduceSum, &[2], &[3])],
+        );
+        assert_tensor_f64(&jacobian_jaxpr(&wide, &args).unwrap(), &[1, 2], &[3.0, 2.0]);
+        clear_custom_derivative_rules();
+
+        register_custom_jaxpr_jvp_with_key("crossed", move |primals, tangents| {
+            Ok(JvpResult {
+                primals: vec![value_mul(&primals[0], &primals[0])?],
+                tangents: vec![crossed(&tangents[0])?],
+            })
+        });
+        assert_tensor_f64(
+            &jacobian_jaxpr_with_custom_jvp_key(&f, &args, "crossed").unwrap(),
+            &[2, 2],
+            &expected,
+        );
+        clear_custom_derivative_rules();
     }
 
     #[test]
