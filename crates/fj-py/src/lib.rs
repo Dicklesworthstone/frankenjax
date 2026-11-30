@@ -4668,6 +4668,26 @@ fn resolve_target_to_jaxpr(
     target: &Bound<'_, PyAny>,
     example_args: Option<&[PyValue]>,
 ) -> PyResult<Jaxpr> {
+    resolve_target_with_avals(py, target, || {
+        let args = example_args.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "tracing a Python callable requires example_args to supply input shapes and dtypes",
+            )
+        })?;
+        args.iter()
+            .map(|arg| {
+                arg.ensure_not_deleted()?;
+                Ok(fj_trace::ShapedArray::from_value(&arg.inner))
+            })
+            .collect()
+    })
+}
+
+fn resolve_target_with_avals(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    input_avals: impl FnOnce() -> PyResult<Vec<fj_trace::ShapedArray>>,
+) -> PyResult<Jaxpr> {
     if let Ok(py_jaxpr) = target.extract::<PyRef<'_, PyJaxpr>>() {
         return Ok(py_jaxpr.inner.clone());
     }
@@ -4686,16 +4706,7 @@ fn resolve_target_to_jaxpr(
                 "tracing is disabled by active no_tracing(True) scope",
             ));
         }
-        let Some(example_args) = example_args else {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "tracing a Python callable requires example_args to supply input shapes and dtypes",
-            ));
-        };
-        let mut avals = Vec::with_capacity(example_args.len());
-        for arg in example_args {
-            arg.ensure_not_deleted()?;
-            avals.push(fj_trace::ShapedArray::from_value(&arg.inner));
-        }
+        let avals = input_avals()?;
         let mut captured_py_err: Option<PyErr> = None;
         let trace_result = fj_trace::make_jaxpr_fallible(
             |tracers| {
@@ -5464,41 +5475,72 @@ fn print_environment_info(py: Python<'_>, return_string: bool) -> PyResult<Optio
     }
 }
 
-fn vmap(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
-    let rust_args = py_values_to_rust(args);
-    let outputs = fj_api::vmap(jaxpr.inner.clone())
-        .call(rust_args)
-        .map_err(runtime_error)?;
-    check_debug_nans_infs(&outputs)?;
-    Ok(py_values_from_rust(outputs))
+#[derive(FromPyObject)]
+enum PyMapAxes {
+    Uniform(Option<isize>),
+    PerValue(Vec<Option<isize>>),
 }
 
-#[pyfunction(name = "vmap")]
+impl PyMapAxes {
+    fn expand(self, count: usize, name: &str) -> PyResult<Vec<Option<isize>>> {
+        match self {
+            Self::Uniform(axis) => Ok(vec![axis; count]),
+            Self::PerValue(axes) if axes.len() == count => Ok(axes),
+            Self::PerValue(axes) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} has {} entries, expected {count}",
+                axes.len()
+            ))),
+        }
+    }
+}
+
+fn format_map_axes(axes: &[Option<isize>]) -> String {
+    axes.iter()
+        .map(|axis| axis.map_or_else(|| "none".to_owned(), |n| n.to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Map a callable or Jaxpr over selected axes. An integer applies to every
+/// input or output. A tuple or list selects each axis individually, with
+/// None marking an unmapped value. axis_size can supply an otherwise absent batch size.
+#[pyfunction(name = "vmap", signature = (target, args, *, in_axes=PyMapAxes::Uniform(Some(0)), out_axes=PyMapAxes::Uniform(Some(0)), axis_size=None),
+    text_signature = "(target, args, *, in_axes=0, out_axes=0, axis_size=None)")]
 fn py_vmap(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
     args: Vec<PyValue>,
+    in_axes: PyMapAxes,
+    out_axes: PyMapAxes,
+    axis_size: Option<usize>,
 ) -> PyResult<Vec<PyValue>> {
-    if let Ok(py_jaxpr) = target.extract::<PyRef<'_, PyJaxpr>>() {
-        return vmap(&py_jaxpr, args);
-    }
-    if let Ok(name) = target.extract::<String>() {
-        let jaxpr = make_jaxpr(&name)?;
-        return vmap(&jaxpr, args);
-    }
-    let mut unbatched_args = Vec::with_capacity(args.len());
-    for arg in &args {
+    let in_axes = in_axes.expand(args.len(), "in_axes")?;
+    let mut avals = Vec::with_capacity(args.len());
+    for (arg, axis) in args.iter().zip(&in_axes) {
         arg.ensure_not_deleted()?;
-        match &arg.inner {
-            Value::Tensor(tensor) if !tensor.shape.dims.is_empty() => {
-                let slice = tensor.slice_axis0(0).map_err(value_error)?;
-                unbatched_args.push(PyValue::from_value(slice));
-            }
-            _ => unbatched_args.push(arg.clone()),
+        let mut aval = fj_trace::ShapedArray::from_value(&arg.inner);
+        if let Some(axis) = axis {
+            let dim = normalize_axis(*axis, aval.shape.dims.len())?;
+            aval.shape.dims.remove(dim);
         }
+        avals.push(aval);
     }
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&unbatched_args))?;
-    vmap(&PyJaxpr { inner: jaxpr }, args)
+    let jaxpr = resolve_target_with_avals(py, target, || Ok(avals))?;
+    let out_axes = out_axes.expand(jaxpr.outvars.len(), "out_axes")?;
+    let mut mapped = fj_api::vmap(jaxpr);
+    // Leave defaults implicit so the dispatcher's default fast paths still apply.
+    if in_axes.iter().any(|axis| *axis != Some(0)) {
+        mapped = mapped.with_in_axes(&format_map_axes(&in_axes));
+    }
+    if out_axes.iter().any(|axis| *axis != Some(0)) {
+        mapped = mapped.with_out_axes(&format_map_axes(&out_axes));
+    }
+    if let Some(size) = axis_size {
+        mapped = mapped.with_axis_size(size);
+    }
+    let outputs = mapped.call(py_values_to_rust(args)).map_err(runtime_error)?;
+    check_debug_nans_infs(&outputs)?;
+    Ok(py_values_from_rust(outputs))
 }
 
 #[cfg(test)]
@@ -8107,7 +8149,15 @@ mod tests {
             assert!((grads[0].as_f64().unwrap() - 8.0).abs() < 1e-9);
 
             let vec_arg = PyValue::vector_f64(vec![1.0, 2.0, 3.0]).unwrap();
-            let vmap_out = py_vmap(py, &poly_fn, vec![vec_arg.clone()]).unwrap();
+            let vmap_out = py_vmap(
+                py,
+                &poly_fn,
+                vec![vec_arg.clone()],
+                PyMapAxes::Uniform(Some(0)),
+                PyMapAxes::Uniform(Some(0)),
+                None,
+            )
+            .unwrap();
             assert_eq!(vmap_out[0].as_f64_list().unwrap(), vec![4.0, 9.0, 16.0]);
 
             let shape_out = py_eval_shape(py, &poly_fn, vec![x3]).unwrap();

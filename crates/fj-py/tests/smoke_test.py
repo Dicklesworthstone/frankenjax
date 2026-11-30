@@ -1362,6 +1362,37 @@ def test_vmap():
     print("✓ vmap(add_one)([1,2,3]) = [2,3,4]")
 
 
+def test_vmap_axes_and_empty_batches():
+    matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+    bias = fj.Array.vector_f64([10, 20])
+
+    def add_column(column, shared):
+        return column + shared, shared
+
+    values, shared = fj.vmap(
+        add_column, [matrix, bias], in_axes=(-1, None), out_axes=(1, None)
+    )
+    assert values.shape == (2, 3)
+    assert values.as_f64_list() == [11, 12, 13, 24, 25, 26]
+    assert shared.as_f64_list() == [10, 20]
+
+    empty = fj.Array.vector_f64([]).reshape(2, 0)
+    (totals,) = fj.vmap(lambda col: col.sum(), [empty], in_axes=1)
+    assert totals.shape == (0,)
+    assert totals.dtype == "F64"
+
+    (replicated,) = fj.vmap("square", [bias], in_axes=None, axis_size=3)
+    assert replicated.shape == (3, 2)
+    assert replicated.as_f64_list() == [100, 400] * 3
+
+    try:
+        fj.vmap(add_column, [matrix, bias], in_axes=(0,))
+    except ValueError as exc:
+        assert "in_axes" in str(exc)
+    else:
+        raise AssertionError("per-input axes must match argument arity")
+
+
 def test_pmap_fails_closed():
     """Test pmap reports the V1 multi-device unsupported contract."""
     jaxpr = fj.make_jaxpr_add_one()
@@ -1455,6 +1486,7 @@ if __name__ == "__main__":
     test_local_context_helpers()
     test_callable_tensor_captures()
     test_vmap()
+    test_vmap_axes_and_empty_batches()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()
     test_checkpoint()
