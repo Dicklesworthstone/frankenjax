@@ -1013,7 +1013,10 @@ fn api_symbolic_vjp_compiles_all_cond_outputs_and_reuses_cotangents() {
             .expect("compiled symbolic VJP");
         for result in [&eager, &actual] {
             let derivative = result[0].as_f64_scalar().expect("scalar derivative");
-            assert!((derivative - expected).abs() < 1e-10, "{derivative} != {expected}");
+            assert!(
+                (derivative - expected).abs() < 1e-10,
+                "{derivative} != {expected}"
+            );
         }
     }
 }
@@ -1039,11 +1042,20 @@ fn api_nonfirst_cond_output_survives_grad_hvp_and_vmap_composition() {
     }
     let second_derivatives = compose(
         loss,
-        vec![Transform::Jit, Transform::Vmap, Transform::Grad, Transform::Grad],
+        vec![
+            Transform::Jit,
+            Transform::Vmap,
+            Transform::Grad,
+            Transform::Grad,
+        ],
     )
     .call(vec![Value::vector_f64(&[-2.0, 0.5, 3.0]).unwrap()])
     .expect("jit(vmap(grad(grad(nonfirst-output cond))))");
-    let values = second_derivatives[0].as_tensor().unwrap().to_f64_vec().unwrap();
+    let values = second_derivatives[0]
+        .as_tensor()
+        .unwrap()
+        .to_f64_vec()
+        .unwrap();
     assert_eq!(values, vec![2.0, 3.0, 18.0]);
 }
 
@@ -1086,4 +1098,289 @@ fn api_symbolic_cond_pullback_applies_vector_cotangents_inside_branch() {
             assert!((value - expected).abs() < 1e-10, "{value} != {expected}");
         }
     }
+}
+
+#[test]
+fn vmap_axis_contract_explicit_size_broadcasts_unmapped_inputs() {
+    let result = vmap(build_program(ProgramSpec::Add2))
+        .with_in_axes("none")
+        .with_axis_size(3)
+        .call_with_evidence(vec![
+            Value::scalar_i64(2),
+            Value::vector_i64(&[10, 20]).unwrap(),
+        ])
+        .expect("explicit size permits entirely unmapped inputs");
+    let tensor = result.outputs[0].as_tensor().unwrap();
+    assert_eq!(tensor.shape.dims, [3, 2]);
+    let values: Vec<_> = tensor
+        .elements
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert_eq!(values, [12, 22, 12, 22, 12, 22]);
+    result.composition_proof.verify().unwrap();
+    assert!(matches!(
+        &result.composition_proof.steps[0].witness,
+        fj_core::TransformRewriteWitness::Vmap(w)
+            if w.axis_size == 3 && w.in_axes == [None, None]
+    ));
+}
+
+#[test]
+fn vmap_axis_contract_nullary_function_and_size_validation() {
+    let constant = Jaxpr::new(
+        vec![],
+        vec![],
+        vec![VarId(0)],
+        vec![Equation {
+            primitive: Primitive::Copy,
+            inputs: smallvec![Atom::Lit(fj_core::Literal::I64(7))],
+            outputs: smallvec![VarId(0)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    assert_eq!(
+        vmap(constant.clone())
+            .with_axis_size(4)
+            .call(vec![])
+            .unwrap(),
+        vec![Value::vector_i64(&[7, 7, 7, 7]).unwrap()],
+    );
+    assert_eq!(
+        vmap(constant.clone())
+            .with_axis_size(0)
+            .call(vec![])
+            .unwrap(),
+        vec![Value::vector_i64(&[]).unwrap()],
+    );
+    assert!(
+        vmap(constant)
+            .call(vec![])
+            .unwrap_err()
+            .to_string()
+            .contains("axis_size")
+    );
+    let error = vmap(build_program(ProgramSpec::Square))
+        .with_axis_size(3)
+        .call(vec![Value::vector_i64(&[1, 2]).unwrap()])
+        .unwrap_err();
+    assert!(error.to_string().contains("expected 3, got 2"));
+    let error = vmap(build_program(ProgramSpec::Square))
+        .with_compile_option("vmap_axis_size", "-1")
+        .call(vec![Value::vector_i64(&[1, 2]).unwrap()])
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid vmap_axis_size"));
+    let error = vmap(build_program(ProgramSpec::Square))
+        .with_in_axes("none")
+        .call(vec![Value::scalar_i64(2)])
+        .unwrap_err();
+    assert!(error.to_string().contains("axis_size"));
+}
+
+#[test]
+fn vmap_axis_contract_mixed_outputs_preserve_batch_metadata() {
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2), VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Square,
+            inputs: smallvec![Atom::Var(VarId(0))],
+            outputs: smallvec![VarId(2)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let matrix = Value::Tensor(
+        TensorValue::new(
+            DType::I64,
+            Shape { dims: vec![2, 3] },
+            (1..=6).map(fj_core::Literal::I64).collect(),
+        )
+        .unwrap(),
+    );
+    let shared = Value::vector_i64(&[7, 8, 9]).unwrap();
+    let result = vmap(jaxpr)
+        .with_in_axes("0,none")
+        .with_out_axes("-1,none")
+        .compose_jit()
+        .call(vec![matrix, shared.clone()])
+        .unwrap();
+    assert_eq!(result[1], shared);
+    let mapped = result[0].as_tensor().unwrap();
+    assert_eq!(mapped.shape.dims, [3, 2]);
+    let values: Vec<_> = mapped
+        .elements
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert_eq!(values, [1, 16, 4, 25, 9, 36]);
+}
+
+#[test]
+fn vmap_axis_contract_none_rejects_equal_mapped_values() {
+    for transforms in [vec![Transform::Vmap], vec![Transform::Vmap, Transform::Jit]] {
+        let err = compose(build_program(ProgramSpec::Square), transforms)
+            .with_vmap_out_axes("none")
+            .call(vec![Value::vector_i64(&[4, 4, 4]).unwrap()])
+            .expect_err("value equality cannot remove a mapped axis");
+        assert!(err.to_string().contains("unbatched output"));
+    }
+}
+
+#[test]
+fn vmap_axis_contract_empty_batch_shapes_dtypes_and_proof() {
+    let transpose = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Transpose,
+            inputs: smallvec![Atom::Var(VarId(0))],
+            outputs: smallvec![VarId(1)],
+            params: [("permutation".to_owned(), "1,0".to_owned())]
+                .into_iter()
+                .collect(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let input = Value::Tensor(
+        TensorValue::new(
+            DType::F32,
+            Shape {
+                dims: vec![0, 2, 3],
+            },
+            vec![],
+        )
+        .unwrap(),
+    );
+    let response = vmap(transpose)
+        .with_out_axes("1")
+        .call_with_evidence(vec![input])
+        .expect("empty batch is abstractly evaluated");
+    let output = response.outputs[0].as_tensor().unwrap();
+    assert_eq!(output.shape.dims, [3, 0, 2]);
+    assert_eq!(output.dtype, DType::F32);
+    assert!(output.elements.is_empty());
+    response.composition_proof.verify().unwrap();
+    assert!(matches!(
+        &response.composition_proof.steps[0].witness,
+        fj_core::TransformRewriteWitness::Vmap(w)
+            if w.axis_size == 0 && w.in_axes == [Some(0)] && w.out_axes == [Some(1)]
+    ));
+    let step = &response.composition_proof.steps[0];
+    assert_eq!(step.input_avals[0].shape.dims, [0, 2, 3]);
+    assert_eq!(step.output_avals[0].shape.dims, [3, 0, 2]);
+    assert_eq!(step.input_avals[0].dtype, DType::F32);
+    assert_eq!(step.output_avals[0].dtype, DType::F32);
+}
+
+#[test]
+fn vmap_axis_contract_empty_batch_does_not_evaluate_dummy_slice() {
+    let division = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Div,
+            inputs: smallvec![Atom::Var(VarId(0)), Atom::Lit(fj_core::Literal::I64(0))],
+            outputs: smallvec![VarId(1)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let response = vmap(division)
+        .compose_jit()
+        .call(vec![Value::vector_i64(&[]).unwrap()])
+        .expect("no mapped integer division is executed for an empty batch");
+    assert!(response[0].as_tensor().unwrap().elements.is_empty());
+    assert_eq!(response[0].as_tensor().unwrap().shape.dims, [0]);
+}
+
+#[test]
+fn vmap_axis_contract_empty_gradient_and_unmapped_output() {
+    let empty = Value::Tensor(TensorValue::new(DType::F32, Shape::vector(0), vec![]).unwrap());
+    let result = vmap(build_program(ProgramSpec::Square))
+        .compose_grad()
+        .call(vec![empty.clone()])
+        .expect("symbolic gradients support empty batches");
+    assert_eq!(result[0].dtype(), DType::F32);
+    assert_eq!(result[0].as_tensor().unwrap().shape.dims, [0]);
+
+    let identity = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(0), VarId(1)],
+        vec![],
+    );
+    let shared = Value::vector_i64(&[8, 9]).unwrap();
+    let result = vmap(identity)
+        .with_in_axes("0,none")
+        .with_out_axes("0,none")
+        .call(vec![empty.clone(), shared.clone()])
+        .unwrap();
+    assert_eq!(result[1], shared);
+    assert!(result[0].as_tensor().unwrap().elements.is_empty());
+
+    let constant = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(0), VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Add,
+            inputs: smallvec![
+                Atom::Lit(fj_core::Literal::I64(3)),
+                Atom::Lit(fj_core::Literal::I64(4))
+            ],
+            outputs: smallvec![VarId(1)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let result = vmap(constant)
+        .with_out_axes("0,none")
+        .call(vec![empty])
+        .unwrap();
+    assert!(result[0].as_tensor().unwrap().elements.is_empty());
+    assert_eq!(
+        result[1],
+        Value::scalar_i64(7),
+        "unmapped computation retains its actual value"
+    );
+}
+
+#[test]
+fn vmap_axis_contract_nested_sizes_are_scoped() {
+    let mapped = vmap(build_program(ProgramSpec::Square))
+        .with_in_axes("none")
+        .with_axis_size(2)
+        .compose_vmap();
+    let response = mapped
+        .call_with_evidence(vec![Value::vector_i64(&[1, 2, 3]).unwrap()])
+        .unwrap();
+    assert_eq!(response.outputs[0].as_tensor().unwrap().shape.dims, [2, 3]);
+    let sizes: Vec<_> = response
+        .composition_proof
+        .steps
+        .iter()
+        .filter_map(|step| match &step.witness {
+            fj_core::TransformRewriteWitness::Vmap(w) => Some(w.axis_size),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [3, 2], "proof records each vmap's actual axis size");
+    response.composition_proof.verify().unwrap();
+
+    let result = mapped
+        .with_vmap_axis_size(5)
+        .with_vmap_out_axes("none")
+        .call(vec![Value::vector_i64(&[1, 2, 3]).unwrap()])
+        .unwrap();
+    assert_eq!(result, vec![Value::vector_i64(&[1, 4, 9]).unwrap()]);
 }

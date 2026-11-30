@@ -1944,6 +1944,14 @@ impl VmapWrapped {
         self
     }
 
+    /// Set the mapped axis length explicitly, including zero. This is required
+    /// when all in_axes are None or the mapped function has no arguments.
+    /// Any mapped input axis must still have exactly this length.
+    #[must_use]
+    pub fn with_axis_size(self, axis_size: usize) -> Self {
+        self.with_compile_option("vmap_axis_size", &axis_size.to_string())
+    }
+
     /// Configure the floating-point contraction / SIMD [`PrecisionPolicy`] for this vmap wrapper.
     #[must_use]
     pub fn with_precision_policy(mut self, policy: PrecisionPolicy) -> Self {
@@ -2142,6 +2150,13 @@ impl ComposedTransform {
     #[must_use]
     pub fn with_vmap_out_axes(self, out_axes: &str) -> Self {
         self.with_compile_option("vmap_out_axes", out_axes)
+    }
+
+    /// Set the axis length for the first vmap in this transform stack.
+    /// Inner vmaps infer their own lengths from their mapped inputs.
+    #[must_use]
+    pub fn with_vmap_axis_size(self, axis_size: usize) -> Self {
+        self.with_compile_option("vmap_axis_size", &axis_size.to_string())
     }
 
     /// Differentiate with respect to the specified 0-based input argument indices.

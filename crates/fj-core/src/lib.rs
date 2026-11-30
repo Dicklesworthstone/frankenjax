@@ -6900,13 +6900,9 @@ fn verify_step_abstract_signature(
             Ok(())
         }
         (Transform::Vmap, TransformRewriteWitness::Vmap(witness)) => {
-            if witness.axis_size == 0 {
-                return Err(TransformCompositionError::InvalidStepSignature {
-                    step_index,
-                    transform: Transform::Vmap,
-                    detail: "vmap axis_size must be > 0".to_owned(),
-                });
-            }
+            // Zero is a valid mapped dimension. The same shape/axis checks
+            // below apply to empty and nonempty batches; an absent dimension
+            // is still rejected by strip_aval_axis.
             if witness.in_axes.len() != step.input_avals.len()
                 || step.input_avals.len() != target_in_avals.len()
             {
@@ -8372,6 +8368,36 @@ mod tests {
         assert!(matches!(
             tampered_proof.verify(),
             Err(TransformCompositionError::MerkleCommitmentMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn ttl_vmap_empty_batch_keeps_shape_validation() {
+        let mut ttl = TraceTransformLedger::new(build_program(ProgramSpec::Square));
+        ttl.push_transform(Transform::Vmap, "vmap-empty");
+        let mut steps = ttl.materialize_default_steps();
+        let super::TransformRewriteWitness::Vmap(witness) = &mut steps[0].witness else {
+            panic!("expected vmap witness");
+        };
+        witness.axis_size = 0;
+        steps[0].input_avals[0].shape = Shape::vector(0);
+        steps[0].output_avals[0].shape = Shape::vector(0);
+        let proof = verify_transform_composition(&ttl.clone().with_steps(steps.clone()))
+            .expect("empty mapped dimensions are valid");
+        proof
+            .verify()
+            .expect("empty batch proof verifies independently");
+
+        steps[0].input_avals[0].shape = Shape::vector(1);
+        assert!(matches!(
+            verify_transform_composition(&ttl.clone().with_steps(steps.clone())),
+            Err(super::TransformCompositionError::InvalidStepSignature { .. })
+        ));
+        steps[0].input_avals[0].shape = Shape::vector(0);
+        steps[0].output_avals[0].shape = Shape::scalar();
+        assert!(matches!(
+            verify_transform_composition(&ttl.with_steps(steps)),
+            Err(super::TransformCompositionError::InvalidStepSignature { .. })
         ));
     }
 

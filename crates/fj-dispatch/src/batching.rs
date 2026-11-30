@@ -130,8 +130,10 @@ pub fn move_batch_dim_to_front(value: &Value, batch_dim: usize) -> Result<Value,
 }
 
 /// Move the batch dimension from position 0 to `target_dim`.
-#[allow(dead_code)]
-fn move_batch_dim_from_front(value: &Value, target_dim: usize) -> Result<Value, BatchError> {
+pub(crate) fn move_batch_dim_from_front(
+    value: &Value,
+    target_dim: usize,
+) -> Result<Value, BatchError> {
     if target_dim == 0 {
         return Ok(value.clone());
     }
@@ -8708,7 +8710,7 @@ pub fn batch_eval_jaxpr_with_consts(
     // This avoids HashMap overhead for simple operations like vmap(add_one).
     if jaxpr.equations.len() == 1 && jaxpr.constvars.is_empty() {
         let eqn = &jaxpr.equations[0];
-        if eqn.sub_jaxprs.is_empty() {
+        if eqn.sub_jaxprs.is_empty() && jaxpr.outvars.iter().all(|var| eqn.outputs.contains(var)) {
             // Resolve inputs directly from args array
             let inputs: Result<Vec<BatchTracer>, BatchError> = eqn
                 .inputs

@@ -354,6 +354,21 @@ fn parse_vmap_out_axes(
     }
 }
 
+/// An explicit size also permits nullary functions and entirely unmapped inputs.
+/// Shape dimensions use u32, so reject larger sizes before any allocation.
+fn parse_vmap_axis_size(opts: &BTreeMap<String, String>) -> Result<Option<usize>, DispatchError> {
+    opts.get("vmap_axis_size")
+        .map(|raw| {
+            raw.trim()
+                .parse::<u32>()
+                .map(|size| size as usize)
+                .map_err(|_| {
+                    TransformExecutionError::InvalidVmapAxisSize { value: raw.clone() }.into()
+                })
+        })
+        .transpose()
+}
+
 fn parse_pmap_devices(opts: &BTreeMap<String, String>) -> Result<Option<usize>, DispatchError> {
     let Some(raw) = opts.get("pmap_devices") else {
         return Ok(None);
@@ -552,7 +567,12 @@ fn compile_options_with_static_args(
 
 fn compile_options_for_transform_tail(opts: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     opts.iter()
-        .filter(|(key, _)| key.as_str() != "vmap_in_axes" && key.as_str() != "vmap_out_axes")
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "vmap_in_axes" | "vmap_out_axes" | "vmap_axis_size"
+            )
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -1061,6 +1081,8 @@ pub enum TransformExecutionError {
     VmapAxesOutOfBounds { axis: i32, ndim: usize },
     VmapAxesCountMismatch { expected: usize, actual: usize },
     InvalidVmapAxisSpec { option: &'static str, value: String },
+    InvalidVmapAxisSize { value: String },
+    VmapAxisSizeRequired,
     VmapUnmappedOutputMismatch,
     FiniteDiffGradFallbackDisabled { tail: String },
     EmptyVmapOutput,
@@ -1118,10 +1140,20 @@ impl std::fmt::Display for TransformExecutionError {
                     "invalid {option} axis spec {value:?}; expected an integer or \"none\""
                 )
             }
+            Self::InvalidVmapAxisSize { value } => {
+                write!(
+                    f,
+                    "invalid vmap_axis_size {value:?}; expected an integer from 0 to {}",
+                    u32::MAX
+                )
+            }
+            Self::VmapAxisSizeRequired => {
+                write!(f, "vmap requires axis_size or at least one mapped input")
+            }
             Self::VmapUnmappedOutputMismatch => {
                 write!(
                     f,
-                    "vmap out_axes=none requires the output to be identical across mapped elements"
+                    "vmap out_axes=none requires an unbatched output; identical mapped values still carry a batch axis"
                 )
             }
             Self::FiniteDiffGradFallbackDisabled { tail } => {
@@ -1760,6 +1792,18 @@ fn build_lowered_composition_proof(
     let n = request.transform_stack.len();
     let outer_in_avals: Vec<AbstractValue> = request.args.iter().map(value_to_aval).collect();
     let outer_out_avals: Vec<AbstractValue> = outputs.iter().map(value_to_aval).collect();
+    let first_vmap = request
+        .transform_stack
+        .iter()
+        .position(|t| *t == Transform::Vmap);
+    let inner_vmap_options = compile_options_for_transform_tail(&request.compile_options);
+    let vmap_options_at = |stack_idx| {
+        if first_vmap == Some(stack_idx) {
+            &request.compile_options
+        } else {
+            &inner_vmap_options
+        }
+    };
 
     if n == 0 {
         return verify_transform_composition_steps(
@@ -1780,11 +1824,13 @@ fn build_lowered_composition_proof(
     for (stack_idx, &transform) in request.transform_stack.iter().enumerate() {
         if transform == Transform::Vmap {
             let specs =
-                parse_vmap_in_axes(&request.compile_options, current_peeled_in.len()).ok()?;
+                parse_vmap_in_axes(vmap_options_at(stack_idx), current_peeled_in.len()).ok()?;
             if specs.len() != current_peeled_in.len() {
                 return None;
             }
-            let mut axis_size_opt: Option<u32> = None;
+            let mut axis_size_opt = parse_vmap_axis_size(vmap_options_at(stack_idx))
+                .ok()?
+                .map(|size| size as u32);
             let mut next_peeled = Vec::with_capacity(current_peeled_in.len());
             let mut resolved_axes = Vec::with_capacity(current_peeled_in.len());
             for (aval, spec) in current_peeled_in.iter().zip(specs.iter()) {
@@ -1800,9 +1846,6 @@ fn build_lowered_composition_proof(
                             return None;
                         }
                         let dim = aval.shape.dims[ax];
-                        if dim == 0 {
-                            return None;
-                        }
                         if let Some(expected) = axis_size_opt {
                             if expected != dim {
                                 return None;
@@ -1887,7 +1930,8 @@ fn build_lowered_composition_proof(
             if transform == Transform::Vmap {
                 let (axis_size, _) = vmap_meta[stack_idx].as_ref()?;
                 let out_specs =
-                    parse_vmap_out_axes(&request.compile_options, current_peeled_out.len()).ok()?;
+                    parse_vmap_out_axes(vmap_options_at(stack_idx), current_peeled_out.len())
+                        .ok()?;
                 if out_specs.len() != current_peeled_out.len() {
                     return None;
                 }
@@ -2107,7 +2151,8 @@ fn build_lowered_composition_proof(
                     })
                     .collect();
                 let out_specs =
-                    parse_vmap_out_axes(&request.compile_options, current_out_avals.len()).ok()?;
+                    parse_vmap_out_axes(vmap_options_at(stack_idx), current_out_avals.len())
+                        .ok()?;
                 if out_specs.len() != current_out_avals.len() {
                     return None;
                 }
@@ -3205,13 +3250,6 @@ fn execute_vmap(
     device: DeviceId,
     compile_options: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, DispatchError> {
-    if args.is_empty() {
-        return Err(TransformExecutionError::EmptyArgumentList {
-            transform: Transform::Vmap,
-        }
-        .into());
-    }
-
     // Parse in_axes from compile_options
     let in_axes = parse_vmap_in_axes(compile_options, args.len())?;
 
@@ -3225,7 +3263,7 @@ fn execute_vmap(
     }
 
     // Determine batch size from the first batched argument
-    let mut batch_size: Option<usize> = None;
+    let mut batch_size = parse_vmap_axis_size(compile_options)?;
     for (arg, axis_spec) in args.iter().zip(in_axes.iter()) {
         if let AxisSpec::Batched(axis) = axis_spec {
             match arg {
@@ -3265,10 +3303,7 @@ fn execute_vmap(
         }
     }
 
-    let lead_len = batch_size.ok_or(TransformExecutionError::EmptyVmapOutput)?;
-    if lead_len == 0 {
-        return Err(TransformExecutionError::EmptyVmapOutput.into());
-    }
+    let lead_len = batch_size.ok_or(TransformExecutionError::VmapAxisSizeRequired)?;
 
     // Use BatchTrace interpreter when no tail transforms exist. Axis-0 remains
     // the broad default path; non-zero axes are currently limited to effect-free
@@ -3284,22 +3319,23 @@ fn execute_vmap(
     } else {
         None
     };
-    let out_axes_none_batch_independent = match out_axes.as_deref() {
-        None => false,
-        Some(specs) => can_use_out_axes_none_batch_trace(root_jaxpr, &in_axes, specs)?,
-    };
-
-    if matches!(tail, [Transform::Jit]) && out_axes_none_batch_independent {
-        let mapped_args = map_vmap_args_at_index(args, &in_axes, 0)?;
-        let tail_compile_options = compile_options_for_transform_tail(compile_options);
-        return execute_with_transforms(
-            root_jaxpr,
-            tail,
-            &mapped_args,
-            backend,
-            device,
-            &tail_compile_options,
-        );
+    // A JIT marker does not change a batching rule's semantics. Keep output
+    // batch metadata through the whole rule so mixed numeric/None out_axes
+    // never fall back to comparing coincidentally equal values.
+    let jit_only_tail = tail.iter().all(|transform| *transform == Transform::Jit);
+    if lead_len == 0 && jit_only_tail {
+        return execute_empty_vmap(root_jaxpr, args, &in_axes, out_axes.as_deref());
+    }
+    if lead_len > 0 && in_axes.iter().all(|axis| *axis == AxisSpec::NotBatched) {
+        let tail_options = compile_options_for_transform_tail(compile_options);
+        let values =
+            execute_with_transforms(root_jaxpr, tail, args, backend, device, &tail_options)?;
+        let specs = parse_vmap_out_axes(compile_options, values.len())?;
+        let results = values
+            .into_iter()
+            .map(batching::BatchTracer::unbatched)
+            .collect();
+        return finish_vmap_batch_results(results, lead_len, Some(&specs));
     }
 
     if tail.is_empty()
@@ -3310,13 +3346,8 @@ fn execute_vmap(
         return Ok(outputs);
     }
 
-    let can_use_batch_trace_out_axes =
-        out_axes.is_none() || (tail.is_empty() && out_axes_none_batch_independent);
-    if tail.is_empty()
-        && can_use_batch_trace_out_axes
-        && (all_axis_zero || can_use_nonzero_axis_batch_trace(root_jaxpr))
-    {
-        return execute_vmap_batch_trace(root_jaxpr, args, &in_axes, lead_len, out_axes.is_some());
+    if jit_only_tail && (all_axis_zero || can_use_nonzero_axis_batch_trace(root_jaxpr)) {
+        return execute_vmap_batch_trace(root_jaxpr, args, &in_axes, lead_len, out_axes.as_deref());
     }
 
     let grad_only_tail = !tail.is_empty()
@@ -3341,7 +3372,6 @@ fn execute_vmap(
         };
         if (grad_count == 1 || allows_finite_diff_grad_fallback(compile_options))
             && custom_vjp_rule_key(compile_options).is_none()
-            && out_axes.is_none()
             && vmap_per_slice_output_guaranteed_scalar(root_jaxpr, args, &in_axes)
             && let Some(lowered) = try_lower_symbolic_grad_chain(
                 root_jaxpr,
@@ -3352,11 +3382,31 @@ fn execute_vmap(
                 false,
                 grad_input_avals(args, Some(in_axes.as_slice())).as_deref(),
             )
-            && (all_axis_zero || can_use_nonzero_axis_batch_trace(&lowered))
-            && let Ok(outputs) = execute_vmap_batch_trace(&lowered, args, &in_axes, lead_len, false)
         {
-            return Ok(outputs);
+            let lowered_out_axes = parse_vmap_out_axes(compile_options, lowered.outvars.len())?;
+            if lead_len == 0 {
+                return execute_empty_vmap(&lowered, args, &in_axes, Some(&lowered_out_axes));
+            }
+            if (all_axis_zero || can_use_nonzero_axis_batch_trace(&lowered))
+                && let Ok(outputs) = execute_vmap_batch_trace(
+                    &lowered,
+                    args,
+                    &in_axes,
+                    lead_len,
+                    Some(&lowered_out_axes),
+                )
+            {
+                return Ok(outputs);
+            }
         }
+    }
+
+    if lead_len == 0 {
+        return Err(TransformExecutionError::TensorBuild(format!(
+            "empty vmap cannot abstractly lower transform tail [{}]",
+            transform_tail_summary(tail),
+        ))
+        .into());
     }
 
     // Fall back to loop-and-stack for non-trivial axes or composed transforms
@@ -3482,16 +3532,16 @@ fn can_use_out_axes_none_batch_trace(
         }
         .into());
     }
-    if !out_axes
-        .iter()
-        .all(|spec| matches!(spec, AxisSpec::NotBatched))
-    {
-        return Ok(false);
-    }
-    Ok(jaxpr_outputs_are_batch_independent(root_jaxpr, in_axes))
+    Ok(jaxpr_outputs_are_batch_independent(
+        root_jaxpr, in_axes, out_axes,
+    ))
 }
 
-fn jaxpr_outputs_are_batch_independent(root_jaxpr: &Jaxpr, in_axes: &[AxisSpec]) -> bool {
+fn jaxpr_outputs_are_batch_independent(
+    root_jaxpr: &Jaxpr,
+    in_axes: &[AxisSpec],
+    out_axes: &[AxisSpec],
+) -> bool {
     if !root_jaxpr.effects.is_empty() {
         return false;
     }
@@ -3505,10 +3555,7 @@ fn jaxpr_outputs_are_batch_independent(root_jaxpr: &Jaxpr, in_axes: &[AxisSpec])
     }
 
     for equation in &root_jaxpr.equations {
-        if !equation.effects.is_empty()
-            || !equation.sub_jaxprs.is_empty()
-            || !is_elementwise_batch_trace_primitive(equation.primitive)
-        {
+        if !equation.effects.is_empty() || !equation.sub_jaxprs.is_empty() {
             return false;
         }
         let output_is_batched = equation.inputs.iter().any(|atom| match atom {
@@ -3520,10 +3567,9 @@ fn jaxpr_outputs_are_batch_independent(root_jaxpr: &Jaxpr, in_axes: &[AxisSpec])
         }
     }
 
-    root_jaxpr
-        .outvars
-        .iter()
-        .all(|var| !*batched_vars.get(var).unwrap_or(&true))
+    root_jaxpr.outvars.iter().zip(out_axes).all(|(var, axis)| {
+        !matches!(axis, AxisSpec::NotBatched) || !*batched_vars.get(var).unwrap_or(&true)
+    })
 }
 
 fn can_use_nonzero_axis_batch_trace(root_jaxpr: &Jaxpr) -> bool {
@@ -3646,7 +3692,7 @@ fn execute_vmap_batch_trace(
     args: &[Value],
     in_axes: &[AxisSpec],
     lead_len: usize,
-    out_axes_none: bool,
+    out_axes: Option<&[AxisSpec]>,
 ) -> Result<Vec<Value>, DispatchError> {
     use batching::{BatchTracer, batch_eval_jaxpr};
 
@@ -3672,40 +3718,192 @@ fn execute_vmap_batch_trace(
     let results = batch_eval_jaxpr(root_jaxpr, &batch_inputs)
         .map_err(|e| TransformExecutionError::TensorBuild(format!("BatchTrace error: {e}")))?;
 
-    if out_axes_none {
-        let mut outputs = Vec::with_capacity(results.len());
-        for tracer in results {
+    finish_vmap_batch_results(results, lead_len, out_axes)
+}
+
+fn finish_vmap_batch_results(
+    results: Vec<batching::BatchTracer>,
+    lead_len: usize,
+    out_axes: Option<&[AxisSpec]>,
+) -> Result<Vec<Value>, DispatchError> {
+    if let Some(specs) = out_axes
+        && specs.len() != results.len()
+    {
+        return Err(TransformExecutionError::VmapAxesCountMismatch {
+            expected: results.len(),
+            actual: specs.len(),
+        }
+        .into());
+    }
+
+    // Resolve each output separately. Unbatched outputs with numeric out_axes
+    // are broadcast, while out_axes=None must preserve an absent batch axis.
+    let mut outputs = Vec::with_capacity(results.len());
+    for (index, tracer) in results.into_iter().enumerate() {
+        let spec = out_axes.map_or(AxisSpec::Batched(0), |specs| specs[index]);
+        let AxisSpec::Batched(axis) = spec else {
             if tracer.batch_dim.is_some() {
                 return Err(TransformExecutionError::VmapUnmappedOutputMismatch.into());
             }
             outputs.push(tracer.value);
-        }
-        return Ok(outputs);
-    }
-
-    // Extract output values, ensuring batch dim is at position 0
-    let mut outputs = Vec::with_capacity(results.len());
-    for tracer in results {
-        match tracer.batch_dim {
-            Some(0) => outputs.push(tracer.value),
-            Some(bd) => {
-                // Move batch dim to front for consistent output
-                let moved = batching::move_batch_dim_to_front(&tracer.value, bd)
-                    .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
-                outputs.push(moved);
-            }
-            None => {
-                // Unbatched output — broadcast it across the mapped batch axis.
-                // This happens when the function output doesn't depend on the input.
-                let broadcast = TensorValue::repeat_axis0(&tracer.value, lead_len)
-                    .map(Value::Tensor)
-                    .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
-                outputs.push(broadcast);
-            }
-        }
+            continue;
+        };
+        let output_rank = tracer.rank() + usize::from(tracer.batch_dim.is_none());
+        let target = spec
+            .resolve(output_rank)
+            .filter(|&axis| axis < output_rank)
+            .ok_or(TransformExecutionError::VmapAxesOutOfBounds {
+                axis,
+                ndim: output_rank,
+            })?;
+        let front = if let Some(batch_dim) = tracer.batch_dim {
+            batching::move_batch_dim_to_front(&tracer.value, batch_dim)
+                .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
+        } else {
+            TensorValue::repeat_axis0(&tracer.value, lead_len)
+                .map(Value::Tensor)
+                .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
+        };
+        let placed = batching::move_batch_dim_from_front(&front, target)
+            .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+        outputs.push(placed);
     }
 
     Ok(outputs)
+}
+
+/// Infer an empty mapped result without fabricating a slice or invoking any
+/// mapped kernel. The value slot is used only for genuinely unbatched outputs
+/// requested with out_axes=None; all ordinary empty outputs are shape-only.
+fn execute_empty_vmap(
+    jaxpr: &Jaxpr,
+    args: &[Value],
+    in_axes: &[AxisSpec],
+    out_axes: Option<&[AxisSpec]>,
+) -> Result<Vec<Value>, DispatchError> {
+    let error = |detail: String| TransformExecutionError::TensorBuild(detail);
+    if jaxpr.invars.len() != args.len() || !jaxpr.constvars.is_empty() {
+        return Err(
+            error("empty vmap requires a closed Jaxpr with matching inputs".to_owned()).into(),
+        );
+    }
+    if let Some(specs) = out_axes
+        && specs.len() != jaxpr.outvars.len()
+    {
+        return Err(TransformExecutionError::VmapAxesCountMismatch {
+            expected: jaxpr.outvars.len(),
+            actual: specs.len(),
+        }
+        .into());
+    }
+    if !jaxpr.effects.is_empty() || jaxpr.equations.iter().any(|eqn| !eqn.effects.is_empty()) {
+        return Err(error("empty vmap does not execute effectful bodies".to_owned()).into());
+    }
+    let need_unbatched_values = out_axes.is_some_and(|specs| specs.contains(&AxisSpec::NotBatched));
+    let mut env: BTreeMap<VarId, (fj_trace::ShapedArray, bool, Option<Value>)> = BTreeMap::new();
+    for ((var, arg), axis) in jaxpr.invars.iter().zip(args).zip(in_axes) {
+        let aval = per_slice_aval(arg, axis)
+            .ok_or_else(|| error("empty vmap input axis is out of bounds".to_owned()))?;
+        let batched = matches!(axis, AxisSpec::Batched(_));
+        env.insert(*var, (aval, batched, (!batched).then(|| arg.clone())));
+    }
+    for eqn in &jaxpr.equations {
+        if !eqn.sub_jaxprs.is_empty() {
+            return Err(error(format!(
+                "empty vmap cannot infer {} with sub-Jaxprs without executing its body",
+                eqn.primitive.as_str(),
+            ))
+            .into());
+        }
+        let inputs = eqn
+            .inputs
+            .iter()
+            .map(|atom| match atom {
+                Atom::Var(var) => env.get(var).cloned().ok_or_else(|| {
+                    error(format!(
+                        "empty vmap references undefined variable v{}",
+                        var.0
+                    ))
+                }),
+                Atom::Lit(lit) => {
+                    let value = Value::Scalar(*lit);
+                    Ok((
+                        fj_trace::ShapedArray::from_value(&value),
+                        false,
+                        Some(value),
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input_avals: Vec<_> = inputs.iter().map(|(aval, _, _)| aval.clone()).collect();
+        let output_avals = fj_trace::infer_output_avals(eqn.primitive, &input_avals, &eqn.params)
+            .map_err(|err| error(format!("empty vmap shape inference: {err}")))?;
+        if output_avals.len() != eqn.outputs.len() {
+            return Err(error(format!(
+                "empty vmap {} inferred {} outputs for {} bindings",
+                eqn.primitive.as_str(),
+                output_avals.len(),
+                eqn.outputs.len(),
+            ))
+            .into());
+        }
+        let batched = inputs.iter().any(|(_, batched, _)| *batched);
+        let output_values = if need_unbatched_values && !batched {
+            let input_values = inputs
+                .iter()
+                .map(|(_, _, value)| value.clone())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    error("empty vmap cannot materialize an unbatched output".to_owned())
+                })?;
+            let values = fj_lax::eval_primitive_multi(eqn.primitive, &input_values, &eqn.params)
+                .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?;
+            if values.len() != output_avals.len() {
+                return Err(error("empty vmap unbatched output arity mismatch".to_owned()).into());
+            }
+            Some(values)
+        } else {
+            None
+        };
+        for (index, (var, aval)) in eqn.outputs.iter().zip(output_avals).enumerate() {
+            let value = output_values.as_ref().map(|values| values[index].clone());
+            env.insert(*var, (aval, batched, value));
+        }
+    }
+
+    jaxpr
+        .outvars
+        .iter()
+        .enumerate()
+        .map(|(index, var)| {
+            let (aval, batched, value) = env
+                .get(var)
+                .ok_or_else(|| error(format!("empty vmap output v{} is undefined", var.0)))?;
+            let spec = out_axes.map_or(AxisSpec::Batched(0), |specs| specs[index]);
+            match spec {
+                AxisSpec::NotBatched => {
+                    if *batched {
+                        return Err(TransformExecutionError::VmapUnmappedOutputMismatch.into());
+                    }
+                    value.clone().ok_or_else(|| {
+                        error("empty vmap unbatched output has no value".to_owned()).into()
+                    })
+                }
+                AxisSpec::Batched(axis) => {
+                    let rank = aval.shape.rank() + 1;
+                    let resolved = spec
+                        .resolve(rank)
+                        .filter(|&axis| axis < rank)
+                        .ok_or(TransformExecutionError::VmapAxesOutOfBounds { axis, ndim: rank })?;
+                    let mut dims = aval.shape.dims.clone();
+                    dims.insert(resolved, 0);
+                    TensorValue::new(aval.dtype, Shape { dims }, Vec::new())
+                        .map(Value::Tensor)
+                        .map_err(|err| error(err.to_string()).into())
+                }
+            }
+        })
+        .collect()
 }
 
 fn map_vmap_args_at_index(
@@ -3787,6 +3985,12 @@ fn execute_vmap_loop_and_stack(
             actual: out_axes.len(),
         }
         .into());
+    }
+    if out_axes.contains(&AxisSpec::NotBatched)
+        && (!tail.iter().all(|transform| *transform == Transform::Jit)
+            || !can_use_out_axes_none_batch_trace(root_jaxpr, in_axes, &out_axes)?)
+    {
+        return Err(TransformExecutionError::VmapUnmappedOutputMismatch.into());
     }
 
     let mut outputs = Vec::with_capacity(per_output_values.len());
@@ -4213,8 +4417,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_vmap_empty_batch_fails_closed_with_typed_error() {
-        let err = dispatch(DispatchRequest {
+    fn dispatch_vmap_empty_batch_preserves_shape_and_dtype() {
+        let result = dispatch(DispatchRequest {
             mode: CompatibilityMode::Strict,
             ledger: ledger(ProgramSpec::AddOne, &[Transform::Vmap]),
             args: vec![Value::vector_i64(&[]).expect("empty vector should build")],
@@ -4223,11 +4427,13 @@ mod tests {
             custom_hook: None,
             unknown_incompatible_features: vec![],
         })
-        .expect_err("empty vmap batch must fail closed");
+        .expect("empty vmap batch is inferred without a mapped execution");
 
+        assert_eq!(result.outputs, vec![Value::vector_i64(&[]).unwrap()]);
+        result.composition_proof.verify().unwrap();
         assert!(matches!(
-            err,
-            DispatchError::TransformExecution(TransformExecutionError::EmptyVmapOutput)
+            &result.composition_proof.steps[0].witness,
+            fj_core::TransformRewriteWitness::Vmap(w) if w.axis_size == 0
         ));
     }
 
