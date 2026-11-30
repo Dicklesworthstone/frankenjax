@@ -17,7 +17,12 @@ type EigQrResult = (ComplexVector, ComplexVector);
 // ── Complex Arithmetic Helpers ──────────────────────────────────────
 
 fn complex_abs(z: (f64, f64)) -> f64 {
-    (z.0 * z.0 + z.1 * z.1).sqrt()
+    let squared = z.0 * z.0 + z.1 * z.1;
+    if squared.is_normal() || z == (0.0, 0.0) {
+        squared.sqrt()
+    } else {
+        z.0.hypot(z.1)
+    }
 }
 
 fn complex_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
@@ -39,6 +44,22 @@ fn complex_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
         (a.0 * b.0 + a.1 * b.1) / denom,
         (a.1 * b.0 - a.0 * b.1) / denom,
     )
+}
+
+/// Partial pivoting bounds the numerator's magnitude by the pivot's. This
+/// lets us scale both operands before division when the pivot square would
+/// overflow or underflow, while retaining the normal-range LU rounding.
+fn complex_lu_multiplier(entry: (f64, f64), pivot: (f64, f64)) -> (f64, f64) {
+    let scale = pivot.0.abs().max(pivot.1.abs());
+    let squared = pivot.0 * pivot.0 + pivot.1 * pivot.1;
+    if !squared.is_normal() && scale.is_finite() && scale != 0.0 {
+        complex_div(
+            (entry.0 / scale, entry.1 / scale),
+            (pivot.0 / scale, pivot.1 / scale),
+        )
+    } else {
+        complex_div(entry, pivot)
+    }
 }
 
 fn complex_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
@@ -1897,12 +1918,12 @@ fn eval_lu_complex_matrix(
         }
 
         let diag = lu[col * n + col];
-        if complex_abs(diag) < f64::EPSILON * 1e-10 {
+        if diag == (0.0, 0.0) {
             continue;
         }
 
         for row in (col + 1)..m {
-            let factor = complex_div(lu[row * n + col], diag);
+            let factor = complex_lu_multiplier(lu[row * n + col], diag);
             lu[row * n + col] = factor;
             for j in (col + 1)..n {
                 lu[row * n + j] =
@@ -1941,6 +1962,18 @@ const LU_BLOCK_SIZE: usize = 128;
 /// conformance goldens, which only cover small matrices).
 const LU_BLOCK_THRESHOLD: usize = 256;
 
+/// Keep the established rounding of ordinary LU multipliers, but avoid
+/// squaring a finite pivot outside the normal range of the product.
+fn real_lu_multiplier(entry: f64, pivot: f64) -> f64 {
+    let numerator = entry * pivot;
+    let denominator = pivot * pivot;
+    if pivot.is_finite() && (!denominator.is_normal() || (entry != 0.0 && !numerator.is_normal())) {
+        entry / pivot
+    } else {
+        numerator / denominator
+    }
+}
+
 /// Scalar right-looking LU with partial pivoting, factoring `lu` in place and
 /// returning `(pivots, perm)`. This is the reference kernel: each output element
 /// accumulates its rank-1 updates in column order, bit-for-bit matching the
@@ -1951,11 +1984,10 @@ fn lu_factor_real_scalar(lu: &mut [f64], m: usize, n: usize) -> (Vec<i64>, Vec<i
     let mut perm: Vec<i64> = (0..m as i64).collect();
 
     for col in 0..k {
-        let mut max_val = (lu[col * n + col] * lu[col * n + col]).sqrt();
+        let mut max_val = lu[col * n + col].abs();
         let mut max_row = col;
         for row in (col + 1)..m {
-            let candidate = lu[row * n + col];
-            let val = (candidate * candidate).sqrt();
+            let val = lu[row * n + col].abs();
             if val > max_val {
                 max_val = val;
                 max_row = row;
@@ -1972,12 +2004,12 @@ fn lu_factor_real_scalar(lu: &mut [f64], m: usize, n: usize) -> (Vec<i64>, Vec<i
         }
 
         let diag = lu[col * n + col];
-        if (diag * diag).sqrt() < f64::EPSILON * 1e-10 {
+        if diag == 0.0 {
             continue;
         }
 
         for row in (col + 1)..m {
-            let factor = (lu[row * n + col] * diag) / (diag * diag);
+            let factor = real_lu_multiplier(lu[row * n + col], diag);
             lu[row * n + col] = factor;
             for j in (col + 1)..n {
                 lu[row * n + j] -= factor * lu[col * n + j];
@@ -2025,11 +2057,10 @@ fn lu_factor_real_blocked(lu: &mut [f64], m: usize, n: usize) -> (Vec<i64>, Vec<
         //     columns and the untouched trailing columns stay row-consistent);
         //     rank-1 updates touch only the panel's own columns.
         for col in j..panel_end {
-            let mut max_val = (lu[col * n + col] * lu[col * n + col]).sqrt();
+            let mut max_val = lu[col * n + col].abs();
             let mut max_row = col;
             for row in (col + 1)..m {
-                let candidate = lu[row * n + col];
-                let val = (candidate * candidate).sqrt();
+                let val = lu[row * n + col].abs();
                 if val > max_val {
                     max_val = val;
                     max_row = row;
@@ -2045,11 +2076,11 @@ fn lu_factor_real_blocked(lu: &mut [f64], m: usize, n: usize) -> (Vec<i64>, Vec<
             }
 
             let diag = lu[col * n + col];
-            if (diag * diag).sqrt() < f64::EPSILON * 1e-10 {
+            if diag == 0.0 {
                 continue;
             }
             for row in (col + 1)..m {
-                let factor = (lu[row * n + col] * diag) / (diag * diag);
+                let factor = real_lu_multiplier(lu[row * n + col], diag);
                 lu[row * n + col] = factor;
                 for jj in (col + 1)..panel_end {
                     lu[row * n + jj] -= factor * lu[col * n + jj];
@@ -3994,8 +4025,8 @@ pub(crate) fn eval_eigh(
 /// [`rank2_complex_matmul`]. Combined L\U is stored in `lu` (unit-diagonal L below,
 /// U on/above). Numerically equivalent to the scalar elimination (P·A = L·U to
 /// machine precision) — the block-reordered GEMM sum differs only at ulp level,
-/// exactly JAX's blocked complex getrf guarantee. Divides through tiny pivots (no
-/// skip), so a singular column propagates inf/NaN, matching `complex_solve_system`.
+/// exactly JAX's blocked complex getrf guarantee. A zero pivot column needs no
+/// update. Back substitution through that zero still gives a non-finite solve.
 fn complex_lu_factor_blocked(lu: &mut [(f64, f64)], n: usize) -> Vec<usize> {
     let mut perm: Vec<usize> = (0..n).collect();
     let nb = LU_BLOCK_SIZE;
@@ -4024,8 +4055,11 @@ fn complex_lu_factor_blocked(lu: &mut [(f64, f64)], n: usize) -> Vec<usize> {
                 }
             }
             let pivot = lu[col * n + col];
+            if pivot == (0.0, 0.0) {
+                continue;
+            }
             for row in (col + 1)..n {
-                let factor = complex_div(lu[row * n + col], pivot);
+                let factor = complex_lu_multiplier(lu[row * n + col], pivot);
                 lu[row * n + col] = factor;
                 for c in (col + 1)..panel_end {
                     lu[row * n + c] =
@@ -4200,7 +4234,7 @@ fn complex_solve_system(
         }
         let pivot = m[col * w + col];
         for r in (col + 1)..n {
-            let factor = complex_div(m[r * w + col], pivot);
+            let factor = complex_lu_multiplier(m[r * w + col], pivot);
             for c in col..w {
                 m[r * w + c] = complex_sub(m[r * w + c], complex_mul(factor, m[col * w + c]));
             }
@@ -4489,11 +4523,11 @@ fn complex_det(a: &[(f64, f64)], n: usize) -> (f64, f64) {
         }
         let pivot = m[col * n + col];
         det = complex_mul(det, pivot);
-        if complex_abs(pivot) == 0.0 {
+        if pivot == (0.0, 0.0) {
             return (0.0, 0.0); // singular
         }
         for r in (col + 1)..n {
-            let factor = complex_div(m[r * n + col], pivot);
+            let factor = complex_lu_multiplier(m[r * n + col], pivot);
             for c in (col + 1)..n {
                 m[r * n + c] = complex_sub(m[r * n + c], complex_mul(factor, m[col * n + c]));
             }
@@ -4578,14 +4612,7 @@ pub(crate) fn eval_slogdet(
     // sign = e^{iθ} = det/|det| (0 if singular) and logabsdet = ln|det| (−∞ if
     // singular). The real-part-only path below would be silently wrong.
     if matches!(dtype, DType::Complex64 | DType::Complex128) {
-        let (re, im) = complex_det(&a, n);
-        let mag = re.hypot(im);
-        let logabsdet = mag.ln();
-        let (sre, sim) = if mag > 0.0 {
-            (re / mag, im / mag)
-        } else {
-            (0.0, 0.0)
-        };
+        let ((sre, sim), logabsdet) = complex_slogdet(a, n);
         let (sign_lit, log_val) = if dtype == DType::Complex64 {
             (
                 Literal::from_complex64(sre as f32, sim as f32),
@@ -4608,6 +4635,26 @@ pub(crate) fn eval_slogdet(
         Value::Scalar(linalg_literal_from_f64(dtype, sign)),
         Value::Scalar(linalg_literal_from_f64(dtype, logabsdet)),
     ])
+}
+
+fn complex_slogdet(mut lu: Vec<(f64, f64)>, n: usize) -> ((f64, f64), f64) {
+    let perm = complex_lu_factor_blocked(&mut lu, n);
+    let mut phase = (complex_perm_sign(&perm), 0.0);
+    let mut logabs = 0.0;
+    for i in 0..n {
+        let (re, im) = lu[i * n + i];
+        if (re, im) == (0.0, 0.0) {
+            return ((0.0, 0.0), f64::NEG_INFINITY);
+        }
+        // Even a single finite complex pivot may have an unrepresentable
+        // modulus. Normalize first so both phase and log modulus stay finite.
+        let scale = re.abs().max(im.abs());
+        let (r, s) = (re / scale, im / scale);
+        let norm = r.hypot(s);
+        phase = complex_mul(phase, (r / norm, s / norm));
+        logabs += scale.ln() + norm.ln();
+    }
+    (phase, logabs)
 }
 
 // ── General Eigendecomposition (eig) ────────────────────────────────
@@ -6120,8 +6167,7 @@ pub fn det(a: &[f64], n: usize) -> f64 {
 /// routinely exceeds f64 range (e.g. a 200×200 matrix with diagonal ≈100 has
 /// det ≈ 1e400 → +inf, or ≈1e-400 → 0), and `log(det)` would then yield ±inf
 /// where JAX/LAPACK return a finite `logabsdet`. Avoiding the product is the
-/// entire reason slogdet exists. Singular detection keeps `det`'s `< 1e-15`
-/// pivot threshold so that behavior is unchanged.
+/// entire reason slogdet exists. An exactly zero pivot indicates singularity.
 pub fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
     if n == 0 {
         // det of the empty matrix is 1; log|1| = 0.
@@ -6144,7 +6190,7 @@ pub fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
         let mut logabsdet = 0.0_f64;
         for i in 0..n {
             let pivot = lu[i * n + i];
-            if pivot.abs() < 1e-15 {
+            if pivot == 0.0 {
                 return (0.0, f64::NEG_INFINITY); // singular
             }
             if pivot < 0.0 {
@@ -6171,7 +6217,7 @@ pub fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
             }
         }
 
-        if max_val < 1e-15 {
+        if max_val == 0.0 {
             return (0.0, f64::NEG_INFINITY); // singular
         }
 
@@ -11606,6 +11652,32 @@ mod tests {
     }
 
     #[test]
+    fn finite_scaled_pivots_preserve_lu_and_slogdet() {
+        // Embed s * [[1,3],[2,4]] in an identity. The exact determinant is
+        // -2*s², and partial pivoting must produce multiplier 1/2 at any scale.
+        for n in [2, LU_BLOCK_THRESHOLD] {
+            for scale in [1e-200, 1e200] {
+                let mut a = vec![0.0; n * n];
+                for i in 2..n {
+                    a[i * n + i] = 1.0;
+                }
+                a[0] = scale;
+                a[1] = 3.0 * scale;
+                a[n] = 2.0 * scale;
+                a[n + 1] = 4.0 * scale;
+                let (sign, log_abs) = slogdet(&a, n);
+                assert_eq!(sign, -1.0);
+                assert!((log_abs - (2.0_f64.ln() + 2.0 * scale.ln())).abs() < 1e-12);
+
+                let lu = eval_lu(&[make_matrix(n, n, &a)], &BTreeMap::new()).unwrap();
+                let factors = extract_f64_elements(&lu[0]);
+                assert_eq!(factors[n], 0.5);
+                assert!((factors[n + 1] / scale - 1.0).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
     fn slogdet_no_overflow_large_determinant() {
         // diag(100) over 200 dims => det = 100^200 = 1e400, which OVERFLOWS f64.
         // Forming det() then log() yields +inf; slogdet must accumulate logs and
@@ -13302,6 +13374,32 @@ mod tests {
             "sign ({sre},{sim})"
         );
         assert!((lad - 2.0_f64.ln()).abs() < 1e-12, "logabsdet {lad}");
+    }
+
+    #[test]
+    fn complex_slogdet_retains_phase_outside_determinant_range() {
+        for scale in [1e-200, 1e200] {
+            // det((1+i)*s*[[1,3],[2,4]]) = -4i*s², including a pivot swap.
+            let data = [1.0, 3.0, 2.0, 4.0].map(|x| (x * scale, x * scale));
+            let a = complex_matrix_to_value(2, 2, &data, DType::Complex128).unwrap();
+            let out = eval_slogdet(&[a], &BTreeMap::new()).unwrap();
+            let [Value::Scalar(phase), Value::Scalar(logabs)] = out.as_slice() else {
+                panic!("slogdet must return two scalars");
+            };
+            let (re, im) = phase.as_complex128().unwrap();
+            assert!(re.abs() < 1e-14 && (im + 1.0).abs() < 1e-14);
+            let want = 4.0_f64.ln() + 2.0 * scale.ln();
+            assert!((logabs.as_f64().unwrap() - want).abs() < 1e-12);
+        }
+        assert_eq!(complex_slogdet(vec![], 0), ((1.0, 0.0), 0.0));
+        assert_eq!(
+            complex_slogdet(vec![(0.0, 0.0), (1.0, 2.0), (0.0, 0.0), (3.0, 4.0)], 2),
+            ((0.0, 0.0), f64::NEG_INFINITY)
+        );
+        let ((re, im), logabs) = complex_slogdet(vec![(f64::MAX, f64::MAX)], 1);
+        assert!((re - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-15);
+        assert_eq!(re, im);
+        assert!((logabs - (f64::MAX.ln() + 0.5 * 2.0_f64.ln())).abs() < 1e-12);
     }
 
     #[test]
