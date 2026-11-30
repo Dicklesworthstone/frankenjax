@@ -6164,13 +6164,13 @@ impl TracerRef {
         self.solve(&eye)
     }
 
-    /// Least-squares solution `min_x ||self @ x - rhs||_2` lowered via thin QR + triangular solve
-    /// (for `m >= n`) or thin SVD pseudoinverse (for `m < n`).
+    /// Minimum-norm least-squares solution via a thin SVD, for vector or matrix RHS.
     pub fn lstsq(&self, rhs: &TracerRef) -> Result<TracerRef, TraceError> {
+        rhs.validate_against_ctx(&self.ctx)?;
         let aval = self.aval();
         if aval.shape.rank() != 2 {
             return Err(TraceError::ShapeInferenceFailed {
-                primitive: Primitive::Qr,
+                primitive: Primitive::Svd,
                 detail: format!(
                     "lstsq requires rank-2 matrix lhs, got rank {}",
                     aval.shape.rank()
@@ -6183,55 +6183,65 @@ impl TracerRef {
         let rhs_rank = rhs_aval.shape.rank();
         if (rhs_rank != 1 && rhs_rank != 2) || rhs_aval.shape.dims[0] != m {
             return Err(TraceError::ShapeInferenceFailed {
-                primitive: Primitive::Qr,
+                primitive: Primitive::Svd,
                 detail: format!(
                     "lstsq rhs shape {:?} incompatible with lhs shape {:?}",
                     rhs_aval.shape.dims, aval.shape.dims
                 ),
             });
         }
-        let is_complex = matches!(aval.dtype, DType::Complex64 | DType::Complex128);
-        if m >= n {
-            let (q, r) = self.qr(false)?;
-            let q_h = if is_complex {
-                q.conj()?.transpose(Some(&[1, 0]))?
+        let dtype = fj_core::solve_result_dtype(aval.dtype, rhs_aval.dtype);
+        let cast = |x: &TracerRef, dtype| {
+            if x.aval.dtype == dtype {
+                Ok(x.clone())
             } else {
-                q.transpose(Some(&[1, 0]))?
-            };
-            let qtb = q_h.dot(rhs)?;
-            if rhs_rank == 1 {
-                let qtb_2d = qtb.reshape(&[n, 1])?;
-                let x_2d = r.triangular_solve(&qtb_2d, false, false, false)?;
-                x_2d.reshape(&[n])
-            } else {
-                r.triangular_solve(&qtb, false, false, false)
+                x.convert_element_type(dtype)
             }
-        } else {
-            let (u, s, vt) = self.svd(false)?;
-            let u_h = if is_complex {
-                u.conj()?.transpose(Some(&[1, 0]))?
-            } else {
-                u.transpose(Some(&[1, 0]))?
-            };
-            let v = if is_complex {
-                vt.conj()?.transpose(Some(&[1, 0]))?
-            } else {
-                vt.transpose(Some(&[1, 0]))?
-            };
-            let ut_b = u_h.dot(rhs)?;
-            let s_cast = if s.aval().dtype == ut_b.aval().dtype {
-                s
-            } else {
-                s.convert_element_type(ut_b.aval().dtype)?
-            };
-            let scaled = if rhs_rank == 1 {
-                ut_b.div_op(&s_cast)?
-            } else {
-                let s_col = s_cast.broadcast_in_dim(&ut_b.aval().shape.dims, &[0])?;
-                ut_b.div_op(&s_col)?
-            };
-            v.dot(&scaled)
+        };
+        let real_dtype = to_real_dtype(dtype);
+        let scalar = |v| {
+            cast(
+                &self.bind_literal(fj_core::Literal::from_f64(v))?,
+                real_dtype,
+            )
+        };
+        let zero = scalar(0.0)?;
+        if m == 0 || n == 0 || rhs_aval.shape.dims.get(1) == Some(&0) {
+            let mut shape = rhs_aval.shape.dims.clone();
+            shape[0] = n;
+            return cast(&zero, dtype)?.broadcast_in_dim(&shape, &[]);
         }
+        let (u, s, vh) = cast(self, dtype)?.svd(false)?;
+        let adjoint = |x: &TracerRef| {
+            let t = x.transpose(Some(&[1, 0]))?;
+            if matches!(dtype, DType::Complex64 | DType::Complex128) {
+                t.conj()
+            } else {
+                Ok(t)
+            }
+        };
+        // JAX's default relative cutoff is epsilon * max(m, n) * sigma_max.
+        let eps = match real_dtype {
+            DType::BF16 => 1.0 / 128.0,
+            DType::F16 => 1.0 / 1024.0,
+            DType::F32 => f64::from(f32::EPSILON),
+            _ => f64::EPSILON,
+        };
+        let cutoff = s
+            .reduce_max(None)?
+            .mul_op(&scalar(eps * f64::from(m.max(n)))?)?;
+        let keep = s.gt(&zero)?.bitwise_and(&s.ge(&cutoff)?)?;
+        let safe_s = cast(&keep.select(&s, &scalar(1.0)?)?, dtype)?;
+        let projected = adjoint(&u)?.dot(&cast(rhs, dtype)?)?;
+        let per_rhs = |x: &TracerRef| {
+            if rhs_rank == 2 {
+                x.broadcast_in_dim(&projected.aval.shape.dims, &[0])
+            } else {
+                Ok(x.clone())
+            }
+        };
+        let scaled = projected.div_op(&per_rhs(&safe_s)?)?;
+        adjoint(&vh)?.dot(&per_rhs(&keep)?.select(&scaled, &cast(&zero, dtype)?)?)
     }
 
     /// L2 / Frobenius norm `sqrt(sum(|self|^2))` along `axis` (or all axes when `None`).
@@ -12179,6 +12189,119 @@ mod tests {
     }
 
     #[test]
+    fn traced_lstsq_returns_minimum_norm_solutions_for_deficient_systems() {
+        let real = |dims: &[u32], values| {
+            Value::Tensor(
+                TensorValue::new_f64_values(
+                    Shape {
+                        dims: dims.to_vec(),
+                    },
+                    values,
+                )
+                .unwrap(),
+            )
+        };
+        // Two identical columns force infinitely many minimizers. The
+        // minimum-norm solution splits their coefficient equally.
+        for (m, n) in [(3, 2), (2, 2), (2, 3)] {
+            let mut a = vec![0.0; m * n];
+            let mut b = vec![0.0; m * 2];
+            for i in 0..m {
+                let row = (i + 1) as f64;
+                a[i * n] = row;
+                a[i * n + 1] = row;
+                b[i * 2] = 2.0 * row;
+                b[i * 2 + 1] = -4.0 * row;
+            }
+            // Add a residual orthogonal to the column space.
+            b[0] += 2.0;
+            b[2] -= 1.0;
+            let got = eval_traced_lstsq(real(&[m as u32, n as u32], a), real(&[m as u32, 2], b));
+            let t = got.as_tensor().unwrap();
+            assert_eq!(t.shape.dims, [n as u32, 2]);
+            let expected = [1.0, -2.0, 1.0, -2.0, 0.0, 0.0];
+            for (x, want) in t.to_f64_vec().unwrap().into_iter().zip(expected) {
+                assert!((x - want).abs() < 1e-12, "got {x}, expected {want}");
+            }
+        }
+        for (m, n) in [(0, 2), (3, 0), (2, 3)] {
+            let x = eval_traced_lstsq(
+                real(&[m, n], vec![0.0; (m * n) as usize]),
+                real(&[m], vec![1.0; m as usize]),
+            );
+            assert_eq!(x, real(&[n], vec![0.0; n as usize]));
+        }
+    }
+
+    fn eval_traced_lstsq(a: Value, b: Value) -> Value {
+        let inputs = [a, b];
+        let avals = inputs.iter().map(ShapedArray::from_value).collect();
+        let mut result_aval = None;
+        let program = super::make_jaxpr_fallible(
+            |args| {
+                let x = args[0].lstsq(&args[1])?;
+                result_aval = Some(x.aval().clone());
+                Ok(vec![x])
+            },
+            avals,
+        )
+        .unwrap();
+        let mut outputs = fj_interpreters::eval_jaxpr(&program.jaxpr, &inputs).unwrap();
+        let result = outputs.pop().unwrap();
+        assert_eq!(result_aval.unwrap(), ShapedArray::from_value(&result));
+        result
+    }
+
+    #[test]
+    fn traced_lstsq_preserves_complex_phase_and_uses_promoted_precision_for_rank() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let complex = |dims, values| {
+                Value::Tensor(
+                    TensorValue::new_complex_values(dtype, Shape { dims }, values).unwrap(),
+                )
+            };
+            // A = [[1, i], [2, 2i]]. The minimum-norm solution is
+            // conj([1, i]) * (2+4i)/2, which exercises both adjoints.
+            let x = eval_traced_lstsq(
+                complex(
+                    vec![2, 2],
+                    vec![(1.0, 0.0), (0.0, 1.0), (2.0, 0.0), (0.0, 2.0)],
+                ),
+                complex(vec![2], vec![(2.0, 4.0), (4.0, 8.0)]),
+            );
+            let t = x.as_tensor().unwrap();
+            assert_eq!(t.dtype, dtype);
+            assert_eq!(t.shape.dims, [2]);
+            for (lit, (re, im)) in t.elements.iter().zip([(1.0, 2.0), (2.0, -1.0)]) {
+                let pair = lit
+                    .as_complex128()
+                    .or_else(|| {
+                        lit.as_complex64()
+                            .map(|(r, i)| (f64::from(r), f64::from(i)))
+                    })
+                    .unwrap();
+                assert!(
+                    (pair.0 - re).abs() < 1e-5 && (pair.1 - im).abs() < 1e-5,
+                    "{pair:?}"
+                );
+            }
+        }
+        let a = Value::Tensor(
+            TensorValue::new_f32_values(Shape { dims: vec![2, 2] }, vec![1.0, 0.0, 0.0, 1e-8])
+                .unwrap(),
+        );
+        let b =
+            Value::Tensor(TensorValue::new_f32_values(Shape::vector(2), vec![1.0, 1e-8]).unwrap());
+        let x = eval_traced_lstsq(a.clone(), b);
+        assert_eq!(x.as_tensor().unwrap().to_f64_vec().unwrap(), [1.0, 0.0]);
+        let wide_b = Value::Tensor(
+            TensorValue::new_f64_values(Shape::vector(2), vec![1.0, f64::from(1e-8_f32)]).unwrap(),
+        );
+        let x = eval_traced_lstsq(a, wide_b);
+        assert_eq!(x.as_tensor().unwrap().to_f64_vec().unwrap(), [1.0, 1.0]);
+    }
+
+    #[test]
     fn solve_trace_and_eval_agree_on_rhs_rank_and_complex_precision() {
         use super::{infer_solve, make_jaxpr_fallible};
 
@@ -12195,9 +12318,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let real_column = |values| {
-            Value::Tensor(TensorValue::new_f64_values(column.clone(), values).unwrap())
-        };
+        let real_column =
+            |values| Value::Tensor(TensorValue::new_f64_values(column.clone(), values).unwrap());
         let complex_column = |dtype, values| {
             Value::Tensor(TensorValue::new_complex_values(dtype, column.clone(), values).unwrap())
         };
