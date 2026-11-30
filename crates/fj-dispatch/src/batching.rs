@@ -578,6 +578,10 @@ fn apply_batch_rule_multi(
 ) -> Result<Vec<BatchTracer>, BatchError> {
     match primitive {
         Primitive::Qr => batch_qr_multi(inputs, params),
+        // A variadic sort applies one permutation to all keys and payloads.
+        Primitive::Sort if inputs.len() > 1 => {
+            batch_passthrough_leading_multi(primitive, inputs, params)
+        }
         Primitive::Eigh => batch_eigh_multi(inputs, params),
         Primitive::Svd => batch_svd_multi(inputs, params),
         // LU is multi-output (packed LU, pivots, permutation) and has no
@@ -3630,18 +3634,26 @@ fn batch_sort(
     // Move batch to front
     let value = move_batch_dim_to_front(&input.value, batch_dim)?;
 
-    // eval_sort/eval_argsort read the "axis" param (defaulting to the last axis) — NOT
-    // "dimension". With the batch axis moved to the front: a NON-NEGATIVE sort axis shifts
-    // by +1; a NEGATIVE axis is end-relative and unchanged (the batch is prepended, not
-    // appended); an ABSENT axis defaults to the batched operand's last axis, which is still
-    // the original last axis. (This previously shifted a "dimension" param that eval never
-    // reads, leaving "axis" unshifted — so vmap(sort) along an explicit non-negative axis
-    // sorted the batch axis. See test_batch_sort_shifts_the_axis_param_eval_reads.)
+    let logical_rank = input.rank().saturating_sub(1);
+    if logical_rank == 0 {
+        // Scalar sort is the identity; each scalar's argsort index is zero.
+        if primitive == Primitive::Sort {
+            return Ok(BatchTracer::batched(value, 0));
+        }
+        let indices = broadcast_unbatched(&Value::scalar_i64(0), get_batch_size(&value, 0)?, 0)?;
+        return Ok(BatchTracer::batched(indices, 0));
+    }
+
     let mut new_params = params.clone();
     if let Some(raw) = params.get("axis") {
         let axis: i64 = raw.trim().parse().map_err(|_| {
             BatchError::EvalError(format!("sort: invalid integer in param 'axis': '{raw}'"))
         })?;
+        if !(-(logical_rank as i64)..logical_rank as i64).contains(&axis) {
+            return Err(BatchError::EvalError(format!(
+                "sort axis {axis} out of range for per-element rank {logical_rank}"
+            )));
+        }
         if axis >= 0 {
             new_params.insert("axis".to_owned(), (axis + 1).to_string());
         }

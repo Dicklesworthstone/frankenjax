@@ -552,6 +552,81 @@ fn test_batch_rule_scatter_both_batched() {
 }
 
 #[test]
+fn test_batch_rule_sort_keeps_key_payload_pairs_with_shared_payload() {
+    let jaxpr = Jaxpr::new(
+        vec![VarId(1), VarId(2)],
+        vec![],
+        vec![VarId(3), VarId(4)],
+        vec![Equation {
+            primitive: Primitive::Sort,
+            inputs: smallvec::smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(2))],
+            outputs: smallvec::smallvec![VarId(3), VarId(4)],
+            params: BTreeMap::from([("num_keys".to_owned(), "1".to_owned())]),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let response = dispatch(make_vmap_request_with_axes(
+        jaxpr,
+        vec![
+            make_i64_matrix(2, 3, &[2, 1, 1, 0, 4, 2]),
+            Value::vector_i64(&[10, 20, 30]).unwrap(),
+        ],
+        "0,none",
+    ))
+    .unwrap();
+    assert_eq!(
+        response.outputs,
+        vec![
+            make_i64_matrix(2, 3, &[1, 1, 2, 0, 2, 4]),
+            make_i64_matrix(2, 3, &[20, 30, 10, 10, 30, 20]),
+        ]
+    );
+}
+
+#[test]
+fn test_batch_rule_sort_scalars_and_invalid_lane_axis() {
+    for (primitive, expected) in [
+        (Primitive::Sort, [5, 3, 4]),
+        (Primitive::Argsort, [0, 0, 0]),
+    ] {
+        let mut jaxpr = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive,
+                inputs: smallvec::smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec::smallvec![VarId(2)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let response = dispatch(make_vmap_request_with_axes(
+            jaxpr.clone(),
+            vec![Value::vector_i64(&[5, 3, 4]).unwrap()],
+            "0",
+        ))
+        .unwrap();
+        assert_eq!(
+            response.outputs,
+            vec![Value::vector_i64(&expected).unwrap()]
+        );
+
+        jaxpr.equations[0]
+            .params
+            .insert("axis".to_owned(), "-2".to_owned());
+        let invalid = dispatch(make_vmap_request_with_axes(
+            jaxpr,
+            vec![make_i64_matrix(2, 2, &[4, 2, 0, 6])],
+            "0",
+        ));
+        assert!(invalid.is_err(), "axis -2 is invalid for a vector lane");
+    }
+}
+
+#[test]
 fn test_batch_rule_conv_batched_kernel() {
     let jaxpr = Jaxpr::new(
         vec![VarId(1), VarId(2)],
