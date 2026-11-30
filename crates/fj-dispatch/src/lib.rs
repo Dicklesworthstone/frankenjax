@@ -1544,28 +1544,39 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
             _ => std::sync::Arc::new(request.root_jaxpr.clone()),
         };
 
-        let (staged_program, compiled_unknown_jaxpr) =
-            if !static_argnums.is_empty() && request.args.len() == effective_jaxpr.invars.len() {
-                let unknowns: Vec<bool> = (0..effective_jaxpr.invars.len())
-                    .map(|idx| !static_argnums.contains(&idx))
-                    .collect();
-                let known_values: Vec<Value> = static_argnums
-                    .iter()
-                    .map(|&idx| request.args[idx].clone())
-                    .collect();
-                let staged = fj_interpreters::staging::stage_jaxpr(
-                    &effective_jaxpr,
-                    &unknowns,
-                    &known_values,
-                )
-                .map_err(|e| TransformExecutionError::TensorBuild(format!("staging error: {e}")))?;
-                let compiled_unk =
-                    fj_interpreters::compile_jaxpr_for_repeated_eval(&staged.jaxpr_unknown)
-                        .map(std::sync::Arc::new);
-                (Some(std::sync::Arc::new(staged)), compiled_unk)
-            } else {
-                (None, None)
-            };
+        // Staging changes the input signature to residuals ++ dynamic inputs
+        // and removes known outputs. Applying grad/vmap/pmap to that residual
+        // program would change user argnums/axes and can differentiate a
+        // residual or fold across a mapped dimension. Keep the original
+        // function for mixed transform stacks until specialization can run
+        // after those transforms. Static values still participate in the key.
+        // Effectful programs (including nested bodies) must also execute on
+        // every call: folding their known equations would cache the effects.
+        let (staged_program, compiled_unknown_jaxpr) = if !static_argnums.is_empty()
+            && request.transform_stack.iter().all(|t| *t == Transform::Jit)
+            && effect_count == 0
+            && request.args.len() == effective_jaxpr.invars.len()
+        {
+            let unknowns: Vec<bool> = (0..effective_jaxpr.invars.len())
+                .map(|idx| !static_argnums.contains(&idx))
+                .collect();
+            let known_values: Vec<Value> = static_argnums
+                .iter()
+                .map(|&idx| request.args[idx].clone())
+                .collect();
+            let staged = fj_interpreters::staging::stage_jaxpr(
+                &effective_jaxpr,
+                &unknowns,
+                &known_values,
+            )
+            .map_err(|e| TransformExecutionError::TensorBuild(format!("staging error: {e}")))?;
+            let compiled_unk =
+                fj_interpreters::compile_jaxpr_for_repeated_eval(&staged.jaxpr_unknown)
+                    .map(std::sync::Arc::new);
+            (Some(std::sync::Arc::new(staged)), compiled_unk)
+        } else {
+            (None, None)
+        };
 
         let active_jaxpr_for_waves: &Jaxpr = match &staged_program {
             Some(staged) => &staged.jaxpr_unknown,
@@ -1648,33 +1659,20 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
                 .enumerate()
                 .filter_map(|(idx, val)| (!static_argnums.contains(&idx)).then_some(val.clone()))
                 .collect();
-            if request.transform_stack.iter().all(|t| *t == Transform::Jit) {
-                if plan.use_wave_parallel {
-                    Ok(cpu_backend.execute_with_consts(
-                        &staged.jaxpr_unknown,
-                        &staged.residuals,
-                        &dynamic_args,
-                        device,
-                    )?)
-                } else {
-                    fj_interpreters::staging::execute_staged(staged, &dynamic_args).map_err(|e| {
-                        DispatchError::BackendExecution(BackendError::ExecutionFailed {
-                            detail: e.to_string(),
-                        })
-                    })
-                }
+            let staged_result = if plan.use_wave_parallel {
+                let mut unknown_inputs = staged.residuals.clone();
+                unknown_inputs.extend(dynamic_args);
+                let unknown_outputs =
+                    cpu_backend.execute(&staged.jaxpr_unknown, &unknown_inputs, device)?;
+                fj_interpreters::staging::reconstruct_staged_outputs(staged, unknown_outputs)
             } else {
-                let mut full_unk_args = staged.residuals.clone();
-                full_unk_args.extend(dynamic_args);
-                execute_with_transforms(
-                    &staged.jaxpr_unknown,
-                    request.transform_stack,
-                    &full_unk_args,
-                    backend,
-                    device,
-                    &request.compile_options,
-                )
-            }
+                fj_interpreters::staging::execute_staged(staged, &dynamic_args)
+            };
+            staged_result.map_err(|e| {
+                DispatchError::BackendExecution(BackendError::ExecutionFailed {
+                    detail: e.to_string(),
+                })
+            })
         } else if request.transform_stack.iter().all(|t| *t == Transform::Jit)
             && !plan.use_wave_parallel
             && let Some(compiled) = &plan.compiled_jaxpr

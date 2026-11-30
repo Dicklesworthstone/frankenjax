@@ -259,6 +259,15 @@ pub fn execute_staged(
     staged: &StagedProgram,
     dynamic_args: &[Value],
 ) -> Result<Vec<Value>, StagingError> {
+    let expected_inputs = staged.jaxpr_unknown.invars.len();
+    let actual_inputs = staged.residuals.len() + dynamic_args.len();
+    if actual_inputs != expected_inputs {
+        return Err(StagingError::UnknownEval(InterpreterError::InputArity {
+            expected: expected_inputs,
+            actual: actual_inputs,
+        }));
+    }
+
     let expected_unknown = staged.out_unknowns.iter().filter(|u| **u).count();
     let expected_known = staged.out_unknowns.len().saturating_sub(expected_unknown);
 
@@ -290,6 +299,18 @@ pub fn execute_staged(
         eval_jaxpr(&staged.jaxpr_unknown, &unknown_inputs).map_err(StagingError::UnknownEval)?
     };
 
+    reconstruct_staged_outputs(staged, unknown_outputs)
+}
+
+/// Restore a staged program's original output order after evaluating its unknown
+/// Jaxpr. Backends must pass `residuals ++ dynamic_args` as that Jaxpr's inputs;
+/// its returned values contain only the outputs marked unknown in `out_unknowns`.
+pub fn reconstruct_staged_outputs(
+    staged: &StagedProgram,
+    unknown_outputs: Vec<Value>,
+) -> Result<Vec<Value>, StagingError> {
+    let expected_unknown = staged.out_unknowns.iter().filter(|u| **u).count();
+    let expected_known = staged.out_unknowns.len().saturating_sub(expected_unknown);
     if staged.known_outputs.len() != expected_known || unknown_outputs.len() != expected_unknown {
         return Err(StagingError::OutputReconstruction {
             expected_known,
@@ -301,11 +322,11 @@ pub fn execute_staged(
 
     let mut combined: Vec<Value> = Vec::with_capacity(staged.out_unknowns.len());
     let mut known_iter = staged.known_outputs.iter();
-    let mut unknown_iter = unknown_outputs.iter();
+    let mut unknown_iter = unknown_outputs.into_iter();
     for is_unknown in &staged.out_unknowns {
         if *is_unknown {
             if let Some(v) = unknown_iter.next() {
-                combined.push(v.clone());
+                combined.push(v);
             }
         } else if let Some(v) = known_iter.next() {
             combined.push(v.clone());

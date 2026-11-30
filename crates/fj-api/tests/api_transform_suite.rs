@@ -149,6 +149,297 @@ fn api_jit_add2_strict() {
 }
 
 #[test]
+fn api_jit_mutated_ir_changes_cached_plan_and_rejects_stale_metadata() {
+    let mut jaxpr = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Mul,
+            inputs: smallvec![
+                Atom::Var(VarId(0)),
+                Atom::Lit(fj_core::Literal::from_f64(2.0))
+            ],
+            outputs: smallvec![VarId(1)],
+            effects: vec![],
+            params: Default::default(),
+            sub_jaxprs: vec![],
+        }],
+    );
+    let transforms = [Transform::Jit];
+    let evidence = ["evidence-jit-0".to_owned()];
+    let options = std::collections::BTreeMap::new();
+    let prepared = fj_dispatch::prepare_dispatch_meta(
+        CompatibilityMode::Strict,
+        &jaxpr,
+        &transforms,
+        &evidence,
+        "cpu",
+        &options,
+        None,
+        &[],
+    )
+    .expect("original dispatch metadata");
+    let run = |program: &Jaxpr, metadata: Option<&fj_dispatch::PreparedDispatchMeta>| {
+        fj_dispatch::dispatch_ref(fj_dispatch::DispatchRequestRef {
+            mode: CompatibilityMode::Strict,
+            root_jaxpr: program,
+            transform_stack: &transforms,
+            transform_evidence: &evidence,
+            args: vec![Value::scalar_f64(3.0)],
+            backend: "cpu",
+            compile_options: options.clone(),
+            custom_hook: None,
+            unknown_incompatible_features: &[],
+            prepared: metadata,
+        })
+    };
+
+    let original = run(&jaxpr, Some(&prepared)).expect("original compiled program");
+    assert_eq!(original.outputs, vec![Value::scalar_f64(6.0)]);
+    let warm = run(&jaxpr, Some(&prepared)).expect("unchanged program remains cached");
+    assert!(warm.cache_hit());
+    assert_eq!(original.cache_key, warm.cache_key);
+
+    jaxpr.equations[0].inputs[1] = Atom::Lit(fj_core::Literal::from_f64(5.0));
+    let err = run(&jaxpr, Some(&prepared)).expect_err("metadata must bind the current IR");
+    assert!(
+        err.to_string().contains("prepared dispatch metadata"),
+        "{err}"
+    );
+    let changed_literal = run(&jaxpr, None).expect("edited literal must compile a new program");
+    assert_eq!(changed_literal.outputs, vec![Value::scalar_f64(15.0)]);
+    assert_ne!(original.cache_key, changed_literal.cache_key);
+
+    jaxpr.equations[0].primitive = Primitive::Add;
+    let changed_primitive = run(&jaxpr, None).expect("edited primitive must compile a new program");
+    assert_eq!(changed_primitive.outputs, vec![Value::scalar_f64(8.0)]);
+    assert_ne!(changed_literal.cache_key, changed_primitive.cache_key);
+    let warm_changed = run(&jaxpr, None).expect("new compiled program remains reusable");
+    assert!(warm_changed.cache_hit());
+    assert_eq!(changed_primitive.cache_key, warm_changed.cache_key);
+    assert_eq!(changed_primitive.outputs, warm_changed.outputs);
+}
+
+#[test]
+fn api_static_jit_preserves_residual_bindings_and_output_order() {
+    // f(s, x) = (x * s^2, s^2, x + 1, s): known outputs are interleaved
+    // with dynamic outputs, and s^2 must be passed as a residual input.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3), VarId(2), VarId(4), VarId(0)],
+        vec![
+            Equation {
+                primitive: Primitive::Mul,
+                inputs: smallvec![Atom::Var(VarId(0)), Atom::Var(VarId(0))],
+                outputs: smallvec![VarId(2)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+            Equation {
+                primitive: Primitive::Mul,
+                inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(2))],
+                outputs: smallvec![VarId(3)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+            Equation {
+                primitive: Primitive::Add,
+                inputs: smallvec![
+                    Atom::Var(VarId(1)),
+                    Atom::Lit(fj_core::Literal::from_f64(1.0))
+                ],
+                outputs: smallvec![VarId(4)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+        ],
+    );
+    for parallel in [false, true] {
+        let wrapped = jit(jaxpr.clone())
+            .with_static_argnums(&[0])
+            .with_wave_parallel(parallel);
+        let first = wrapped
+            .call_with_dispatch(vec![Value::scalar_f64(3.0), Value::scalar_f64(2.0)])
+            .expect("staged JIT must bind residuals and restore all outputs");
+        assert_eq!(
+            first.outputs,
+            [18.0, 9.0, 3.0, 3.0].map(Value::scalar_f64).to_vec()
+        );
+        let staged = first.staged_program().expect("pure JIT must still stage");
+        assert!(!staged.residuals.is_empty());
+        assert_eq!(staged.out_unknowns, vec![true, false, true, false]);
+
+        let warm = wrapped
+            .call_with_dispatch(vec![Value::scalar_f64(3.0), Value::scalar_f64(5.0)])
+            .expect("cached staged JIT must use current dynamic inputs");
+        assert!(warm.cache_hit());
+        assert_eq!(first.cache_key, warm.cache_key);
+        assert_eq!(
+            warm.outputs,
+            [45.0, 9.0, 6.0, 3.0].map(Value::scalar_f64).to_vec()
+        );
+
+        let changed_static = wrapped
+            .call_with_dispatch(vec![Value::scalar_f64(4.0), Value::scalar_f64(5.0)])
+            .expect("changing static inputs must rebuild residuals");
+        assert_ne!(first.cache_key, changed_static.cache_key);
+        assert_eq!(
+            changed_static.outputs,
+            [80.0, 16.0, 6.0, 4.0].map(Value::scalar_f64).to_vec()
+        );
+    }
+}
+
+#[test]
+fn api_static_jit_parallel_preserves_all_known_outputs() {
+    let wrapped = jit(build_program(ProgramSpec::Square))
+        .with_static_argnums(&[0])
+        .with_wave_parallel(true);
+    for x in [3.0, 4.0, 3.0] {
+        let result = wrapped
+            .call(vec![Value::scalar_f64(x)])
+            .expect("a fully folded parallel JIT must return its known result");
+        assert_eq!(result, vec![Value::scalar_f64(x * x)]);
+    }
+}
+
+#[test]
+fn api_static_jit_parallel_preserves_known_outputs_without_residuals() {
+    // Both inputs are returned directly. The static output does not feed any
+    // unknown equation, so it cannot accidentally be recovered as a residual.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(1), VarId(0)],
+        vec![],
+    );
+    let result = jit(jaxpr)
+        .with_static_argnums(&[0])
+        .with_wave_parallel(true)
+        .call(vec![Value::scalar_i64(13), Value::scalar_i64(7)])
+        .expect("parallel JIT must merge known and unknown output streams");
+    assert_eq!(result, vec![Value::scalar_i64(7), Value::scalar_i64(13)]);
+}
+
+#[test]
+fn api_static_jit_known_output_still_checks_dynamic_input_arity() {
+    let jaxpr = Jaxpr::new(vec![VarId(0), VarId(1)], vec![], vec![VarId(0)], vec![]);
+    for parallel in [false, true] {
+        let wrapped = jit(jaxpr.clone())
+            .with_static_argnums(&[0])
+            .with_wave_parallel(parallel);
+        let result = wrapped
+            .call(vec![Value::scalar_i64(19), Value::scalar_i64(7)])
+            .expect("valid call populates the staged cache");
+        assert_eq!(result, vec![Value::scalar_i64(19)]);
+
+        let err = wrapped
+            .call(vec![Value::scalar_i64(19)])
+            .expect_err("known outputs must not hide a missing dynamic argument on a cache hit");
+        assert!(err.to_string().contains("arity"), "{err}");
+    }
+}
+
+#[test]
+fn api_static_jit_repeats_direct_and_nested_effects_on_cache_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    // The callback only records its invocation; FFI owns and initializes the
+    // output buffers. No raw pointer access is needed to observe this effect.
+    extern "C" fn count_call(
+        _inputs: *const *const u8,
+        _input_count: usize,
+        _outputs: *const *mut u8,
+        _output_count: usize,
+    ) -> i32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    let registry = fj_api::FfiRegistry::new();
+    registry
+        .register("static_jit_effect_counter", count_call)
+        .expect("register effect counter");
+
+    for nested in [false, true] {
+        for parallel in [false, true] {
+            let effectful = Jaxpr::new(
+                vec![VarId(0)],
+                vec![],
+                vec![VarId(1)],
+                vec![Equation {
+                    primitive: Primitive::CustomCall,
+                    inputs: smallvec![Atom::Var(VarId(0))],
+                    outputs: smallvec![VarId(1)],
+                    effects: vec!["counter".to_owned()],
+                    params: std::collections::BTreeMap::from([
+                        (
+                            "call_target_name".to_owned(),
+                            "static_jit_effect_counter".to_owned(),
+                        ),
+                        ("result_dtypes".to_owned(), "f64".to_owned()),
+                        ("result_shapes".to_owned(), String::new()),
+                    ]),
+                    sub_jaxprs: vec![],
+                }],
+            );
+            let jaxpr = if nested {
+                // Only the nested branch declares an effect. A shallow check
+                // would incorrectly treat the parent cond as foldable.
+                Jaxpr::new(
+                    vec![VarId(0)],
+                    vec![],
+                    vec![VarId(1)],
+                    vec![Equation {
+                        primitive: Primitive::Cond,
+                        inputs: smallvec![
+                            Atom::Lit(fj_core::Literal::Bool(true)),
+                            Atom::Var(VarId(0))
+                        ],
+                        outputs: smallvec![VarId(1)],
+                        effects: vec![],
+                        params: Default::default(),
+                        sub_jaxprs: vec![
+                            effectful,
+                            Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(0)], vec![]),
+                        ],
+                    }],
+                )
+            } else {
+                effectful
+            };
+            let wrapped = jit(jaxpr)
+                .with_static_argnums(&[0])
+                .with_wave_parallel(parallel)
+                .with_ffi_registry(registry.clone());
+            let initial_calls = CALLS.load(Ordering::SeqCst);
+            for iteration in 0..3 {
+                let result = wrapped
+                    .call_with_dispatch(vec![Value::scalar_f64(7.0)])
+                    .expect("effectful static JIT must execute on every call");
+                assert_eq!(
+                    CALLS.load(Ordering::SeqCst),
+                    initial_calls + iteration + 1,
+                    "nested={nested}, parallel={parallel}, iteration={iteration}"
+                );
+                assert!(result.staged_program().is_none());
+                assert_eq!(result.outputs, vec![Value::scalar_f64(0.0)]);
+                if iteration > 0 {
+                    assert!(result.cache_hit());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn api_grad_square_strict() {
     let jaxpr = build_program(ProgramSpec::Square);
     let result = grad(jaxpr)
@@ -244,6 +535,174 @@ fn stacking_jit_grad() {
     let d = result[0].as_f64_scalar().expect("scalar");
     assert!((d - 8.0).abs() < 1e-3);
     log_pass("stacking_jit_grad", &("jit_grad", "square", 4.0));
+}
+
+#[test]
+fn stacking_static_jit_grad_preserves_original_argnums() {
+    // The unused static argument must not shift the index of x.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2)],
+        vec![Equation {
+            primitive: Primitive::Mul,
+            inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(1))],
+            outputs: smallvec![VarId(2)],
+            effects: vec![],
+            params: Default::default(),
+            sub_jaxprs: vec![],
+        }],
+    );
+    let wrapped = jit(jaxpr)
+        .with_static_argnums(&[0])
+        .compose_grad()
+        .with_grad_argnums(&[1])
+        .with_finite_diff_grad_fallback(false);
+    for x in [2.0, 5.0] {
+        let result = wrapped
+            .call(vec![Value::scalar_f64(17.0), Value::scalar_f64(x)])
+            .expect("static argument elimination must not change grad argnums");
+        assert_eq!(result, vec![Value::scalar_f64(2.0 * x)]);
+    }
+}
+
+#[test]
+fn stacking_static_jit_grad_does_not_differentiate_a_residual() {
+    // f(x, s) = x * s^2, with s static. Staging moves s^2 in front of x;
+    // treating that residual as argnum=0 incorrectly returns x instead of s^2.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3)],
+        vec![
+            Equation {
+                primitive: Primitive::Mul,
+                inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(1))],
+                outputs: smallvec![VarId(2)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+            Equation {
+                primitive: Primitive::Mul,
+                inputs: smallvec![Atom::Var(VarId(0)), Atom::Var(VarId(2))],
+                outputs: smallvec![VarId(3)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+        ],
+    );
+    let wrapped = jit(jaxpr)
+        .with_static_argnums(&[1])
+        .compose_grad()
+        .with_finite_diff_grad_fallback(false);
+    for (x, s) in [(2.0, 3.0), (5.0, 3.0), (5.0, 4.0)] {
+        let result = wrapped
+            .call(vec![Value::scalar_f64(x), Value::scalar_f64(s)])
+            .expect("grad must differentiate the original dynamic input");
+        assert_eq!(result, vec![Value::scalar_f64(s * s)]);
+    }
+}
+
+#[test]
+fn stacking_static_jit_value_and_grad_preserves_known_primal() {
+    // f(s, x) = s^2 still has a value and a zero x derivative when s is static.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2)],
+        vec![Equation {
+            primitive: Primitive::Mul,
+            inputs: smallvec![Atom::Var(VarId(0)), Atom::Var(VarId(0))],
+            outputs: smallvec![VarId(2)],
+            effects: vec![],
+            params: Default::default(),
+            sub_jaxprs: vec![],
+        }],
+    );
+    let result = jit(jaxpr)
+        .with_static_argnums(&[0])
+        .compose_grad()
+        .with_grad_argnums(&[1])
+        .with_compile_option("value_and_grad", "true")
+        .with_finite_diff_grad_fallback(false)
+        .call(vec![Value::scalar_f64(3.0), Value::scalar_f64(5.0)])
+        .expect("a static primal output must survive value_and_grad");
+    assert_eq!(result, vec![Value::scalar_f64(9.0), Value::scalar_f64(0.0)]);
+}
+
+#[test]
+fn stacking_static_jit_vmap_preserves_known_outputs_and_axes() {
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(0), VarId(1)],
+        vec![],
+    );
+    let result = jit(jaxpr)
+        .with_static_argnums(&[0])
+        .compose_vmap()
+        .with_vmap_in_axes("none,0")
+        .with_vmap_out_axes("none,0")
+        .call(vec![
+            Value::scalar_f64(13.0),
+            Value::vector_f64(&[2.0, 5.0]).expect("vector"),
+        ])
+        .expect("static argument elimination must not change vmap axes or outputs");
+    assert_eq!(
+        result,
+        vec![
+            Value::scalar_f64(13.0),
+            Value::vector_f64(&[2.0, 5.0]).expect("vector"),
+        ]
+    );
+}
+
+#[test]
+fn stacking_static_jit_vmap_does_not_fold_across_mapped_axis() {
+    // vmap(f)(x, s) = x + row_sum(s). The static s tensor must be sliced by
+    // vmap before its reduction, rather than reduced over the entire batch.
+    let jaxpr = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3)],
+        vec![
+            Equation {
+                primitive: Primitive::ReduceSum,
+                inputs: smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec![VarId(2)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+            Equation {
+                primitive: Primitive::Add,
+                inputs: smallvec![Atom::Var(VarId(0)), Atom::Var(VarId(2))],
+                outputs: smallvec![VarId(3)],
+                effects: vec![],
+                params: Default::default(),
+                sub_jaxprs: vec![],
+            },
+        ],
+    );
+    let wrapped = jit(jaxpr)
+        .with_static_argnums(&[1])
+        .compose_vmap()
+        .with_vmap_in_axes("0,0");
+    let static_rows = Value::Tensor(
+        TensorValue::new_f64_values(Shape { dims: vec![2, 2] }, vec![3.0, 4.0, 5.0, 6.0])
+            .expect("static rows"),
+    );
+    for (xs, expected) in [([1.0, 2.0], [8.0, 13.0]), ([10.0, 20.0], [17.0, 31.0])] {
+        let result = wrapped
+            .call(vec![
+                Value::vector_f64(&xs).expect("vector"),
+                static_rows.clone(),
+            ])
+            .expect("vmap must run before specializing mapped values");
+        assert_eq!(result, vec![Value::vector_f64(&expected).expect("vector")]);
+    }
 }
 
 #[test]
