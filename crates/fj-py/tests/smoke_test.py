@@ -1351,6 +1351,134 @@ def test_callable_tensor_captures():
     assert gradient.as_f64_list() == [2.0, 3.0, 5.0]
 
 
+def test_callable_tracer_concretization():
+    """Python cannot pick a control-flow branch from an abstract tracer."""
+
+    def branch(x):
+        return x if x > 0 else -x
+
+    def loop(x):
+        while x > 0:
+            return x
+        return -x
+
+    functions = [
+        branch,
+        loop,
+        lambda x: bool(x),
+        lambda x: not x,
+        lambda x: x and 2.0,
+        lambda x: x or 2.0,
+        lambda x: min(x, 0.0),
+        lambda x: max(x, 0.0),
+        lambda x: 0 < x < 2,
+        lambda x: int(x),
+        lambda x: float(x),
+        lambda x: operator.index(x),
+    ]
+    for function in functions:
+        for transform in [fj.make_jaxpr, fj.jit, fj.grad, fj.eval_shape, fj.vmap]:
+            value = (
+                fj.Array.vector_f64([-3.0, 0.0, 3.0])
+                if transform is fj.vmap
+                else fj.Array.scalar_f64(-3.0)
+            )
+            try:
+                transform(function, [value])
+            except TypeError as exc:
+                assert "Tracer" in str(exc)
+            else:
+                raise AssertionError("a tracer must never supply Python truthiness")
+
+    # Static shape decisions remain legal, including after failed traces.
+    (result,) = fj.jit(
+        lambda x: x.square() if x.ndim == 0 else x.sum(),
+        [fj.Array.scalar_f64(-3.0)],
+    )
+    assert result.item() == 9.0
+
+
+def test_callable_scalar_and_constant_types():
+    """Weak scalars promote by numeric kind; typed constants retain precision."""
+    integer = fj.Array.scalar_i64(3)
+    (result,) = fj.jit(lambda x: x + 0.5, [integer])
+    assert result.dtype == "F64" and result.item() == 3.5
+    (result,) = fj.jit(lambda x: 0.5 - x, [integer])
+    assert result.item() == -2.5
+    (comparison,) = fj.jit(lambda x: x == 3.5, [integer])
+    assert comparison.dtype == "Bool" and comparison.item() is False
+
+    (result,) = fj.jit(lambda x: x + 2, [integer.astype("bool")])
+    assert result.dtype == "I64" and result.item() == 3
+    (result,) = fj.jit(lambda x: x + 0.5, [fj.Array.vector_i64([1, 2, 3])])
+    assert result.dtype == "F64" and result.as_f64_list() == [1.5, 2.5, 3.5]
+
+    single = fj.Array.scalar_f64(3.0).astype("float32")
+    (result,) = fj.jit(lambda x: x + 0.5, [single])
+    assert result.dtype == "F32" and result.item() == 3.5
+    (result,) = fj.jit(lambda x: x + (0.5 + 2j), [single])
+    assert result.dtype == "Complex64" and result.item() == 3.5 + 2j
+    double_constant = fj.Array.scalar_f64(0.5)
+    (result,) = fj.jit(lambda x: x + double_constant, [single])
+    assert result.dtype == "F64" and result.item() == 3.5
+
+    for value, expected in [(3.0, 2.5), (-3.0, -1.5)]:
+        (result,) = fj.jit(
+            lambda x: (x > 0).select(2.5, -1.5), [fj.Array.scalar_f64(value)]
+        )
+        assert result.dtype == "F64" and result.item() == expected
+    (result,) = fj.jit(lambda x: (x > 0).select(x, 0.5), [single])
+    assert result.dtype == "F32" and result.item() == 3.0
+    (result,) = fj.jit(lambda x: (x > 0).select(0.5, x), [single])
+    assert result.dtype == "F32" and result.item() == 0.5
+
+    returned = fj.jit(lambda x: (0.5, 9007199254740993, True), [single])
+    assert [value.dtype for value in returned] == ["F64", "I64", "Bool"]
+    assert [value.item() for value in returned] == [0.5, 9007199254740993, True]
+    returned = fj.jit(lambda: (0.5, 2, False, 1 + 2j), [])
+    assert [value.dtype for value in returned] == ["F64", "I64", "Bool", "Complex128"]
+    assert [value.item() for value in returned] == [0.5, 2, False, 1 + 2j]
+
+    try:
+        fj.jit(lambda x: x + 2**32, [integer.astype("int32")])
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError("a weak integer must not wrap to fit an array dtype")
+
+
+def test_symbolic_product_transforms_preserve_example_avals():
+    """Symbolic derivatives retain examples' shapes and precision at exact zeros."""
+    cases = [
+        (lambda x: x.prod(axis=-1), [6.0, 0.0, 0.0], 6.0, [22.0, 3.0, 2.0]),
+        (lambda x: x.cumprod(-1).sum(), [9.0, 0.0, 0.0], 9.0, [26.0, 4.0, 2.0]),
+    ]
+    for dtype, name in [("float32", "F32"), ("float64", "F64")]:
+        x = fj.Array.vector_f64([0.0, 2.0, 3.0]).astype(dtype)
+        tangent = fj.Array.vector_f64([1.0, 4.0, 5.0]).astype(dtype)
+        for function, expected_grad, expected_jvp, expected_hvp in cases:
+            program = fj.make_jaxpr(function, [x])
+            for target in [function, program]:
+                primal, derivative = fj.jit(fj.jvp_to_jaxpr(target, [x]), [x, tangent])
+                assert primal.item() == 0.0
+                assert derivative.dtype == name and derivative.item() == expected_jvp
+                (gradient,) = fj.jit(fj.grad_to_jaxpr(target, [x]), [x])
+                assert gradient.dtype == name and gradient.as_f64_list() == expected_grad
+                (hvp,) = fj.jit(fj.hvp_to_jaxpr(target, [x]), [x, tangent])
+                assert hvp.dtype == name and hvp.as_f64_list() == expected_hvp
+
+        def scalar_product(x, y):
+            return x.reshape(1).concatenate(
+                [y.reshape(1), (x + y).reshape(1)], 0
+            ).prod()
+
+        args = [fj.Array.scalar_f64(value).astype(dtype) for value in [0.0, 2.0]]
+        for target in [scalar_product, fj.make_jaxpr(scalar_product, args)]:
+            hessian = fj.jit(fj.hessian_to_jaxpr(target, args), args)
+            assert [value.item() for value in hessian] == [4.0, 4.0, 4.0, 0.0]
+            assert all(value.dtype == name for value in hessian)
+
+
 def test_vmap():
     """Test vmap of add_one."""
     jaxpr = fj.make_jaxpr_add_one()
@@ -1500,6 +1628,9 @@ if __name__ == "__main__":
     test_named_helpers()
     test_local_context_helpers()
     test_callable_tensor_captures()
+    test_callable_tracer_concretization()
+    test_callable_scalar_and_constant_types()
+    test_symbolic_product_transforms_preserve_example_avals()
     test_vmap()
     test_vmap_axes_and_empty_batches()
     test_pmap_fails_closed()

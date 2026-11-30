@@ -3,7 +3,8 @@
 use pyo3::class::basic::CompareOp;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyFrozenSet, PyList, PySet, PySlice, PySliceMethods, PyTuple,
+    PyBool, PyBytes, PyComplex, PyDict, PyFrozenSet, PyInt, PyList, PySet, PySlice,
+    PySliceMethods, PyTuple,
 };
 
 use fj_core::{DType, Jaxpr, Literal, ProgramSpec, Shape, TensorValue, Value, build_program};
@@ -556,19 +557,19 @@ impl PyJaxpr {
     }
 
     fn pretty_print(&self) -> String {
-        self.inner.canonical_fingerprint().to_owned()
+        self.inner.canonical_fingerprint()
     }
 
     fn canonical_fingerprint(&self) -> String {
-        self.inner.canonical_fingerprint().to_owned()
+        self.inner.canonical_fingerprint()
     }
 
     fn __repr__(&self) -> String {
-        self.inner.canonical_fingerprint().to_owned()
+        self.inner.canonical_fingerprint()
     }
 
     fn __str__(&self) -> String {
-        self.inner.canonical_fingerprint().to_owned()
+        self.inner.canonical_fingerprint()
     }
 }
 
@@ -585,6 +586,16 @@ impl PyTracer {
 
     fn coerce_other(&self, other: &Bound<'_, PyAny>) -> PyResult<fj_trace::TracerRef> {
         py_any_to_tracer(&self.inner, other)
+    }
+
+    fn concretization_error(&self, conversion: &str) -> PyErr {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "Cannot convert a FrankenJAX Tracer to {conversion}: its value is unknown during \
+             tracing (dtype={:?}, shape={:?}). Use traced array operations such as select \
+             for data-dependent choices, and ordinary Python values for static control flow.",
+            self.inner.aval().dtype,
+            self.inner.aval().shape.dims,
+        ))
     }
 
     fn unary_primitive(&self, primitive: fj_core::Primitive) -> PyResult<Self> {
@@ -672,6 +683,24 @@ impl PyTracer {
             .transpose(None)
             .map(Self::from_tracer)
             .map_err(trace_error_to_py_err)
+    }
+
+    // Without __bool__, Python treats every Tracer object as true. That silently
+    // specializes if/while/and/or and chained comparisons to the wrong program.
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(self.concretization_error("bool"))
+    }
+
+    fn __int__(&self) -> PyResult<i64> {
+        Err(self.concretization_error("int"))
+    }
+
+    fn __float__(&self) -> PyResult<f64> {
+        Err(self.concretization_error("float"))
+    }
+
+    fn __index__(&self) -> PyResult<isize> {
+        Err(self.concretization_error("an integer index"))
     }
 
     fn __add__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -982,8 +1011,19 @@ impl PyTracer {
     }
 
     fn select(&self, on_true: &Bound<'_, PyAny>, on_false: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let t = self.coerce_other(on_true)?;
-        let f = self.coerce_other(on_false)?;
+        // Branch literals follow the value branch's precision, not the boolean
+        // predicate's dtype. Two literal branches keep their own numeric types.
+        let branch_dtype = [on_true, on_false].into_iter().find_map(|branch| {
+            if let Ok(tracer) = branch.extract::<PyRef<'_, PyTracer>>() {
+                Some(tracer.inner.aval().dtype)
+            } else if let Ok(value) = branch.extract::<PyRef<'_, PyValue>>() {
+                Some(value.inner.dtype())
+            } else {
+                None
+            }
+        });
+        let t = py_any_to_tracer_with_dtype(&self.inner, on_true, branch_dtype)?;
+        let f = py_any_to_tracer_with_dtype(&self.inner, on_false, branch_dtype)?;
         self.inner
             .select(&t, &f)
             .map(Self::from_tracer)
@@ -2824,86 +2864,96 @@ fn extract_optional_reduce_axes(
     })
 }
 
-fn literal_for_target_dtype(value_f64: f64, value_i64: Option<i64>, dtype: DType) -> Literal {
-    match dtype {
-        DType::BF16 => Literal::from_bf16_f32(value_f64 as f32),
-        DType::F16 => Literal::from_f16_f32(value_f64 as f32),
-        DType::F32 => Literal::from_f32(value_f64 as f32),
-        DType::F64 => Literal::from_f64(value_f64),
-        DType::I32 => Literal::I32(value_i64.unwrap_or(value_f64 as i64) as i32),
-        DType::I64 => Literal::I64(value_i64.unwrap_or(value_f64 as i64)),
-        DType::U32 => Literal::U32(value_i64.unwrap_or(value_f64 as i64) as u32),
-        DType::U64 => Literal::U64(value_i64.unwrap_or(value_f64 as i64) as u64),
-        DType::Bool => Literal::Bool(value_f64 != 0.0),
-        DType::Complex64 => Literal::from_complex64(value_f64 as f32, 0.0),
-        DType::Complex128 => Literal::from_complex128(value_f64, 0.0),
+fn python_float_literal(value: f64, target_dtype: Option<DType>) -> Literal {
+    // Weak Python floats can adopt a floating/complex array's precision, but
+    // must never be truncated to integers or collapsed to boolean truthiness.
+    match target_dtype {
+        Some(DType::BF16) => Literal::from_bf16_f64(value),
+        Some(DType::F16) => Literal::from_f16_f64(value),
+        Some(DType::F32) => Literal::from_f32(value as f32),
+        Some(DType::Complex64) => Literal::from_complex64(value as f32, 0.0),
+        Some(DType::Complex128) => Literal::from_complex128(value, 0.0),
+        _ => Literal::from_f64(value),
     }
 }
 
-fn bind_rust_value_to_tracer(
-    anchor: &fj_trace::TracerRef,
-    value: &Value,
-) -> PyResult<fj_trace::TracerRef> {
-    let target_dtype = anchor.aval().dtype;
-    match value {
-        Value::Scalar(lit) => {
-            let coerced = match (*lit, target_dtype) {
-                (Literal::I64(v), DType::F64 | DType::F32 | DType::F16 | DType::BF16) => {
-                    literal_for_target_dtype(v as f64, Some(v), target_dtype)
-                }
-                (Literal::I32(v), DType::F64 | DType::F32 | DType::F16 | DType::BF16) => {
-                    literal_for_target_dtype(f64::from(v), Some(i64::from(v)), target_dtype)
-                }
-                (Literal::F64Bits(bits), DType::F32 | DType::F16 | DType::BF16) => {
-                    literal_for_target_dtype(f64::from_bits(bits), None, target_dtype)
-                }
-                _ => *lit,
-            };
-            anchor.bind_literal(coerced).map_err(trace_error_to_py_err)
-        }
-        Value::Tensor(_) => anchor
-            .bind_constant(value.clone())
-            .map_err(trace_error_to_py_err),
+fn python_int_literal(obj: &Bound<'_, PyAny>, target_dtype: Option<DType>) -> PyResult<Literal> {
+    // Extract into the actual integral dtype so Python reports OverflowError
+    // instead of silently wrapping a wide integer or rounding it through f64.
+    match target_dtype {
+        Some(DType::I32) => obj.extract().map(Literal::I32),
+        Some(DType::U32) => obj.extract().map(Literal::U32),
+        Some(DType::U64) => obj.extract().map(Literal::U64),
+        None | Some(DType::Bool | DType::I64) => obj.extract().map(Literal::I64),
+        _ => obj
+            .extract::<f64>()
+            .map(|value| python_float_literal(value, target_dtype)),
     }
+}
+
+fn py_constant_value(obj: &Bound<'_, PyAny>, target_dtype: Option<DType>) -> PyResult<Value> {
+    if let Ok(value) = obj.extract::<PyRef<'_, PyValue>>() {
+        value.ensure_not_deleted()?;
+        // Arrays carry explicit dtypes even when rank zero. Weak-scalar
+        // coercion applies only to Python numbers, never to a typed PyValue.
+        return Ok(value.inner.clone());
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return obj.extract().map(|value| Value::Scalar(Literal::Bool(value)));
+    }
+    // Recognize Python int before attempting extraction so an overflow cannot
+    // fall through to the float conversion and silently change the value.
+    if obj.is_instance_of::<PyInt>() || obj.extract::<i64>().is_ok() {
+        return python_int_literal(obj, target_dtype).map(Value::Scalar);
+    }
+    if let Ok(value) = obj.downcast::<PyComplex>() {
+        let literal = match target_dtype {
+            Some(DType::BF16 | DType::F16 | DType::F32 | DType::Complex64) => {
+                Literal::from_complex64(value.real() as f32, value.imag() as f32)
+            }
+            _ => Literal::from_complex128(value.real(), value.imag()),
+        };
+        return Ok(Value::Scalar(literal));
+    }
+    if let Ok(value) = obj.extract::<f64>() {
+        return Ok(Value::Scalar(python_float_literal(value, target_dtype)));
+    }
+    if let Ok(values) = obj.extract::<Vec<f64>>() {
+        return Value::vector_f64(&values).map_err(value_error);
+    }
+    let type_repr: String = obj.get_type().repr()?.extract()?;
+    Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
+        "unsupported operand type {type_repr} in traced FrankenJAX expression"
+    )))
 }
 
 fn py_any_to_tracer(
     anchor: &fj_trace::TracerRef,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<fj_trace::TracerRef> {
+    py_any_to_tracer_with_dtype(anchor, obj, Some(anchor.aval().dtype))
+}
+
+fn py_any_to_tracer_with_dtype(
+    anchor: &fj_trace::TracerRef,
+    obj: &Bound<'_, PyAny>,
+    target_dtype: Option<DType>,
+) -> PyResult<fj_trace::TracerRef> {
     if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
         return Ok(tracer.inner.clone());
     }
-    if let Ok(pv) = obj.extract::<PyRef<'_, PyValue>>() {
-        pv.ensure_not_deleted()?;
-        return bind_rust_value_to_tracer(anchor, &pv.inner);
+    anchor
+        .bind_constant(py_constant_value(obj, target_dtype)?)
+        .map_err(trace_error_to_py_err)
+}
+
+fn py_output_to_tracer(obj: &Bound<'_, PyAny>) -> PyResult<fj_trace::TracerRef> {
+    if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
+        return Ok(tracer.inner.clone());
     }
-    let target_dtype = anchor.aval().dtype;
-    if obj.is_instance_of::<PyBool>() {
-        let b = obj.extract::<bool>()?;
-        let lit = if target_dtype == DType::Bool {
-            Literal::Bool(b)
-        } else {
-            literal_for_target_dtype(if b { 1.0 } else { 0.0 }, Some(i64::from(b)), target_dtype)
-        };
-        return anchor.bind_literal(lit).map_err(trace_error_to_py_err);
-    }
-    if let Ok(int_val) = obj.extract::<i64>() {
-        let lit = literal_for_target_dtype(int_val as f64, Some(int_val), target_dtype);
-        return anchor.bind_literal(lit).map_err(trace_error_to_py_err);
-    }
-    if let Ok(float_val) = obj.extract::<f64>() {
-        let lit = literal_for_target_dtype(float_val, None, target_dtype);
-        return anchor.bind_literal(lit).map_err(trace_error_to_py_err);
-    }
-    if let Ok(float_vec) = obj.extract::<Vec<f64>>() {
-        let val = Value::vector_f64(&float_vec).map_err(value_error)?;
-        return bind_rust_value_to_tracer(anchor, &val);
-    }
-    let type_repr: String = obj.get_type().repr()?.extract()?;
-    Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-        "unsupported operand type {type_repr} in traced FrankenJAX expression"
-    )))
+    // A returned constant has no operand whose dtype it should adopt. Binding
+    // to the active context also supports callables with no dynamic inputs.
+    fj_trace::TracerRef::constant(py_constant_value(obj, None)?).map_err(trace_error_to_py_err)
 }
 
 #[pymethods]
@@ -2975,6 +3025,20 @@ impl PyFloat0DType {
 
 fn py_values_to_rust(args: Vec<PyValue>) -> Vec<Value> {
     args.into_iter().map(|pv| pv.inner).collect()
+}
+
+fn py_values_to_avals(args: &[PyValue]) -> PyResult<Vec<fj_core::AbstractValue>> {
+    args.iter()
+        .map(|arg| {
+            arg.ensure_not_deleted()?;
+            Ok(fj_core::AbstractValue {
+                dtype: arg.inner.dtype(),
+                shape: Shape {
+                    dims: arg.shape_dims(),
+                },
+            })
+        })
+        .collect()
 }
 
 fn py_values_from_rust(values: Vec<Value>) -> Vec<PyValue> {
@@ -4717,45 +4781,13 @@ fn resolve_target_with_avals(
                     }
                     let call_args = PyTuple::new(py, py_tracers)?;
                     let ret = target.call1(call_args)?;
-                    if let Ok(single) = ret.extract::<PyRef<'_, PyTracer>>() {
-                        return Ok(vec![single.inner.clone()]);
-                    }
                     if let Ok(tuple) = ret.downcast::<PyTuple>() {
-                        let mut out = Vec::with_capacity(tuple.len());
-                        for item in tuple.iter() {
-                            if let Ok(tr) = item.extract::<PyRef<'_, PyTracer>>() {
-                                out.push(tr.inner.clone());
-                            } else if let Some(anchor) = tracers.first() {
-                                out.push(py_any_to_tracer(anchor, &item)?);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                                    "zero-argument traced Python callable must return Tracer outputs",
-                                ));
-                            }
-                        }
-                        return Ok(out);
+                        return tuple.iter().map(|item| py_output_to_tracer(&item)).collect();
                     }
                     if let Ok(list) = ret.downcast::<PyList>() {
-                        let mut out = Vec::with_capacity(list.len());
-                        for item in list.iter() {
-                            if let Ok(tr) = item.extract::<PyRef<'_, PyTracer>>() {
-                                out.push(tr.inner.clone());
-                            } else if let Some(anchor) = tracers.first() {
-                                out.push(py_any_to_tracer(anchor, &item)?);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                                    "zero-argument traced Python callable must return Tracer outputs",
-                                ));
-                            }
-                        }
-                        return Ok(out);
+                        return list.iter().map(|item| py_output_to_tracer(&item)).collect();
                     }
-                    if let Some(anchor) = tracers.first() {
-                        return Ok(vec![py_any_to_tracer(anchor, &ret)?]);
-                    }
-                    Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                        "traced Python callable must return a Tracer or sequence of Tracers",
-                    ))
+                    Ok(vec![py_output_to_tracer(&ret)?])
                 })();
                 match run {
                     Ok(out_tracers) => Ok(out_tracers),
@@ -5749,7 +5781,11 @@ fn py_jvp_to_jaxpr(
     example_args: Option<Vec<PyValue>>,
 ) -> PyResult<PyJaxpr> {
     let jaxpr = resolve_target_to_jaxpr(py, target, example_args.as_deref())?;
-    let lowered = fj_api::jvp_to_jaxpr(&jaxpr).map_err(runtime_error)?;
+    let lowered = match example_args.as_deref() {
+        Some(args) => fj_api::build_jvp_jaxpr_with_avals(&jaxpr, &py_values_to_avals(args)?),
+        None => fj_api::jvp_to_jaxpr(&jaxpr),
+    }
+    .map_err(runtime_error)?;
     Ok(PyJaxpr { inner: lowered })
 }
 
@@ -5760,7 +5796,14 @@ fn py_grad_to_jaxpr(
     example_args: Option<Vec<PyValue>>,
 ) -> PyResult<PyJaxpr> {
     let jaxpr = resolve_target_to_jaxpr(py, target, example_args.as_deref())?;
-    let lowered = fj_api::grad_to_jaxpr(&jaxpr).map_err(runtime_error)?;
+    let lowered = match example_args.as_deref() {
+        Some(args) => {
+            let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
+            fj_api::build_grad_jaxpr_with_avals(&jaxpr, &argnums, &py_values_to_avals(args)?)
+        }
+        None => fj_api::grad_to_jaxpr(&jaxpr),
+    }
+    .map_err(runtime_error)?;
     Ok(PyJaxpr { inner: lowered })
 }
 
@@ -5771,7 +5814,14 @@ fn py_hvp_to_jaxpr(
     example_args: Option<Vec<PyValue>>,
 ) -> PyResult<PyJaxpr> {
     let jaxpr = resolve_target_to_jaxpr(py, target, example_args.as_deref())?;
-    let lowered = fj_api::hvp_to_jaxpr(&jaxpr).map_err(runtime_error)?;
+    let lowered = match example_args.as_deref() {
+        Some(args) => {
+            let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
+            fj_api::build_hvp_jaxpr_with_avals(&jaxpr, &argnums, &py_values_to_avals(args)?)
+        }
+        None => fj_api::hvp_to_jaxpr(&jaxpr),
+    }
+    .map_err(runtime_error)?;
     Ok(PyJaxpr { inner: lowered })
 }
 
@@ -5782,7 +5832,14 @@ fn py_hessian_to_jaxpr(
     example_args: Option<Vec<PyValue>>,
 ) -> PyResult<PyJaxpr> {
     let jaxpr = resolve_target_to_jaxpr(py, target, example_args.as_deref())?;
-    let lowered = fj_api::hessian_to_jaxpr(&jaxpr).map_err(runtime_error)?;
+    let lowered = match example_args.as_deref() {
+        Some(args) => {
+            let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
+            fj_api::build_hessian_jaxpr_with_avals(&jaxpr, &argnums, &py_values_to_avals(args)?)
+        }
+        None => fj_api::hessian_to_jaxpr(&jaxpr),
+    }
+    .map_err(runtime_error)?;
     Ok(PyJaxpr { inner: lowered })
 }
 
@@ -8191,6 +8248,298 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_callable_rejects_tracer_concretization() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                pyo3::ffi::c_str!(
+                    "def branch(x):\n    return x if x > 0 else -x\n\ndef loop(x):\n    while x > 0:\n        return x\n    return -x\n\ndef chained(x):\n    return 0 < x < 2\n\nfunctions = [branch, loop, chained, lambda x: bool(x), lambda x: not x, lambda x: x and 2.0, lambda x: x or 2.0, lambda x: min(x, 0.0), lambda x: max(x, 0.0), lambda x: int(x), lambda x: float(x), lambda x: range(x)]\n"
+                ),
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let functions = locals.get_item("functions").unwrap().unwrap();
+            for function in functions.downcast::<PyList>().unwrap().iter() {
+                for value in [-3.0, 0.0, 3.0] {
+                    let error = py_make_jaxpr(
+                        py,
+                        &function,
+                        Some(vec![PyValue::scalar_f64(value)]),
+                    )
+                    .err()
+                    .expect("Python control flow must not choose a branch from tracer identity");
+                    assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+                    assert!(error.to_string().contains("Tracer"), "{error}");
+                }
+            }
+
+            // A failed trace must not leave a frame behind or prevent static control flow.
+            let static_branch = py
+                .eval(
+                    pyo3::ffi::c_str!("lambda x: x.square() if x.ndim == 0 else x.sum()"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let result = py_jit(py, &static_branch, vec![PyValue::scalar_f64(-3.0)]).unwrap();
+            assert_eq!(result[0].as_f64(), Some(9.0));
+        });
+    }
+
+    #[test]
+    fn python_callable_scalar_promotion_preserves_numeric_categories() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let add_half = py
+                .eval(pyo3::ffi::c_str!("lambda x: x + 0.5"), None, None)
+                .unwrap();
+            let result = py_jit(py, &add_half, vec![PyValue::scalar_i64(3)]).unwrap();
+            assert_eq!(result[0].inner, Value::scalar_f64(3.5));
+            let result = py_jit(
+                py,
+                &add_half,
+                vec![PyValue::vector_i64(vec![1, 2, 3]).unwrap()],
+            )
+            .unwrap();
+            assert_eq!(result[0].inner, Value::vector_f64(&[1.5, 2.5, 3.5]).unwrap());
+
+            let reverse_sub = py
+                .eval(pyo3::ffi::c_str!("lambda x: 0.5 - x"), None, None)
+                .unwrap();
+            let result = py_jit(py, &reverse_sub, vec![PyValue::scalar_i64(3)]).unwrap();
+            assert_eq!(result[0].inner, Value::scalar_f64(-2.5));
+
+            let add_two = py
+                .eval(pyo3::ffi::c_str!("lambda x: x + 2"), None, None)
+                .unwrap();
+            let result = py_jit(
+                py,
+                &add_two,
+                vec![PyValue::from_value(Value::Scalar(Literal::Bool(true)))],
+            )
+            .unwrap();
+            assert_eq!(result[0].inner, Value::scalar_i64(3));
+
+            // Weak Python scalars retain an explicitly supplied floating-point precision.
+            for literal in [
+                Literal::from_bf16_f32(3.0),
+                Literal::from_f16_f32(3.0),
+                Literal::from_f32(3.0),
+                Literal::from_f64(3.0),
+            ] {
+                let input = Value::Scalar(literal);
+                let result = py_jit(py, &add_half, vec![PyValue::from_value(input.clone())])
+                    .unwrap();
+                assert_eq!(result[0].inner.dtype(), input.dtype());
+                assert_eq!(result[0].as_f64(), Some(3.5));
+            }
+
+            let overflow = py
+                .eval(pyo3::ffi::c_str!("lambda x: x + 4294967296"), None, None)
+                .unwrap();
+            let error = py_jit(
+                py,
+                &overflow,
+                vec![PyValue::from_value(Value::scalar_i32(1))],
+            )
+            .err()
+            .expect("out-of-range Python integers must not wrap during tracing");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py));
+        });
+    }
+
+    #[test]
+    fn python_callable_constants_keep_their_declared_types() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("constant", Py::new(py, PyValue::scalar_f64(0.5)).unwrap())
+                .unwrap();
+            let add_constant = py
+                .eval(pyo3::ffi::c_str!("lambda x: x + constant"), Some(&locals), None)
+                .unwrap();
+            let float32 = PyValue::from_value(Value::Scalar(Literal::from_f32(3.0)));
+            let result = py_jit(py, &add_constant, vec![float32.clone()]).unwrap();
+            assert_eq!(result[0].inner, Value::scalar_f64(3.5));
+
+            let output_constants = py
+                .eval(
+                    pyo3::ffi::c_str!("lambda x: (0.5, 9007199254740993, True, constant)"),
+                    Some(&locals),
+                    None,
+                )
+                .unwrap();
+            let result = py_jit(py, &output_constants, vec![float32]).unwrap();
+            assert_eq!(result[0].inner, Value::scalar_f64(0.5));
+            assert_eq!(result[1].inner, Value::scalar_i64(9_007_199_254_740_993));
+            assert_eq!(result[2].inner, Value::Scalar(Literal::Bool(true)));
+            assert_eq!(result[3].inner, Value::scalar_f64(0.5));
+
+            let no_inputs = py
+                .eval(pyo3::ffi::c_str!("lambda: (0.5, 2, False)"), None, None)
+                .unwrap();
+            let result = py_jit(py, &no_inputs, Vec::new()).unwrap();
+            assert_eq!(result[0].inner, Value::scalar_f64(0.5));
+            assert_eq!(result[1].inner, Value::scalar_i64(2));
+            assert_eq!(result[2].inner, Value::Scalar(Literal::Bool(false)));
+        });
+    }
+
+    #[test]
+    fn python_callable_select_coerces_constants_against_branches() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let numeric_branches = py
+                .eval(
+                    pyo3::ffi::c_str!("lambda x: (x > 0).select(2.5, -1.5)"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            for (input, expected) in [(3.0, 2.5), (-3.0, -1.5)] {
+                let result = py_jit(py, &numeric_branches, vec![PyValue::scalar_f64(input)])
+                    .unwrap();
+                assert_eq!(result[0].inner, Value::scalar_f64(expected));
+            }
+
+            let mixed_branches = py
+                .eval(
+                    pyo3::ffi::c_str!("lambda x: (x > 0).select(x, 0.5)"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            for (input, expected) in [(3.0, 3.0), (-3.0, 0.5)] {
+                let result = py_jit(
+                    py,
+                    &mixed_branches,
+                    vec![PyValue::from_value(Value::Scalar(Literal::from_f32(input)))],
+                )
+                .unwrap();
+                assert_eq!(result[0].inner, Value::Scalar(Literal::from_f32(expected)));
+            }
+        });
+    }
+
+    #[test]
+    fn python_symbolic_product_transforms_preserve_example_avals() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let product = py
+                .eval(pyo3::ffi::c_str!("lambda x: x.prod(axis=-1)"), None, None)
+                .unwrap();
+            let cumulative = py
+                .eval(
+                    pyo3::ffi::c_str!("lambda x: x.cumprod(-1).sum()"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            for dtype in [DType::F32, DType::F64] {
+                let vector = |values: &[f64]| {
+                    PyValue::from_value(Value::Tensor(
+                        TensorValue::new(
+                            dtype,
+                            Shape { dims: vec![3] },
+                            values
+                                .iter()
+                                .map(|&value| {
+                                    if dtype == DType::F32 {
+                                        Literal::from_f32(value as f32)
+                                    } else {
+                                        Literal::from_f64(value)
+                                    }
+                                })
+                                .collect(),
+                        )
+                        .unwrap(),
+                    ))
+                };
+                let x = vector(&[0.0, 2.0, 3.0]);
+                let tangent = vector(&[1.0, 4.0, 5.0]);
+                for (function, expected_grad, expected_jvp, expected_hvp) in [
+                    (&product, [6.0, 0.0, 0.0], 6.0, [22.0, 3.0, 2.0]),
+                    (&cumulative, [9.0, 0.0, 0.0], 9.0, [26.0, 4.0, 2.0]),
+                ] {
+                    let program = Py::new(
+                        py,
+                        py_make_jaxpr(py, function, Some(vec![x.clone()])).unwrap(),
+                    )
+                    .unwrap();
+                    // Supplying example_args must preserve the same avals for
+                    // both freshly traced callables and existing IR objects.
+                    for target in [function, program.bind(py).as_any()] {
+                        let jvp_ir =
+                            py_jvp_to_jaxpr(py, target, Some(vec![x.clone()])).unwrap();
+                        let outputs = jit(&jvp_ir, vec![x.clone(), tangent.clone()]).unwrap();
+                        assert_eq!(outputs[0].as_f64().unwrap(), 0.0);
+                        assert_eq!(outputs[1].as_f64().unwrap(), expected_jvp);
+                        assert_eq!(outputs[1].inner.dtype(), dtype);
+
+                        let grad_ir =
+                            py_grad_to_jaxpr(py, target, Some(vec![x.clone()])).unwrap();
+                        let outputs = jit(&grad_ir, vec![x.clone()]).unwrap();
+                        assert_eq!(outputs[0].as_f64_list().unwrap(), expected_grad);
+                        assert_eq!(outputs[0].inner.dtype(), dtype);
+
+                        let hvp_ir =
+                            py_hvp_to_jaxpr(py, target, Some(vec![x.clone()])).unwrap();
+                        let outputs = jit(&hvp_ir, vec![x.clone(), tangent.clone()]).unwrap();
+                        assert_eq!(outputs[0].as_f64_list().unwrap(), expected_hvp);
+                        assert_eq!(outputs[0].inner.dtype(), dtype);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn python_symbolic_product_hessian_preserves_example_avals() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let function = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "lambda x, y: x.reshape(1).concatenate([y.reshape(1), (x + y).reshape(1)], 0).prod()"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            for dtype in [DType::F32, DType::F64] {
+                let args: Vec<_> = [0.0, 2.0]
+                    .into_iter()
+                    .map(|value| {
+                        PyValue::from_value(Value::Scalar(if dtype == DType::F32 {
+                            Literal::from_f32(value as f32)
+                        } else {
+                            Literal::from_f64(value)
+                        }))
+                    })
+                    .collect();
+                let program = Py::new(
+                    py,
+                    py_make_jaxpr(py, &function, Some(args.clone())).unwrap(),
+                )
+                .unwrap();
+                for target in [&function, program.bind(py).as_any()] {
+                    let hessian_ir =
+                        py_hessian_to_jaxpr(py, target, Some(args.clone())).unwrap();
+                    let outputs = jit(&hessian_ir, args.clone()).unwrap();
+                    assert_eq!(outputs.len(), 4);
+                    for (output, expected) in outputs.iter().zip([4.0, 4.0, 4.0, 0.0]) {
+                        assert_eq!(output.as_f64().unwrap(), expected);
+                        assert_eq!(output.inner.dtype(), dtype);
+                    }
+                }
+            }
         });
     }
 
