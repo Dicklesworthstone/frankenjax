@@ -640,6 +640,23 @@ def test_vjp_square():
     print("✓ vjp(square)(3.0)(1.0) = (9.0, 6.0)")
 
 
+def test_multi_output_pullbacks():
+    scalar = fj.PyValue.scalar_f64
+
+    def linear(x):
+        return x, x + x
+
+    _, pullback = fj.vjp(linear, [scalar(3.0)])
+    for transpose in [pullback, fj.linear_transpose(linear, [scalar(3.0)])]:
+        try:
+            transpose([scalar(2.0)])
+        except RuntimeError as err:
+            assert "expected 2 output cotangents, got 1" in str(err)
+        else:
+            raise AssertionError("missing output cotangent accepted")
+        assert transpose([scalar(2.0), scalar(4.0)])[0].as_f64() == 10.0
+
+
 def test_linear_transpose_square():
     """Test linear_transpose returns a callable cotangent pullback."""
     jaxpr = fj.make_jaxpr_square()
@@ -1615,6 +1632,7 @@ if __name__ == "__main__":
     test_grad_square()
     test_jvp_square()
     test_vjp_square()
+    test_multi_output_pullbacks()
     test_linear_transpose_square()
     test_linearize_square()
     test_fwd_and_bwd_square()

@@ -296,9 +296,7 @@ struct PyCheckpoint {
 #[pyclass]
 #[derive(Clone)]
 struct PyVjpPullback {
-    jaxpr: Jaxpr,
-    primals: Vec<Value>,
-    tape: Option<fj_ad::VjpTape>,
+    tape: fj_ad::VjpTape,
 }
 
 #[pyclass]
@@ -2512,26 +2510,8 @@ impl PyCheckpoint {
 impl PyVjpPullback {
     fn call(&self, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_cotangents = py_values_to_rust(cotangents);
-        if let Some(ref tape) = self.tape {
-            if rust_cotangents.len() == 1 {
-                return tape
-                    .backward(&rust_cotangents[0])
-                    .map(py_values_from_rust)
-                    .map_err(runtime_error);
-            }
-            return tape
-                .backward_multi(&rust_cotangents)
-                .map(py_values_from_rust)
-                .map_err(runtime_error);
-        }
-        let [cotangent] = rust_cotangents.as_slice() else {
-            return Err(runtime_error(format!(
-                "vjp pullback expects exactly one output cotangent, got {}",
-                rust_cotangents.len()
-            )));
-        };
-
-        fj_ad::grad_jaxpr_with_cotangent(&self.jaxpr, &self.primals, cotangent)
+        self.tape
+            .backward_multi(&rust_cotangents)
             .map(py_values_from_rust)
             .map_err(runtime_error)
     }
@@ -2541,7 +2521,7 @@ impl PyVjpPullback {
     }
 
     fn __repr__(&self) -> String {
-        format!("PyVjpPullback(num_primals={})", self.primals.len())
+        format!("PyVjpPullback(num_primals={})", self.tape.primals().len())
     }
 }
 
@@ -3169,11 +3149,7 @@ fn vjp_outputs_and_pullback(
     check_debug_nans_infs(&outputs)?;
     Ok((
         py_values_from_rust(outputs),
-        PyVjpPullback {
-            jaxpr: jaxpr.clone(),
-            primals: rust_args,
-            tape: Some(tape),
-        },
+        PyVjpPullback { tape },
     ))
 }
 
@@ -4938,16 +4914,10 @@ fn py_vjp(
     vjp(&PyJaxpr { inner: jaxpr }, args)
 }
 
-fn linear_transpose(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyVjpPullback {
+fn linear_transpose(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyVjpPullback> {
     let primals = py_values_to_rust(args);
-    let tape = fj_ad::record_vjp_tape(&jaxpr.inner, &primals)
-        .ok()
-        .map(|(_, tape)| tape);
-    PyVjpPullback {
-        jaxpr: jaxpr.inner.clone(),
-        primals,
-        tape,
-    }
+    let (_, tape) = fj_ad::record_vjp_tape(&jaxpr.inner, &primals).map_err(runtime_error)?;
+    Ok(PyVjpPullback { tape })
 }
 
 #[pyfunction(name = "linear_transpose")]
@@ -4957,7 +4927,7 @@ fn py_linear_transpose(
     args: Vec<PyValue>,
 ) -> PyResult<PyVjpPullback> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    Ok(linear_transpose(&PyJaxpr { inner: jaxpr }, args))
+    linear_transpose(&PyJaxpr { inner: jaxpr }, args)
 }
 
 fn linearize(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyLinearizedJvp)> {
@@ -7798,7 +7768,7 @@ mod tests {
     #[test]
     fn linear_transpose_returns_callable_pullback() {
         let jaxpr = make_jaxpr_square();
-        let pullback = linear_transpose(&jaxpr, vec![PyValue::scalar_f64(3.0)]);
+        let pullback = linear_transpose(&jaxpr, vec![PyValue::scalar_f64(3.0)]).unwrap();
 
         let grads = pullback.call(vec![PyValue::scalar_f64(1.0)]).unwrap();
         assert_eq!(grads.len(), 1);

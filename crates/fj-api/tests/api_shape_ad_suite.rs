@@ -79,6 +79,35 @@ fn assert_values(value: &Value, expected: &[f64]) {
 }
 
 #[test]
+fn reusable_pullbacks_require_one_matching_seed_per_output() {
+    // f(x) = (x, sum(x), x). A repeated output must accumulate both seeds.
+    let f = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(0), VarId(1), VarId(0)],
+        vec![equation(Primitive::ReduceSum, &[0], 1)],
+    );
+    let x = Value::vector_f64(&[3.0, 4.0]).unwrap();
+    let result = fj_api::vjp(f.clone(), vec![x.clone()]).unwrap();
+    let transpose = fj_api::linear_transpose(f, vec![x.clone()]).unwrap();
+    assert!(result.pullback.call(x.clone()).is_err());
+    assert!(transpose.call(x.clone()).is_err());
+
+    let seeds = [x.clone(), Value::scalar_f64(2.0), x.clone()];
+    assert_values(&result.pullback.call_multi(&seeds).unwrap()[0], &[8.0, 10.0]);
+    assert_values(&transpose.call_multi(&seeds).unwrap()[0], &[8.0, 10.0]);
+    for bad_scalar in [
+        Value::vector_f64(&[1.0]).unwrap(),
+        Value::scalar_f32(1.0),
+    ] {
+        let invalid = [x.clone(), bad_scalar, x.clone()];
+        assert!(result.pullback.call_multi(&invalid).is_err());
+    }
+    // An invalid call must leave the tape reusable.
+    assert_values(&result.pullback.call_multi(&seeds).unwrap()[0], &[8.0, 10.0]);
+}
+
+#[test]
 fn symbolic_broadcast_gradient_and_weighted_vjp_preserve_scalar_bias() {
     let loss = bias_loss();
     let args = vec![

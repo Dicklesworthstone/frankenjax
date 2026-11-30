@@ -20,6 +20,7 @@ use std::sync::{OnceLock, RwLock};
 pub enum AdError {
     UnsupportedPrimitive(Primitive),
     NonScalarGradientOutput,
+    InvalidPullbackCotangent(String),
     EvalFailed(String),
     MissingVariable(VarId),
     InputArity {
@@ -45,6 +46,7 @@ impl std::fmt::Display for AdError {
                 write!(f, "AD unsupported for primitive: {}", p.as_str())
             }
             Self::NonScalarGradientOutput => write!(f, "grad requires scalar output"),
+            Self::InvalidPullbackCotangent(detail) => write!(f, "invalid VJP cotangent: {detail}"),
             Self::EvalFailed(detail) => write!(f, "forward eval failed: {detail}"),
             Self::MissingVariable(var) => write!(f, "missing variable v{}", var.0),
             Self::InputArity { expected, actual } => {
@@ -3549,8 +3551,39 @@ impl VjpTape {
     /// Run the reverse-mode pullback for a single-output `Jaxpr` given `output_cotangent`,
     /// without re-evaluating primal equations.
     pub fn backward(&self, output_cotangent: &Value) -> Result<Vec<Value>, AdError> {
-        if let Some(custom_rule) = lookup_custom_jaxpr_vjp(&self.jaxpr) {
-            let grads = custom_rule(&self.primals, &self.outputs, output_cotangent)?;
+        self.backward_multi(std::slice::from_ref(output_cotangent))
+    }
+
+    /// Run the reverse-mode pullback for a general (single- or multi-output) `Jaxpr`
+    /// given one cotangent per primal output, without re-evaluating primal equations.
+    pub fn backward_multi(&self, output_cotangents: &[Value]) -> Result<Vec<Value>, AdError> {
+        if output_cotangents.len() != self.outputs.len() {
+            return Err(AdError::InvalidPullbackCotangent(format!(
+                "expected {} output cotangents, got {}",
+                self.outputs.len(),
+                output_cotangents.len()
+            )));
+        }
+        for (index, (output, cotangent)) in self.outputs.iter().zip(output_cotangents).enumerate() {
+            let output_shape = output.as_tensor().map_or(&[][..], |t| &t.shape.dims);
+            let cotangent_shape = cotangent.as_tensor().map_or(&[][..], |t| &t.shape.dims);
+            if output_shape != cotangent_shape {
+                return Err(AdError::InvalidPullbackCotangent(format!(
+                    "output {index} has shape {output_shape:?}, got {cotangent_shape:?}"
+                )));
+            }
+            // Discrete primals use the existing integer/bool cotangent convention.
+            let dtype = output.dtype();
+            if (is_real_float_dtype(dtype) || is_complex_dtype(dtype)) && cotangent.dtype() != dtype {
+                return Err(AdError::InvalidPullbackCotangent(format!(
+                    "output {index} has dtype {dtype:?}, got {:?}", cotangent.dtype()
+                )));
+            }
+        }
+        if let [cotangent] = output_cotangents
+            && let Some(custom_rule) = lookup_custom_jaxpr_vjp(&self.jaxpr)
+        {
+            let grads = custom_rule(&self.primals, &self.outputs, cotangent)?;
             if grads.len() != self.jaxpr.invars.len() {
                 return Err(AdError::EvalFailed(format!(
                     "custom Jaxpr VJP cotangent arity mismatch: expected {}, got {}",
@@ -3559,37 +3592,6 @@ impl VjpTape {
                 )));
             }
             return Ok(grads);
-        }
-        let output_var = self
-            .jaxpr
-            .outvars
-            .first()
-            .copied()
-            .ok_or(AdError::NonScalarGradientOutput)?;
-        backward(
-            &self.tape,
-            output_var,
-            output_cotangent.clone(),
-            &self.jaxpr,
-            &self.env,
-        )
-    }
-
-    /// Run the reverse-mode pullback for a general (single- or multi-output) `Jaxpr`
-    /// given `output_cotangents`, without re-evaluating primal equations.
-    pub fn backward_multi(&self, output_cotangents: &[Value]) -> Result<Vec<Value>, AdError> {
-        if output_cotangents.len() != self.jaxpr.outvars.len() {
-            return Err(AdError::CotangentArity {
-                primitive: Primitive::Cond,
-                expected_at_least: self.jaxpr.outvars.len(),
-                actual: output_cotangents.len(),
-            });
-        }
-        if output_cotangents.len() == 1
-            && let Some(cot) = output_cotangents.first()
-            && lookup_custom_jaxpr_vjp(&self.jaxpr).is_some()
-        {
-            return self.backward(cot);
         }
         backward_multi(
             &self.tape,
