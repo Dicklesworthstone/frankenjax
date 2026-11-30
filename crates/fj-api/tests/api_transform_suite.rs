@@ -942,3 +942,148 @@ fn vmap_grad_grad_sin() {
         );
     }
 }
+
+// Multi-output control flow must preserve every live output through symbolic
+// pullbacks, compilation, and higher-order transform composition.
+fn multi_output_cond_jaxpr() -> Jaxpr {
+    fj_api::make_jaxpr_fallible(
+        |inputs| {
+            let x = &inputs[0];
+            let zero = x.bind_literal(fj_core::Literal::from_f64(0.0))?;
+            let predicate = x.gt(&zero)?;
+            fj_api::trace_cond(
+                &predicate,
+                &[x],
+                |args| Ok(vec![args[0].sin()?, args[0].integer_pow(3)?]),
+                |args| Ok(vec![args[0].cos()?, args[0].integer_pow(2)?]),
+            )
+        },
+        vec![fj_api::ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        }],
+    )
+    .expect("multi-output conditional should trace")
+    .jaxpr
+}
+
+fn second_cond_output_loss() -> Jaxpr {
+    let jaxpr = multi_output_cond_jaxpr();
+    Jaxpr::new(
+        jaxpr.invars.clone(),
+        jaxpr.constvars.clone(),
+        vec![jaxpr.outvars[1]],
+        jaxpr.equations.to_vec(),
+    )
+}
+
+#[test]
+fn api_symbolic_vjp_compiles_all_cond_outputs_and_reuses_cotangents() {
+    let jaxpr = multi_output_cond_jaxpr();
+    let pullback = fj_api::build_vjp_jaxpr(&jaxpr, &[0]).expect("symbolic pullback");
+    assert_eq!(pullback.invars.len(), 3);
+    assert_eq!(pullback.outvars.len(), 1);
+    let compiled = jit(pullback);
+    for (x, first_weight, second_weight) in [
+        (2.0_f64, 0.0, 3.0),
+        (2.0, -0.5, 1.5),
+        (-2.0, 0.0, 3.0),
+        (-2.0, -0.5, 1.5),
+    ] {
+        let cotangents = [
+            Value::scalar_f64(first_weight),
+            Value::scalar_f64(second_weight),
+        ];
+        let expected = if x > 0.0 {
+            first_weight * x.cos() + second_weight * 3.0 * x * x
+        } else {
+            -first_weight * x.sin() + second_weight * 2.0 * x
+        };
+        let eager = fj_api::vjp(jaxpr.clone(), vec![Value::scalar_f64(x)])
+            .expect("eager VJP")
+            .pullback
+            .call_multi(&cotangents)
+            .expect("all-output pullback");
+        let actual = compiled
+            .call(vec![
+                Value::scalar_f64(x),
+                cotangents[0].clone(),
+                cotangents[1].clone(),
+            ])
+            .expect("compiled symbolic VJP");
+        for result in [&eager, &actual] {
+            let derivative = result[0].as_f64_scalar().expect("scalar derivative");
+            assert!((derivative - expected).abs() < 1e-10, "{derivative} != {expected}");
+        }
+    }
+}
+
+#[test]
+fn api_nonfirst_cond_output_survives_grad_hvp_and_vmap_composition() {
+    let loss = second_cond_output_loss();
+    let gradient_ir = grad(loss.clone()).to_grad_jaxpr().expect("gradient IR");
+    let compiled_gradient = jit(gradient_ir);
+    let hvp_ir = fj_api::hessian(loss.clone())
+        .to_hvp_jaxpr()
+        .expect("symbolic Hessian-vector IR");
+    let compiled_hvp = jit(hvp_ir);
+    for (x, derivative, second_derivative) in [(2.0_f64, 12.0, 12.0), (-2.0, -4.0, 2.0)] {
+        let actual = compiled_gradient
+            .call(vec![Value::scalar_f64(x)])
+            .expect("compiled nonfirst-output gradient");
+        assert!((actual[0].as_f64_scalar().unwrap() - derivative).abs() < 1e-10);
+        let actual_hvp = compiled_hvp
+            .call(vec![Value::scalar_f64(x), Value::scalar_f64(0.25)])
+            .expect("compiled nonfirst-output HVP");
+        assert!((actual_hvp[0].as_f64_scalar().unwrap() - 0.25 * second_derivative).abs() < 1e-10);
+    }
+    let second_derivatives = compose(
+        loss,
+        vec![Transform::Jit, Transform::Vmap, Transform::Grad, Transform::Grad],
+    )
+    .call(vec![Value::vector_f64(&[-2.0, 0.5, 3.0]).unwrap()])
+    .expect("jit(vmap(grad(grad(nonfirst-output cond))))");
+    let values = second_derivatives[0].as_tensor().unwrap().to_f64_vec().unwrap();
+    assert_eq!(values, vec![2.0, 3.0, 18.0]);
+}
+
+#[test]
+fn api_symbolic_cond_pullback_applies_vector_cotangents_inside_branch() {
+    let jaxpr = fj_api::make_jaxpr_fallible(
+        |inputs| {
+            let x = &inputs[0];
+            let total = x.reduce_sum(None)?;
+            let zero = total.bind_literal(fj_core::Literal::from_f64(0.0))?;
+            let predicate = total.gt(&zero)?;
+            fj_api::trace_cond(
+                &predicate,
+                &[x],
+                |args| Ok(vec![args[0].rev(&[0])?, args[0].integer_pow(2)?]),
+                |args| Ok(vec![args[0].clone(), args[0].integer_pow(3)?]),
+            )
+        },
+        vec![fj_api::ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(3),
+        }],
+    )
+    .expect("vector conditional trace")
+    .jaxpr;
+    let compiled = jit(fj_api::build_vjp_jaxpr(&jaxpr, &[0]).expect("vector pullback IR"));
+    for (input, expected) in [
+        ([1.0, 2.0, 3.0], [4.0, 13.0, 7.0]),
+        ([-1.0, -2.0, -3.0], [1.0, 29.0, 19.5]),
+    ] {
+        let actual = compiled
+            .call(vec![
+                Value::vector_f64(&input).unwrap(),
+                Value::vector_f64(&[4.0, 5.0, 6.0]).unwrap(),
+                Value::vector_f64(&[-1.0, 2.0, 0.5]).unwrap(),
+            ])
+            .expect("weighted vector pullback");
+        let values = actual[0].as_tensor().unwrap().to_f64_vec().unwrap();
+        for (value, expected) in values.into_iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-10, "{value} != {expected}");
+        }
+    }
+}
