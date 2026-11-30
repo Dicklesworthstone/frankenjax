@@ -1032,3 +1032,67 @@ fn symbolic_scalar_hessian_keeps_array_product_intermediate_shapes() {
         fj_api::build_hessian_jaxpr_with_avals(&vector_loss, &[0], &input_avals(&args)).is_err()
     );
 }
+
+#[test]
+fn full_rank_lstsq_jvp_and_vjp_preserve_repeated_singular_directions() {
+    // Scaled identities with an extra row or column exercise the residual
+    // and null-space terms of the rectangular least-squares derivative.
+    for (m, n) in [(2usize, 2usize), (3, 2), (2, 3)] {
+        for scale in [1.0, 1e-15] {
+            let scaled = |dims: &[u32], xs: &[f64]| {
+                let data = xs.iter().map(|x| scale * x).collect::<Vec<_>>();
+                tensor(DType::F64, dims, &data)
+            };
+            let matrix = [m as u32, n as u32];
+            let mut a = vec![0.0; m * n];
+            a[0] = 1.0;
+            a[n + 1] = 1.0;
+            let mut da = vec![0.0; m * n];
+            da[1] = 1.0;
+            let mut b = vec![0.0; m];
+            b[1] = 1.0;
+            let mut seed = vec![0.0; n];
+            seed[0] = 1.0;
+            let mut dx = vec![0.0; n];
+            dx[0] = -1.0;
+            let mut ga = vec![0.0; m * n];
+            ga[1] = -1.0;
+            if m > n {
+                b[2] = 3.0;
+                da[2 * n] = 2.0;
+                dx[0] = 5.0;
+                ga[2 * n] = 3.0;
+            }
+            if n > m {
+                da[n + 2] = 2.0;
+                seed[2] = 1.0;
+                dx[2] = 2.0;
+                ga[n + 2] = 1.0;
+            }
+            let args = vec![scaled(&matrix, &a), scaled(&[m as u32], &b)];
+            let avals = args.iter().map(fj_trace::ShapedArray::from_value).collect();
+            let f = fj_trace::make_jaxpr_fallible(
+                |inputs| Ok(vec![inputs[0].lstsq(&inputs[1])?]),
+                avals,
+            )
+            .unwrap()
+            .into_executable_jaxpr();
+            let db = tensor(DType::F64, &[m as u32], &vec![0.0; m]);
+            let tangent = fj_api::jvp(&f, &args, &[scaled(&matrix, &da), db]).unwrap();
+            assert_values(&tangent.tangents[0], &dx);
+
+            let pullback = fj_api::vjp(f, args).unwrap();
+            let mut x = vec![0.0; n];
+            x[1] = 1.0;
+            assert_values(&pullback.primal_outputs[0], &x);
+            let gradients = pullback
+                .pullback
+                .call(scaled(&[n as u32], &seed))
+                .unwrap();
+            assert_values(&gradients[0], &ga);
+            let mut gb = vec![0.0; m];
+            gb[0] = 1.0;
+            assert_values(&gradients[1], &gb);
+        }
+    }
+}

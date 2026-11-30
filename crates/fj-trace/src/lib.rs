@@ -6211,7 +6211,8 @@ impl TracerRef {
             shape[0] = n;
             return cast(&zero, dtype)?.broadcast_in_dim(&shape, &[]);
         }
-        let (u, s, vh) = cast(self, dtype)?.svd(false)?;
+        let a = cast(self, dtype)?;
+        let b = cast(rhs, dtype)?;
         let adjoint = |x: &TracerRef| {
             let t = x.transpose(Some(&[1, 0]))?;
             if matches!(dtype, DType::Complex64 | DType::Complex128) {
@@ -6227,21 +6228,58 @@ impl TracerRef {
             DType::F32 => f64::from(f32::EPSILON),
             _ => f64::EPSILON,
         };
-        let cutoff = s
-            .reduce_max(None)?
-            .mul_op(&scalar(eps * f64::from(m.max(n)))?)?;
-        let keep = s.gt(&zero)?.bitwise_and(&s.ge(&cutoff)?)?;
-        let safe_s = cast(&keep.select(&s, &scalar(1.0)?)?, dtype)?;
-        let projected = adjoint(&u)?.dot(&cast(rhs, dtype)?)?;
-        let per_rhs = |x: &TracerRef| {
-            if rhs_rank == 2 {
-                x.broadcast_in_dim(&projected.aval.shape.dims, &[0])
-            } else {
-                Ok(x.clone())
-            }
-        };
-        let scaled = projected.div_op(&per_rhs(&safe_s)?)?;
-        adjoint(&vh)?.dot(&per_rhs(&keep)?.select(&scaled, &cast(&zero, dtype)?)?)
+        let (_, spectrum, _) = a.stop_gradient()?.svd(false)?;
+        let minimum = spectrum.reduce_min(None)?;
+        let relative_cutoff = scalar(eps * f64::from(m.max(n)))?;
+        let cutoff = spectrum.reduce_max(None)?.mul_op(&relative_cutoff)?;
+        let full_rank = minimum.gt(&zero)?.bitwise_and(&minimum.ge(&cutoff)?)?;
+        let one = scalar(1.0)?;
+        let mut result = trace_cond(
+            &full_rank,
+            &[&a, &b, &minimum, &cutoff, &zero, &one],
+            |ops| {
+                let (a, b) = (&ops[0], &ops[1]);
+                if m == n {
+                    return Ok(vec![a.solve(b)?]);
+                }
+                // QR is smooth at repeated nonzero singular values. Normalize by
+                // sigma_min so even uniformly tiny matrices produce valid reflectors.
+                let scale = cast(&ops[2], dtype)?;
+                let a = a.div_op(&scale)?;
+                let cols = rhs_aval.shape.dims.get(1).copied().unwrap_or(1);
+                let b = b.reshape(&[m, cols])?;
+                let x = if m > n {
+                    let (q, r) = a.qr(false)?;
+                    let projected = adjoint(&q)?.dot(&b)?;
+                    r.triangular_solve(&projected, false, false, false)?
+                } else {
+                    let (q, r) = adjoint(&a)?.qr(false)?;
+                    let y = adjoint(&r)?.triangular_solve(&b, true, false, false)?;
+                    q.dot(&y)?
+                };
+                let x = x.div_op(&scale)?;
+                Ok(vec![if rhs_rank == 1 { x.reshape(&[n])? } else { x }])
+            },
+            |ops| {
+                let (a, b, cutoff, zero, one) = (&ops[0], &ops[1], &ops[3], &ops[4], &ops[5]);
+                // Differentiate the active factorization only on the deficient branch.
+                let (u, s, vh) = a.svd(false)?;
+                let keep = s.gt(zero)?.bitwise_and(&s.ge(cutoff)?)?;
+                let safe_s = cast(&keep.select(&s, one)?, dtype)?;
+                let projected = adjoint(&u)?.dot(b)?;
+                let per_rhs = |x: &TracerRef| {
+                    if rhs_rank == 2 {
+                        x.broadcast_in_dim(&projected.aval.shape.dims, &[0])
+                    } else {
+                        Ok(x.clone())
+                    }
+                };
+                let scaled = projected.div_op(&per_rhs(&safe_s)?)?;
+                let scaled = per_rhs(&keep)?.select(&scaled, &cast(zero, dtype)?)?;
+                Ok(vec![adjoint(&vh)?.dot(&scaled)?])
+            },
+        )?;
+        Ok(result.remove(0))
     }
 
     /// L2 / Frobenius norm `sqrt(sum(|self|^2))` along `axis` (or all axes when `None`).
