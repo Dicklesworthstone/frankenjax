@@ -210,10 +210,19 @@ impl ClosedJaxpr {
                             DType::Complex128 => fj_core::Literal::from_complex128(0.0, 0.0),
                         });
                         let mut params = BTreeMap::new();
-                        params.insert("shape".to_owned(), dims_str);
-                        params.insert("broadcast_dimensions".to_owned(), String::new());
+                        let primitive = if tensor.shape.rank() == 0 {
+                            // Keep rank-zero tensor captures executable. The
+                            // broadcast parameter parser requires a dimension,
+                            // while reshape explicitly accepts the scalar shape.
+                            params.insert("new_shape".to_owned(), dims_str);
+                            Primitive::Reshape
+                        } else {
+                            params.insert("shape".to_owned(), dims_str);
+                            params.insert("broadcast_dimensions".to_owned(), String::new());
+                            Primitive::BroadcastInDim
+                        };
                         prologue.push(Equation {
-                            primitive: Primitive::BroadcastInDim,
+                            primitive,
                             inputs: smallvec::smallvec![Atom::Lit(fill_lit)],
                             outputs: smallvec::smallvec![cvar],
                             params,
@@ -6831,10 +6840,88 @@ where
     Ok((ctx_inner.finalize()?, out_avals))
 }
 
+/// Give every branch the same capture signature without changing its operands.
+/// Each branch keeps its original capture variables in its own segment of the
+/// shared prefix. Fresh unused variables bind captures belonging to the other
+/// branches, so neither equations nor nested variable scopes need renaming.
+fn unify_branch_constants(
+    branches: Vec<ClosedJaxpr>,
+) -> Result<(Vec<Jaxpr>, Vec<Value>), TraceError> {
+    if branches
+        .iter()
+        .any(|branch| branch.jaxpr.constvars.len() != branch.const_values.len())
+    {
+        return Err(TraceError::CompositionViolation);
+    }
+    let Some(first) = branches.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    // Preserve the existing representation when branches already agree. This
+    // also covers capture-free programs and avoids repeating shared weights.
+    if branches
+        .iter()
+        .all(|branch| branch.const_values == first.const_values)
+    {
+        let const_values = first.const_values.clone();
+        return Ok((
+            branches.into_iter().map(|branch| branch.jaxpr).collect(),
+            const_values,
+        ));
+    }
+
+    let total_constants = branches.iter().try_fold(0usize, |total, branch| {
+        total
+            .checked_add(branch.const_values.len())
+            .ok_or(TraceError::CompositionViolation)
+    })?;
+    let mut const_values = Vec::with_capacity(total_constants);
+    let mut jaxprs = Vec::with_capacity(branches.len());
+    for ClosedJaxpr {
+        mut jaxpr,
+        const_values: branch_constants,
+    } in branches
+    {
+        let own_start = const_values.len();
+        let own_end = own_start + branch_constants.len();
+        let mut last_var = jaxpr
+            .invars
+            .iter()
+            .chain(&jaxpr.constvars)
+            .chain(&jaxpr.outvars)
+            .chain(
+                jaxpr
+                    .equations
+                    .iter()
+                    .flat_map(|equation| &equation.outputs),
+            )
+            .map(|var| var.0)
+            .max()
+            .unwrap_or(0);
+        let mut shared_constvars = Vec::with_capacity(total_constants);
+        for slot in 0..total_constants {
+            if (own_start..own_end).contains(&slot) {
+                shared_constvars.push(jaxpr.constvars[slot - own_start]);
+            } else {
+                last_var = last_var
+                    .checked_add(1)
+                    .ok_or(TraceError::CompositionViolation)?;
+                shared_constvars.push(VarId(last_var));
+            }
+        }
+        jaxpr.constvars = shared_constvars;
+        jaxprs.push(jaxpr);
+        const_values.extend(branch_constants);
+    }
+    Ok((jaxprs, const_values))
+}
+
 /// Trace a conditional (`Primitive::Cond`) with two branch closures into `Equation::sub_jaxprs`.
 ///
 /// Both branches receive tracers with the abstract values of `operands` and must return
 /// outputs with identical abstract values (count, dtype, and shape).
+/// Branches may capture different tensor constants, including different numbers
+/// and shapes of constants; their capture bindings are normalized automatically.
 pub fn trace_cond<T, F>(
     predicate: &TracerRef,
     operands: &[&TracerRef],
@@ -6888,16 +6975,11 @@ where
             ),
         });
     }
-    if true_closed.const_values != false_closed.const_values {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive: Primitive::Cond,
-            detail: "cond branches captured mismatched tensor constants".to_owned(),
-        });
-    }
+    let (sub_jaxprs, const_values) = unify_branch_constants(vec![true_closed, false_closed])?;
 
-    let mut input_ids = Vec::with_capacity(1 + true_closed.const_values.len() + operands.len());
+    let mut input_ids = Vec::with_capacity(1 + const_values.len() + operands.len());
     input_ids.push(predicate.id);
-    for const_val in &true_closed.const_values {
+    for const_val in &const_values {
         let cid = predicate
             .ctx
             .borrow_mut()
@@ -6913,7 +6995,7 @@ where
         &input_ids,
         true_out_avals.clone(),
         BTreeMap::new(),
-        vec![true_closed.jaxpr, false_closed.jaxpr],
+        sub_jaxprs,
     )?;
 
     Ok(output_ids
@@ -6928,6 +7010,7 @@ where
 }
 
 /// Trace a multi-way indexed branch (`Primitive::Switch`) into `Equation::sub_jaxprs`.
+/// Each branch may capture its own tensor constants independently of the others.
 pub fn trace_switch<I, B>(
     index: &TracerRef,
     operands: &[&TracerRef],
@@ -6963,9 +7046,8 @@ where
         operand_avals.push(op.aval.clone());
     }
 
-    let mut sub_jaxprs = Vec::new();
+    let mut closed_branches = Vec::new();
     let mut expected_out_avals: Option<Vec<ShapedArray>> = None;
-    let mut expected_consts: Option<Vec<Value>> = None;
 
     for (branch_idx, branch_fn) in branches.into_iter().enumerate() {
         let (closed, out_avals) = trace_sub_jaxpr_with_avals(branch_fn, operand_avals.clone())?;
@@ -6987,19 +7069,7 @@ where
         } else {
             expected_out_avals = Some(out_avals);
         }
-        if let Some(ref exp_consts) = expected_consts {
-            if &closed.const_values != exp_consts {
-                return Err(TraceError::ShapeInferenceFailed {
-                    primitive: Primitive::Switch,
-                    detail: format!(
-                        "switch branch {branch_idx} captured different tensor constants than branch 0"
-                    ),
-                });
-            }
-        } else {
-            expected_consts = Some(closed.const_values);
-        }
-        sub_jaxprs.push(closed.jaxpr);
+        closed_branches.push(closed);
     }
 
     let Some(out_avals) = expected_out_avals else {
@@ -7008,7 +7078,7 @@ where
             detail: "switch requires at least 1 branch".to_owned(),
         });
     };
-    let const_values = expected_consts.unwrap_or_default();
+    let (sub_jaxprs, const_values) = unify_branch_constants(closed_branches)?;
 
     let mut input_ids = Vec::with_capacity(1 + const_values.len() + operands.len());
     input_ids.push(index.id);

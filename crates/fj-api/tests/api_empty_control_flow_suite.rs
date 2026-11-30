@@ -5,6 +5,7 @@ use fj_core::{
     AbstractValue, Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Transform,
     TransformCompositionProof, TransformRewriteWitness, Value, VarId,
 };
+use fj_trace::{ShapedArray, TraceError, TracerRef, make_jaxpr_fallible, trace_cond, trace_switch};
 
 fn equation(primitive: Primitive, inputs: Vec<Atom>, outputs: &[u32]) -> Equation {
     Equation {
@@ -405,4 +406,145 @@ fn empty_conditional_mixed_precision_gradients_have_exact_proof_avals() {
         vec![vec![aval(DType::F32, &[])], vec![aval(DType::F32, &[3])]],
         "the inner gradient sum and outer cotangent both preserve the F32 input dtype",
     );
+}
+
+fn conditional_loss_with_independent_captures(use_switch: bool) -> Jaxpr {
+    type Branch = fn(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>;
+    let first: Branch = |operands| {
+        let weights = TracerRef::constant(Value::vector_f64(&[2.0, 3.0]).unwrap())?;
+        let prediction = &operands[0] * &weights;
+        Ok(vec![(&prediction * &prediction).reduce_sum(None)?])
+    };
+    let second: Branch = |operands| {
+        let weights = TracerRef::constant(Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape { dims: vec![1, 2] },
+                vec![Literal::from_f64(4.0), Literal::from_f64(5.0)],
+            )
+            .unwrap(),
+        ))?
+        .reshape(&[2])?;
+        let bias = TracerRef::constant(Value::vector_f64(&[10.0]).unwrap())?;
+        let prediction = &operands[0] * &weights + &bias;
+        Ok(vec![(&prediction * &prediction).reduce_sum(None)?])
+    };
+    let third: Branch = |operands| Ok(vec![(&operands[0] * &operands[0]).reduce_sum(None)?]);
+    make_jaxpr_fallible(
+        |inputs| {
+            if use_switch {
+                trace_switch(&inputs[0], &[&inputs[1]], [first, second, third])
+            } else {
+                trace_cond(&inputs[0], &[&inputs[1]], first, second)
+            }
+        },
+        vec![
+            ShapedArray {
+                dtype: if use_switch { DType::I64 } else { DType::Bool },
+                shape: Shape::scalar(),
+            },
+            ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::vector(2),
+            },
+        ],
+    )
+    .expect("conditional models can capture different branch weights and biases")
+    .into_executable_jaxpr()
+}
+
+fn assert_f64_values(value: &Value, expected: &[f64]) {
+    let actual = match value {
+        Value::Scalar(literal) => vec![literal.as_f64().unwrap()],
+        Value::Tensor(tensor) => tensor.to_f64_vec().unwrap(),
+    };
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn jit_and_composed_grad_preserve_independent_branch_weights() {
+    for use_switch in [false, true] {
+        let body = conditional_loss_with_independent_captures(use_switch);
+        body.validate_well_formed().unwrap();
+        for (branch, loss, gradient, second_gradient) in [
+            (0, 40.0, [8.0, 36.0], [8.0, 18.0]),
+            (1, 596.0, [112.0, 200.0], [32.0, 50.0]),
+        ] {
+            let selector = if use_switch {
+                Value::scalar_i64(branch)
+            } else {
+                Value::Scalar(Literal::Bool(branch == 0))
+            };
+            let args = vec![selector, Value::vector_f64(&[1.0, 2.0]).unwrap()];
+            let result = fj_api::jit(body.clone()).call(args.clone()).unwrap();
+            assert_f64_values(&result[0], &[loss]);
+            for (transforms, expected) in [
+                (vec![Transform::Jit, Transform::Grad], gradient),
+                (
+                    vec![Transform::Jit, Transform::Grad, Transform::Grad],
+                    second_gradient,
+                ),
+            ] {
+                let response = compose(body.clone(), transforms)
+                    .with_compile_option("grad_argnums", "1")
+                    .with_compile_option("allow_finite_diff_grad_fallback", "false")
+                    .call_with_evidence(args.clone())
+                    .expect("symbolic branch gradients retain their own captured constants");
+                assert_f64_values(&response.outputs[0], &expected);
+                response.composition_proof.verify().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn jit_vmap_grad_selects_per_lane_branch_captures() {
+    for use_switch in [false, true] {
+        let body = conditional_loss_with_independent_captures(use_switch);
+        let selectors = if use_switch {
+            Value::vector_i64(&[0, 1, 2]).unwrap()
+        } else {
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Bool,
+                    Shape::vector(3),
+                    [true, false, true].into_iter().map(Literal::Bool).collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let xs = Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape { dims: vec![3, 2] },
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+                    .into_iter()
+                    .map(Literal::from_f64)
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let args = vec![selectors, xs];
+        let values = compose(body.clone(), vec![Transform::Jit, Transform::Vmap])
+            .call(args.clone())
+            .unwrap();
+        assert_f64_values(
+            &values[0],
+            &[40.0, 1384.0, if use_switch { 61.0 } else { 424.0 }],
+        );
+        let response = compose(body, vec![Transform::Jit, Transform::Vmap, Transform::Grad])
+            .with_compile_option("grad_argnums", "1")
+            .with_compile_option("allow_finite_diff_grad_fallback", "false")
+            .call_with_evidence(args)
+            .expect("batched symbolic gradients preserve disjoint capture bindings");
+        assert_f64_values(
+            &response.outputs[0],
+            if use_switch {
+                &[8.0, 36.0, 176.0, 300.0, 10.0, 12.0]
+            } else {
+                &[8.0, 36.0, 176.0, 300.0, 40.0, 108.0]
+            },
+        );
+        response.composition_proof.verify().unwrap();
+    }
 }

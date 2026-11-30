@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use fj_core::{
-    DType, ProgramSpec, Shape, TraceTransformLedger, Transform, Value, build_program,
-    verify_transform_composition,
+    DType, Literal, Primitive, ProgramSpec, Shape, TensorValue, TraceTransformLedger, Transform,
+    Value, build_program, verify_transform_composition,
 };
 use fj_trace::{
-    ShapedArray, SimpleTraceContext, TraceContext, TraceError, simulate_nested_trace_contexts,
+    ShapedArray, SimpleTraceContext, TraceContext, TraceError, TracerRef, make_jaxpr_fallible,
+    simulate_nested_trace_contexts, trace_cond, trace_switch,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -309,4 +310,225 @@ fn test_nested_trace_vmap_input_shape_roundtrip() {
         .expect("closing vmap-like subtrace should succeed");
     assert_eq!(closed.jaxpr.invars.len(), 1);
     assert_eq!(closed.jaxpr.outvars.len(), 1);
+}
+
+#[test]
+fn conditional_branches_bind_distinct_tensor_captures_and_return_captures() {
+    let closed = make_jaxpr_fallible(
+        |inputs| {
+            trace_cond(
+                &inputs[0],
+                &[&inputs[1]],
+                |operands| {
+                    let weights = TracerRef::constant(Value::vector_f64(&[2.0, 3.0]).unwrap())?;
+                    Ok(vec![&operands[0] * &weights, weights])
+                },
+                |operands| {
+                    let scale = TracerRef::constant(Value::Tensor(
+                        TensorValue::new(DType::F64, Shape::scalar(), vec![Literal::from_f64(5.0)])
+                            .unwrap(),
+                    ))?;
+                    let bias = TracerRef::constant(Value::vector_f64(&[10.0, 20.0]).unwrap())?;
+                    Ok(vec![&operands[0] * &scale + &bias, bias])
+                },
+            )
+        },
+        vec![
+            ShapedArray {
+                dtype: DType::Bool,
+                shape: Shape::scalar(),
+            },
+            vector_f64_aval(2),
+        ],
+    )
+    .expect("branches may capture independent tensors");
+    closed.jaxpr.validate_well_formed().unwrap();
+    assert_eq!(closed.const_values.len(), 3);
+    let branch_equation = &closed.jaxpr.equations[0];
+    assert_eq!(branch_equation.primitive, Primitive::Cond);
+    assert_eq!(branch_equation.inputs.len(), 5); // predicate, three captures, x
+    for branch in &branch_equation.sub_jaxprs {
+        assert_eq!(branch.constvars.len(), 3);
+        assert_eq!(branch.invars.len(), 1);
+        branch.validate_well_formed().unwrap();
+    }
+
+    for (predicate, expected, captured) in [
+        (true, [2.0, 6.0], [2.0, 3.0]),
+        (false, [15.0, 30.0], [10.0, 20.0]),
+    ] {
+        let args = [
+            Value::Scalar(Literal::Bool(predicate)),
+            Value::vector_f64(&[1.0, 2.0]).unwrap(),
+        ];
+        let outputs =
+            fj_interpreters::eval_jaxpr_with_consts(&closed.jaxpr, &closed.const_values, &args)
+                .unwrap();
+        assert_eq!(outputs[0], Value::vector_f64(&expected).unwrap());
+        assert_eq!(outputs[1], Value::vector_f64(&captured).unwrap());
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&closed.to_executable_jaxpr(), &args).unwrap(),
+            outputs,
+        );
+    }
+}
+
+#[test]
+fn switch_branches_keep_capture_order_and_capture_free_operands() {
+    type Branch = fn(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>;
+    let first: Branch = |operands| {
+        let weights = TracerRef::constant(Value::vector_f64(&[2.0, 3.0]).unwrap())?;
+        let bias = TracerRef::constant(Value::vector_f64(&[10.0, 20.0]).unwrap())?;
+        Ok(vec![&operands[0] * &weights + &bias])
+    };
+    let second: Branch = |operands| {
+        let bias = TracerRef::constant(Value::vector_f64(&[10.0, 20.0]).unwrap())?;
+        let weights = TracerRef::constant(Value::vector_f64(&[2.0, 3.0]).unwrap())?;
+        Ok(vec![&operands[0] * &bias + &weights])
+    };
+    let identity: Branch = |operands| Ok(vec![operands[0].clone()]);
+    let trace = || {
+        make_jaxpr_fallible(
+            |inputs| trace_switch(&inputs[0], &[&inputs[1]], [first, second, identity]),
+            vec![
+                ShapedArray {
+                    dtype: DType::I64,
+                    shape: Shape::scalar(),
+                },
+                vector_f64_aval(2),
+            ],
+        )
+        .expect("switch branches may capture different tensors in different orders")
+    };
+    let closed = trace();
+    closed.jaxpr.validate_well_formed().unwrap();
+    assert_eq!(closed.const_values.len(), 4);
+    assert_eq!(
+        closed.jaxpr.canonical_fingerprint(),
+        trace().jaxpr.canonical_fingerprint(),
+        "capture normalization is deterministic",
+    );
+    for branch in &closed.jaxpr.equations[0].sub_jaxprs {
+        assert_eq!(branch.constvars.len(), 4);
+        assert_eq!(branch.invars.len(), 1);
+    }
+    for (index, expected) in [
+        (-1, [12.0, 26.0]),
+        (0, [12.0, 26.0]),
+        (1, [12.0, 43.0]),
+        (2, [1.0, 2.0]),
+        (9, [1.0, 2.0]),
+    ] {
+        let outputs = fj_interpreters::eval_jaxpr_with_consts(
+            &closed.jaxpr,
+            &closed.const_values,
+            &[
+                Value::scalar_i64(index),
+                Value::vector_f64(&[1.0, 2.0]).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outputs, vec![Value::vector_f64(&expected).unwrap()]);
+    }
+}
+
+#[test]
+fn conditional_constant_outputs_work_without_explicit_operands() {
+    let closed = make_jaxpr_fallible(
+        |inputs| {
+            trace_cond(
+                &inputs[0],
+                &[],
+                |_| {
+                    Ok(vec![TracerRef::constant(
+                        Value::vector_f64(&[2.0]).unwrap(),
+                    )?])
+                },
+                |_| {
+                    Ok(vec![TracerRef::constant(
+                        Value::vector_f64(&[-3.0]).unwrap(),
+                    )?])
+                },
+            )
+        },
+        vec![ShapedArray {
+            dtype: DType::Bool,
+            shape: Shape::scalar(),
+        }],
+    )
+    .unwrap();
+    closed.jaxpr.validate_well_formed().unwrap();
+    for branch in &closed.jaxpr.equations[0].sub_jaxprs {
+        assert!(branch.invars.is_empty());
+    }
+    for (predicate, expected) in [(true, 2.0), (false, -3.0)] {
+        assert_eq!(
+            fj_interpreters::eval_jaxpr_with_consts(
+                &closed.jaxpr,
+                &closed.const_values,
+                &[Value::Scalar(Literal::Bool(predicate))],
+            )
+            .unwrap(),
+            vec![Value::vector_f64(&[expected]).unwrap()],
+        );
+    }
+}
+
+#[test]
+fn nested_conditionals_keep_each_capture_scope_independent() {
+    let closed = make_jaxpr_fallible(
+        |inputs| {
+            trace_cond(
+                &inputs[0],
+                &[&inputs[1]],
+                |operands| {
+                    let positive = operands[0]
+                        .reduce_sum(None)?
+                        .gt(&TracerRef::literal(Literal::from_f64(0.0))?)?;
+                    trace_cond(
+                        &positive,
+                        &[&operands[0]],
+                        |inner| {
+                            let scale = TracerRef::constant(Value::vector_f64(&[2.0]).unwrap())?;
+                            Ok(vec![&inner[0] * &scale])
+                        },
+                        |inner| {
+                            let offset =
+                                TracerRef::constant(Value::vector_f64(&[3.0, 4.0]).unwrap())?;
+                            Ok(vec![&inner[0] + &offset])
+                        },
+                    )
+                },
+                |operands| {
+                    let offset = TracerRef::constant(Value::vector_f64(&[10.0]).unwrap())?;
+                    Ok(vec![&operands[0] - &offset])
+                },
+            )
+        },
+        vec![
+            ShapedArray {
+                dtype: DType::Bool,
+                shape: Shape::scalar(),
+            },
+            vector_f64_aval(2),
+        ],
+    )
+    .unwrap();
+    closed.jaxpr.validate_well_formed().unwrap();
+    for (predicate, x, expected) in [
+        (true, [1.0, 2.0], [2.0, 4.0]),
+        (true, [-1.0, -2.0], [2.0, 2.0]),
+        (false, [1.0, 2.0], [-9.0, -8.0]),
+    ] {
+        let result = fj_interpreters::eval_jaxpr_with_consts(
+            &closed.jaxpr,
+            &closed.const_values,
+            &[
+                Value::Scalar(Literal::Bool(predicate)),
+                Value::vector_f64(&x).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, vec![Value::vector_f64(&expected).unwrap()]);
+    }
 }
