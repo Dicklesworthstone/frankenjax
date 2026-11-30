@@ -63,7 +63,6 @@ fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
 
     let batch = compose(f, vec![Transform::Grad, Transform::Vmap])
         .with_compile_option("value_and_grad", "true")
-        .with_compile_option("grad_vmap_reduce", "sum")
         .with_vmap_in_axes("0,none")
         .with_vmap_out_axes("0,1")
         .with_finite_diff_grad_fallback(false)
@@ -72,6 +71,31 @@ fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
     assert_values(&batch[1], &[2., 4., 3., 5.]);
     assert_values(&batch[2], &[4., 6., 8., 10.]);
     assert_values(&batch[3], &[28.]);
+}
+
+#[test]
+fn unmapped_objective_can_return_mapped_auxiliary_predictions() {
+    // The shared parameter contributes once even when predictions vary by lane.
+    let f = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2), VarId(0)],
+        vec![equation(Primitive::Square, &[1], 2)],
+    );
+    let x = tensor(DType::F32, &[2, 3], &[1., 2., 3., 4., 5., 6.]);
+    let output = compose(f, vec![Transform::Grad, Transform::Vmap])
+        .with_compile_option("value_and_grad", "true")
+        .with_vmap_in_axes("0,none")
+        .with_vmap_out_axes("none,1")
+        .with_finite_diff_grad_fallback(false)
+        .call(vec![x, Value::scalar_f32(3.0)])
+        .unwrap();
+    assert_values(&output[0], &[9.]);
+    assert_eq!(output[1].as_tensor().unwrap().shape.dims, [3, 2]);
+    assert_values(&output[1], &[1., 4., 2., 5., 3., 6.]);
+    assert_eq!(output[2].as_tensor().unwrap().shape.dims, [2, 3]);
+    assert_values(&output[2], &[0.; 6]);
+    assert_values(&output[3], &[6.]);
 }
 
 fn input_avals(values: &[Value]) -> Vec<AbstractValue> {

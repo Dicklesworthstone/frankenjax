@@ -2887,7 +2887,7 @@ fn try_lower_symbolic_grad_chain(
 }
 
 fn jaxpr_ends_with_reduction(root_jaxpr: &Jaxpr) -> bool {
-    if root_jaxpr.outvars.len() != 1 || !root_jaxpr.effects.is_empty() {
+    if root_jaxpr.outvars.is_empty() || !root_jaxpr.effects.is_empty() {
         return false;
     }
     let out_var = root_jaxpr.outvars[0];
@@ -2911,10 +2911,11 @@ fn can_execute_symbolic_grad_vmap(
     let explicit_reduce = compile_options
         .get("grad_vmap_reduce")
         .is_some_and(|v| v.eq_ignore_ascii_case("sum"));
-    let out_axes_none = compile_options
+    let objective_unmapped = compile_options
         .get("vmap_out_axes")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
-    explicit_reduce || out_axes_none || jaxpr_ends_with_reduction(root_jaxpr)
+        .and_then(|axes| axes.split(',').next())
+        .is_some_and(|axis| axis.trim().eq_ignore_ascii_case("none"));
+    explicit_reduce || objective_unmapped || jaxpr_ends_with_reduction(root_jaxpr)
 }
 
 /// The aval one vmapped slice of `arg` has: the batch axis removed for a
