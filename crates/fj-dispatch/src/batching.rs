@@ -7707,39 +7707,6 @@ fn batch_size_from_inputs(inputs: &[BatchTracer]) -> Result<Option<usize>, Batch
     Ok(None)
 }
 
-fn and_bool_tensors(a: &Value, b: &Value) -> Result<Value, BatchError> {
-    match (a, b) {
-        (Value::Tensor(ta), Value::Tensor(tb))
-            if ta.dtype == DType::Bool && tb.dtype == DType::Bool =>
-        {
-            if ta.shape != tb.shape {
-                return Err(BatchError::TensorError(format!(
-                    "shape mismatch in and_bool_tensors: {:?} vs {:?}",
-                    ta.shape, tb.shape
-                )));
-            }
-            let elements: Vec<Literal> = ta
-                .elements
-                .iter()
-                .zip(tb.elements.iter())
-                .map(|(ea, eb)| match (ea, eb) {
-                    (Literal::Bool(va), Literal::Bool(vb)) => Literal::Bool(*va && *vb),
-                    _ => Literal::Bool(false),
-                })
-                .collect();
-            TensorValue::new(DType::Bool, ta.shape.clone(), elements)
-                .map(Value::Tensor)
-                .map_err(|e| BatchError::TensorError(e.to_string()))
-        }
-        (Value::Scalar(Literal::Bool(va)), Value::Scalar(Literal::Bool(vb))) => {
-            Ok(Value::Scalar(Literal::Bool(*va && *vb)))
-        }
-        _ => Err(BatchError::InterpreterError(
-            "and_bool_tensors requires boolean inputs".to_owned(),
-        )),
-    }
-}
-
 fn broadcast_unbatched_outputs(
     outputs: Vec<BatchTracer>,
     batch_size: Option<usize>,
@@ -7787,6 +7754,11 @@ fn batch_while_sub_jaxpr(
     equation: &Equation,
     inputs: &[BatchTracer],
 ) -> Result<Vec<BatchTracer>, BatchError> {
+    // Masked evaluation may evaluate a pure body for a finished lane. Keep
+    // effectful subprograms in ordinary per-lane execution order.
+    if !equation.effects.is_empty() || !equation.sub_jaxprs.iter().all(while_jaxpr_is_pure) {
+        return batch_sub_jaxpr_by_slices(equation, inputs);
+    }
     if let Some(outputs) = batch_while_sub_jaxpr_scalar_loop(equation, inputs)? {
         return Ok(outputs);
     }
@@ -7796,6 +7768,15 @@ fn batch_while_sub_jaxpr(
     }
 
     batch_sub_jaxpr_by_slices(equation, inputs)
+}
+
+pub(super) fn while_jaxpr_is_pure(jaxpr: &Jaxpr) -> bool {
+    jaxpr.effects.is_empty()
+        && jaxpr.equations.iter().all(|equation| {
+            equation.effects.is_empty()
+                && equation.primitive != Primitive::CustomCall
+                && equation.sub_jaxprs.iter().all(while_jaxpr_is_pure)
+        })
 }
 
 fn batch_scan_sub_jaxpr(
@@ -8168,11 +8149,9 @@ fn batch_while_sub_jaxpr_general(
         return Ok(None);
     };
 
-    let max_iter: usize = equation
-        .params
-        .get("max_iter")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
+    let Some(max_iter) = parse_while_sub_jaxpr_max_iter(&equation.params) else {
+        return Ok(None);
+    };
 
     let const_count = cond_jaxpr.constvars.len() + body_jaxpr.constvars.len();
     if inputs.len() < const_count {
@@ -8191,107 +8170,64 @@ fn batch_while_sub_jaxpr_general(
         return Ok(None);
     }
 
-    let cond_consts: Vec<Value> = cond_const_inputs.iter().map(|t| t.value.clone()).collect();
-    let body_consts: Vec<Value> = body_const_inputs.iter().map(|t| t.value.clone()).collect();
-
-    let mut carry: Vec<Value> = carry_inputs
+    let mut carry = carry_inputs
         .iter()
-        .map(|tracer| match tracer.batch_dim {
-            Some(bd) => move_batch_dim_to_front(&tracer.value, bd),
-            None => broadcast_unbatched(&tracer.value, batch_size, 0),
-        })
+        .map(|tracer| scan_state_to_batch_front(tracer, batch_size))
         .collect::<Result<Vec<_>, _>>()?;
-
-    // This masked-loop vectorization only handles SCALAR-per-lane carries: it
-    // evaluates the UNBATCHED cond/body jaxprs directly on the batched carry and
-    // masks finished lanes with a [batch] Select. For a NON-scalar carry
-    // (batched shape [batch, ...inner]) that breaks: a scalar-returning while
-    // cond (which must reduce the carry) would reduce the batch axis, and the
-    // [batch] active mask can't Select against [batch, ...inner] operands. Bail
-    // to the per-element by_slices loop, which runs each lane's full while
-    // independently and is correct for any carry shape.
-    if carry
-        .iter()
-        .any(|v| matches!(v, Value::Tensor(t) if t.shape.rank() > 1))
-    {
-        return Ok(None);
-    }
-
-    let mut active_mask = Value::Tensor(
-        TensorValue::new(
-            DType::Bool,
-            Shape::vector(batch_size as u32),
-            vec![Literal::Bool(true); batch_size],
-        )
-        .map_err(|e| BatchError::TensorError(e.to_string()))?,
-    );
-
+    let params = BTreeMap::new();
     for _ in 0..max_iter {
-        let cond_result = eval_jaxpr_with_consts(cond_jaxpr, &cond_consts, &carry)
-            .map_err(|e| BatchError::InterpreterError(format!("while cond: {e}")))?;
-        if cond_result.len() != 1 {
+        // Each branch sees its lane's logical shape. For example, reducing
+        // every dimension of a carry must never reduce the vmap dimension.
+        let Ok(predicates) = batch_eval_jaxpr_with_consts(cond_jaxpr, cond_const_inputs, &carry)
+        else {
             return Ok(None);
-        }
-
-        let cond_pred = &cond_result[0];
-        let new_active = and_bool_tensors(&active_mask, cond_pred)?;
-
-        let any_active = match &new_active {
-            Value::Tensor(t) if t.dtype == DType::Bool => t
-                .elements
-                .iter()
-                .any(|lit| matches!(lit, Literal::Bool(true))),
-            Value::Scalar(Literal::Bool(b)) => *b,
-            _ => return Ok(None),
         };
-
-        if !any_active {
-            return Ok(Some(
-                carry
-                    .into_iter()
-                    .map(|v| BatchTracer::batched(v, 0))
-                    .collect(),
-            ));
-        }
-
-        let body_result = eval_jaxpr_with_consts(body_jaxpr, &body_consts, &carry)
-            .map_err(|e| BatchError::InterpreterError(format!("while body: {e}")))?;
-        if body_result.len() != carry.len() {
+        let [predicate] = predicates.as_slice() else {
+            return Ok(None);
+        };
+        let mask = scan_state_to_batch_front(predicate, batch_size)?;
+        let Some(bits) = mask.value.as_tensor() else {
+            return Ok(None);
+        };
+        if bits.dtype != DType::Bool || bits.shape.dims != [batch_size as u32] {
+            // The ordinary interpreter validates the per-lane predicate and
+            // supports its numeric-to-bool extension.
             return Ok(None);
         }
-
-        for (old_carry, new_carry) in carry.iter_mut().zip(body_result) {
-            *old_carry = eval_primitive(
-                Primitive::Select,
-                &[new_active.clone(), new_carry, old_carry.clone()],
-                &BTreeMap::new(),
-            )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
-        }
-
-        active_mask = new_active;
-    }
-
-    let still_active = match &active_mask {
-        Value::Tensor(t) if t.dtype == DType::Bool => t
+        let active = bits
             .elements
             .iter()
-            .any(|lit| matches!(lit, Literal::Bool(true))),
-        Value::Scalar(Literal::Bool(b)) => *b,
-        _ => false,
-    };
-    if still_active {
-        return Err(BatchError::EvalError(format!(
-            "while exceeded max iterations ({max_iter})"
-        )));
+            .filter(|bit| matches!(bit, Literal::Bool(true)))
+            .count();
+        if active == 0 {
+            return Ok(Some(carry));
+        }
+        let Ok(next) = batch_eval_jaxpr_with_consts(body_jaxpr, body_const_inputs, &carry) else {
+            // A finished lane can have an undefined body (e.g. a singular
+            // linear solve). Replay pure lanes separately on such errors.
+            return Ok(None);
+        };
+        if next.len() != carry.len() {
+            return Ok(None);
+        }
+        for (old, next) in carry.iter_mut().zip(next) {
+            let next = scan_state_into_batch_front(next, batch_size)?;
+            if old.value.dtype() != next.value.dtype()
+                || old.value.as_tensor().map(|t| &t.shape)
+                    != next.value.as_tensor().map(|t| &t.shape)
+            {
+                return Ok(None);
+            }
+            // Finished lanes retain identical carry and immutable constants,
+            // so their pure condition stays false on subsequent iterations.
+            *old = if active == batch_size {
+                next
+            } else {
+                batch_select(&[mask.clone(), next, old.clone()], &params)?
+            };
+        }
     }
-
-    Ok(Some(
-        carry
-            .into_iter()
-            .map(|v| BatchTracer::batched(v, 0))
-            .collect(),
-    ))
+    Err(while_max_iter_error(max_iter))
 }
 
 fn batch_while_sub_jaxpr_scalar_loop(
@@ -13142,13 +13078,179 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_eval_jaxpr_while_sub_jaxprs_nonscalar_carry_falls_back_to_slices() {
+    fn batch_while_reduction_remains_local_to_each_lane() {
+        let mut cond = make_while_cond_gt_zero_jaxpr();
+        let input = cond.invars[0];
+        let sum = VarId(90);
+        cond.equations[0].inputs[0] = Atom::Var(sum);
+        cond.equations = vec![
+            Equation {
+                primitive: Primitive::ReduceSum,
+                inputs: smallvec![Atom::Var(input)],
+                outputs: smallvec![sum],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            },
+            cond.equations[0].clone(),
+        ]
+        .into();
+        let jaxpr =
+            make_while_control_flow_jaxpr_with_sub_jaxprs(cond, make_while_body_sub_two_jaxpr(), 8);
+        let inputs = [-2, 1, 4];
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|&input| {
+                eval_jaxpr_with_consts(&jaxpr, &[], &[Value::scalar_i64(input)])
+                    .unwrap()
+                    .remove(0)
+            })
+            .collect();
+        let output =
+            batch_eval_jaxpr(&jaxpr, &[BatchTracer::batched(make_i64_vector(&inputs), 0)]).unwrap();
+        assert_eq!(output[0].batch_dim, Some(0));
+        assert_eq!(
+            output[0].value,
+            Value::Tensor(TensorValue::stack_axis0(&expected).unwrap())
+        );
+    }
+
+    #[test]
+    fn batch_while_nonleading_captures_and_shared_carry_match_lane_execution() {
+        use crate::{DispatchRequest, dispatch};
+        use fj_core::{CompatibilityMode, TraceTransformLedger, Transform};
+
+        let (x, count, captured, sum, pred) = (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        let eq = |primitive, inputs: Vec<Atom>, output| Equation {
+            primitive,
+            inputs: inputs.into(),
+            outputs: smallvec![output],
+            params: BTreeMap::new(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        };
+        let cond = Jaxpr::new(
+            vec![x, count],
+            vec![captured],
+            vec![pred],
+            vec![
+                eq(Primitive::ReduceSum, vec![Atom::Var(x)], sum),
+                eq(
+                    Primitive::Gt,
+                    vec![Atom::Var(sum), Atom::Var(captured)],
+                    pred,
+                ),
+            ],
+        );
+        let body = Jaxpr::new(
+            vec![x, count],
+            vec![captured],
+            vec![sum, pred],
+            vec![
+                eq(Primitive::Sub, vec![Atom::Var(x), Atom::Var(captured)], sum),
+                eq(
+                    Primitive::Add,
+                    vec![Atom::Var(count), Atom::Lit(Literal::I64(1))],
+                    pred,
+                ),
+            ],
+        );
+        let program = Jaxpr::new(
+            vec![x, count, captured, sum],
+            vec![],
+            vec![VarId(4), VarId(5)],
+            vec![Equation {
+                primitive: Primitive::While,
+                inputs: smallvec![
+                    Atom::Var(x),
+                    Atom::Var(count),
+                    Atom::Var(captured),
+                    Atom::Var(sum)
+                ],
+                outputs: smallvec![VarId(4), VarId(5)],
+                params: BTreeMap::from([("max_iter".into(), "8".into())]),
+                effects: vec![],
+                sub_jaxprs: vec![cond, body],
+            }],
+        );
+        let threshold = Value::scalar_i64(0);
+        let initial_count = Value::scalar_i64(10);
+        let mut expected = Vec::new();
+        for (step, initial_x) in [([1, 1], [5, 1]), ([2, 1], [1, 1]), ([3, 1], [-2, 0])] {
+            expected.push(
+                eval_jaxpr_with_consts(
+                    &program,
+                    &[],
+                    &[
+                        threshold.clone(),
+                        make_i64_vector(&step),
+                        make_i64_vector(&initial_x),
+                        initial_count.clone(),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let mut ledger = TraceTransformLedger::new(program);
+        ledger.push_transform(Transform::Vmap, "while-lanes");
+        let response = dispatch(DispatchRequest {
+            mode: CompatibilityMode::Strict,
+            ledger,
+            args: vec![
+                threshold,
+                make_i64_matrix(2, 3, &[1, 2, 3, 1, 1, 1]),
+                make_i64_matrix(2, 3, &[5, 1, -2, 1, 1, 0]),
+                initial_count,
+            ],
+            backend: "cpu".into(),
+            compile_options: BTreeMap::from([("vmap_in_axes".into(), "none,1,-1,none".into())]),
+            custom_hook: None,
+            unknown_incompatible_features: vec![],
+        })
+        .unwrap();
+        assert_eq!(response.outputs.len(), 2);
+        for (i, lane) in expected.iter().enumerate() {
+            for (actual, expected) in response.outputs.iter().zip(lane) {
+                assert_eq!(
+                    actual.as_tensor().unwrap().slice_axis0(i).unwrap(),
+                    *expected
+                );
+            }
+        }
+        assert_eq!(extract_i64_vec(&response.outputs[1]), [13, 11, 10]);
+    }
+
+    #[test]
+    fn batch_while_skips_failing_body_of_an_inactive_lane() {
+        // The active branch decrements x. The other branch cannot reshape
+        // a scalar to two elements; only an inactive lane would select it.
+        let cond = make_while_cond_gt_zero_jaxpr();
+        let mut bad_branch = make_while_body_sub_two_jaxpr();
+        let bad_eq = &mut bad_branch.equations[0];
+        bad_eq.primitive = Primitive::Reshape;
+        bad_eq.inputs.truncate(1);
+        bad_eq.params.insert("new_shape".into(), "2".into());
+        let mut body = cond.clone();
+        body.equations.push(Equation {
+            primitive: Primitive::Cond,
+            inputs: smallvec![Atom::Var(body.outvars[0]), Atom::Var(body.invars[0])],
+            outputs: smallvec![VarId(3)],
+            params: BTreeMap::new(),
+            effects: vec![],
+            sub_jaxprs: vec![make_while_body_sub_two_jaxpr(), bad_branch],
+        });
+        body.outvars[0] = VarId(3);
+        let while_loop = make_while_control_flow_jaxpr_with_sub_jaxprs(cond, body, 8);
+        let input = BatchTracer::batched(make_i64_vector(&[0, 3, 4]), 0);
+        let out = batch_eval_jaxpr(&while_loop, &[input]).unwrap();
+        assert_eq!(out[0].value, make_i64_vector(&[0, -1, 0]));
+    }
+
+    #[test]
+    fn test_batch_eval_jaxpr_while_sub_jaxprs_masks_vector_carries() {
         // vmap(while) where the carry is a VECTOR per lane: cond is
-        // `reduce_sum(carry) > 0`, body is `carry - 1` (elementwise). The masked
-        // active-mask loop only supports scalar-per-lane carries (it would reduce
-        // the batch axis and can't Select a [batch] mask against [batch,3]
-        // operands); the non-scalar carry must fall back to the per-element
-        // by_slices loop, which runs each lane's full while independently.
+        // `reduce_sum(carry) > 0`, body is `carry - 1` (elementwise).
+        // Reducing axis zero of a lane must leave the mapped axis intact.
         let cond_jaxpr = Jaxpr::new(
             vec![VarId(1)],
             vec![],
@@ -13195,7 +13297,7 @@ mod tests {
                 0,
             )],
         )
-        .expect("vmap(while) over a vector carry must succeed via the by_slices fallback");
+        .expect("vector-carry while should evaluate");
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].batch_dim, Some(0));
         let tensor = outputs[0].value.as_tensor().unwrap();
@@ -13405,7 +13507,13 @@ mod tests {
             vec![VarId(1), VarId(2)],
             vec![],
         );
-        let xs = TensorValue::new_f64_values(Shape { dims: vec![2, 3, 0] }, vec![]).unwrap();
+        let xs = TensorValue::new_f64_values(
+            Shape {
+                dims: vec![2, 3, 0],
+            },
+            vec![],
+        )
+        .unwrap();
         let carry = Value::scalar_i64(7);
         let batched = batch_eval_jaxpr(
             &scan,

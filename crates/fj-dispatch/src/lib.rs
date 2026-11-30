@@ -3107,7 +3107,7 @@ fn vmap_per_slice_output_guaranteed_scalar(
             AxisSpec::NotBatched => matches!(arg, Value::Scalar(_)),
             AxisSpec::Batched(_) => matches!(arg, Value::Tensor(t) if t.rank() == 1),
         });
-    if all_per_slice_scalars && can_use_nonzero_axis_batch_trace(root_jaxpr) {
+    if all_per_slice_scalars && is_elementwise_batch_trace_jaxpr(root_jaxpr) {
         return true;
     }
     let out_var = root_jaxpr.outvars[0];
@@ -3296,8 +3296,8 @@ fn execute_vmap(
     let lead_len = batch_size.ok_or(TransformExecutionError::VmapAxisSizeRequired)?;
 
     // Use BatchTrace interpreter when no tail transforms exist. Axis-0 remains
-    // the broad default path; non-zero axes are currently limited to effect-free
-    // elementwise Jaxprs whose batching rules preserve the mapped axis.
+    // the broad default path. Effect-free elementwise programs and functional
+    // while loops also handle nonleading mapped inputs directly.
     let all_axis_zero = in_axes
         .iter()
         .all(|spec| matches!(spec, AxisSpec::Batched(0) | AxisSpec::NotBatched));
@@ -3564,6 +3564,13 @@ fn jaxpr_outputs_are_batch_independent(
 }
 
 fn can_use_nonzero_axis_batch_trace(root_jaxpr: &Jaxpr) -> bool {
+    is_elementwise_batch_trace_jaxpr(root_jaxpr)
+        || (matches!(root_jaxpr.equations.as_slice(), [eqn]
+            if eqn.primitive == Primitive::While && eqn.sub_jaxprs.len() == 2)
+            && batching::while_jaxpr_is_pure(root_jaxpr))
+}
+
+fn is_elementwise_batch_trace_jaxpr(root_jaxpr: &Jaxpr) -> bool {
     root_jaxpr.effects.is_empty()
         && root_jaxpr.equations.iter().all(|equation| {
             equation.effects.is_empty()
