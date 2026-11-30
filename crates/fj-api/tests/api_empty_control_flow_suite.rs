@@ -124,6 +124,12 @@ fn jit_vmap_empty_cond_preserves_captures_dtypes_and_output_axes() {
 }
 
 fn lazy_integer_branch(return_invalid: bool) -> Jaxpr {
+    // This call infers the capture's scalar type, but evaluating it requires
+    // a registered target. Integer division by zero produces a value.
+    let mut missing = equation(Primitive::CustomCall, vec![var(10)], &[14]);
+    missing
+        .params
+        .insert("target".to_owned(), "unregistered_empty_cond_test".to_owned());
     Jaxpr::new(
         vec![VarId(11)],
         vec![VarId(10)],
@@ -131,12 +137,7 @@ fn lazy_integer_branch(return_invalid: bool) -> Jaxpr {
         vec![
             equation(Primitive::Copy, vec![var(11)], &[12]),
             equation(Primitive::Copy, vec![var(10)], &[13]),
-            // This is dead in one branch and an unselected result in the other.
-            equation(
-                Primitive::Div,
-                vec![var(10), Atom::Lit(Literal::I64(0))],
-                &[14],
-            ),
+            missing,
         ],
     )
 }
@@ -156,7 +157,7 @@ fn empty_cond_materializes_only_requested_unmapped_selected_results() {
         .with_compile_option("vmap_in_axes", "none,none,0")
         .with_compile_option("vmap_out_axes", "0,none")
         .call_with_evidence(args.clone())
-        .expect("dead and unselected integer division must not be evaluated");
+        .expect("dead and unselected custom calls must not be evaluated");
     assert_empty(&response.outputs[0], DType::I64, &[0]);
     assert_eq!(response.outputs[1], Value::scalar_i64(7));
     assert_empty_vmap_proof(&response.composition_proof, &args, &response.outputs);
@@ -172,14 +173,12 @@ fn empty_cond_materializes_only_requested_unmapped_selected_results() {
         .expect("ordinary empty outputs require shapes, not branch values");
     assert_empty(&result[0], DType::I64, &[0]);
     assert_empty(&result[1], DType::I64, &[0]);
-    assert!(
-        vmap(body)
-            .with_in_axes("none,none,0")
-            .with_out_axes("0,none")
-            .call(args)
-            .is_err(),
-        "a requested invalid unmapped value must still report its error"
-    );
+    let err = vmap(body)
+        .with_in_axes("none,none,0")
+        .with_out_axes("0,none")
+        .call(args)
+        .expect_err("the selected unmapped result requires the missing custom call");
+    assert!(err.to_string().contains("custom_call"), "{err}");
 }
 
 #[test]

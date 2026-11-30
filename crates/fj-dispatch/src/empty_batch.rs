@@ -574,6 +574,18 @@ mod tests {
 
     #[test]
     fn empty_cond_materializes_only_selected_needed_unmapped_values() {
+        // Shape inference succeeds from the scalar argument. Evaluation
+        // requires an FFI registry, which this dispatch does not install.
+        let missing = |output| {
+            let mut call = equation(
+                Primitive::CustomCall,
+                vec![Atom::Lit(Literal::I64(1))],
+                vec![VarId(output)],
+            );
+            call.params
+                .insert("target".to_owned(), "unregistered_empty_cond_test".to_owned());
+            call
+        };
         let jaxpr = Jaxpr::new(
             vec![VarId(0), VarId(1)],
             vec![],
@@ -581,18 +593,14 @@ mod tests {
             vec![
                 // A dead constant computation must not run just because some
                 // unrelated output requests an actual unmapped value.
-                equation(
-                    Primitive::Div,
-                    vec![Atom::Lit(Literal::I64(1)), Atom::Lit(Literal::I64(0))],
-                    vec![VarId(90)],
-                ),
+                missing(90),
                 control(
                     Primitive::Cond,
                     vec![Atom::Var(VarId(1))],
                     vec![VarId(2)],
                     vec![
                         constant_seven(),
-                        constant_branch(Primitive::Div, Literal::I64(1), Literal::I64(0)),
+                        Jaxpr::new(vec![], vec![], vec![VarId(10)], vec![missing(10)]),
                     ],
                 ),
             ],
@@ -604,11 +612,13 @@ mod tests {
             &axes,
             Some(&axes),
         )
-        .expect("unselected and dead divisions are not evaluated");
+        .expect("unselected and dead custom calls are not evaluated");
         assert_eq!(outputs, vec![empty(DType::I64, &[0]), Value::scalar_i64(7)]);
 
         let false_args = [empty(DType::I64, &[0]), Value::scalar_bool(false)];
-        assert!(execute_empty_vmap(&jaxpr, &false_args, &axes, Some(&axes)).is_err());
+        let err = execute_empty_vmap(&jaxpr, &false_args, &axes, Some(&axes))
+            .expect_err("the selected unmapped result needs the missing custom call");
+        assert!(err.to_string().contains("custom_call"), "{err}");
         assert_eq!(
             execute_empty_vmap(&jaxpr, &false_args, &axes, None)
                 .expect("numeric output axes require shapes only"),
