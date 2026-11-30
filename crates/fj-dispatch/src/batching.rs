@@ -6856,10 +6856,40 @@ fn batch_scan_sub_jaxpr(
     let xs = scan_xs_to_batch_front(&xs_input[0], batch_size)?;
     let scan_len = batched_scan_len(&xs)?;
     let y_count = body_jaxpr.outvars.len() - carry_count;
-    if scan_len == 0 && y_count > 0 {
-        return Err(BatchError::InterpreterError(
-            "zero-length functional scan outputs require abstract output shapes".to_owned(),
-        ));
+    if scan_len == 0 {
+        let input_avals = inputs
+            .iter()
+            .map(|tracer| {
+                let mut aval = fj_trace::ShapedArray::from_value(&tracer.value);
+                if let Some(axis) = tracer.batch_dim {
+                    if axis >= aval.shape.rank() {
+                        return Err(BatchError::BatchDimOutOfBounds {
+                            batch_dim: axis,
+                            rank: aval.shape.rank(),
+                        });
+                    }
+                    aval.shape.dims.remove(axis);
+                }
+                Ok(aval)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_avals =
+            fj_trace::infer_equation_output_avals(equation, &input_avals).map_err(|error| {
+                BatchError::InterpreterError(format!("empty scan output shape inference: {error}"))
+            })?;
+        let mut outputs = carry_inputs
+            .iter()
+            .map(|tracer| scan_state_to_batch_front(tracer, batch_size))
+            .collect::<Result<Vec<_>, _>>()?;
+        let batch_dim = u32::try_from(batch_size)
+            .map_err(|error| BatchError::TensorError(error.to_string()))?;
+        for mut aval in output_avals.into_iter().skip(carry_count) {
+            aval.shape.dims.insert(0, batch_dim);
+            let tensor = TensorValue::new(aval.dtype, aval.shape, Vec::new())
+                .map_err(|error| BatchError::TensorError(error.to_string()))?;
+            outputs.push(BatchTracer::batched(Value::Tensor(tensor), 0));
+        }
+        return Ok(outputs);
     }
 
     let body_consts = const_inputs
@@ -12244,6 +12274,131 @@ mod tests {
             err.to_string()
                 .contains("while_loop exceeded max iterations (1)")
         );
+    }
+
+    fn empty_scan_with_captured_mixed_outputs(reverse: bool) -> Jaxpr {
+        let body = Jaxpr::new(
+            vec![VarId(10), VarId(11), VarId(12)],
+            vec![VarId(9)],
+            vec![VarId(10), VarId(11), VarId(13), VarId(14)],
+            vec![
+                Equation {
+                    primitive: Primitive::CustomCall,
+                    inputs: smallvec![Atom::Var(VarId(9))],
+                    outputs: smallvec![VarId(13)],
+                    params: BTreeMap::from([(
+                        "target".to_owned(),
+                        "empty_scan_must_not_execute".to_owned(),
+                    )]),
+                    effects: vec!["empty_scan_test_effect".to_owned()],
+                    sub_jaxprs: vec![],
+                },
+                Equation {
+                    primitive: Primitive::IsFinite,
+                    inputs: smallvec![Atom::Var(VarId(12))],
+                    outputs: smallvec![VarId(14)],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+            ],
+        );
+        Jaxpr::new(
+            (0..4).map(VarId).collect(),
+            vec![],
+            (4..8).map(VarId).collect(),
+            vec![Equation {
+                primitive: Primitive::Scan,
+                inputs: (0..4).map(|id| Atom::Var(VarId(id))).collect(),
+                outputs: (4..8).map(VarId).collect(),
+                params: BTreeMap::from([("reverse".to_owned(), reverse.to_string())]),
+                effects: vec![],
+                sub_jaxprs: vec![body],
+            }],
+        )
+    }
+
+    #[test]
+    fn empty_functional_scan_batches_capture_shapes_without_executing_body() {
+        for batch_size in [0, 2] {
+            for axis in [0, 1, 2] {
+                for reverse in [false, true] {
+                    let program = empty_scan_with_captured_mixed_outputs(reverse);
+                    let capture = Value::Tensor(
+                        TensorValue::new(
+                            DType::F32,
+                            Shape {
+                                dims: vec![2, batch_size, 3],
+                            },
+                            vec![Literal::from_f32(1.0); 6 * batch_size as usize],
+                        )
+                        .unwrap(),
+                    );
+                    let initial = if batch_size == 0 {
+                        &[][..]
+                    } else {
+                        &[11, 17][..]
+                    };
+                    let mut xs_dims = vec![0, 4];
+                    xs_dims.insert(axis, batch_size);
+                    let outputs = batch_eval_jaxpr(
+                        &program,
+                        &[
+                            BatchTracer::batched(capture, 1),
+                            BatchTracer::batched(Value::vector_i64(initial).unwrap(), 0),
+                            BatchTracer::unbatched(Value::vector_f64(&[2.0, 3.0]).unwrap()),
+                            BatchTracer::batched(
+                                Value::Tensor(
+                                    TensorValue::new(DType::F32, Shape { dims: xs_dims }, vec![])
+                                        .unwrap(),
+                                ),
+                                axis,
+                            ),
+                        ],
+                    )
+                    .expect("empty scan must not execute its effectful unregistered callback");
+                    assert!(outputs.iter().all(|output| output.batch_dim == Some(0)));
+                    assert_eq!(extract_i64_vec(&outputs[0].value), initial);
+                    assert_eq!(
+                        outputs[1].value.as_tensor().unwrap().to_f64_vec().unwrap(),
+                        [2.0, 3.0].repeat(batch_size as usize)
+                    );
+                    for (output, dtype, shape) in [
+                        (&outputs[2].value, DType::F32, vec![batch_size, 0, 2, 3]),
+                        (&outputs[3].value, DType::Bool, vec![batch_size, 0, 4]),
+                    ] {
+                        let tensor = output.as_tensor().unwrap();
+                        assert_eq!(tensor.dtype, dtype);
+                        assert_eq!(tensor.shape.dims, shape);
+                        assert!(tensor.elements.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_functional_scan_keeps_shared_outputs_unmapped() {
+        let program = empty_scan_with_captured_mixed_outputs(false);
+        let inputs = [
+            Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap(),
+            Value::scalar_i64(11),
+            Value::vector_f64(&[2.0, 3.0]).unwrap(),
+            Value::Tensor(
+                TensorValue::new(DType::F32, Shape { dims: vec![0, 4] }, vec![]).unwrap(),
+            ),
+        ];
+        let expected = eval_jaxpr_with_consts(&program, &[], &inputs).unwrap();
+        let tracers = inputs
+            .iter()
+            .cloned()
+            .map(BatchTracer::unbatched)
+            .collect::<Vec<_>>();
+        let actual = batch_eval_jaxpr(&program, &tracers).unwrap();
+        for (output, expected) in actual.iter().zip(expected) {
+            assert_eq!(output.batch_dim, None);
+            assert_eq!(output.value, expected);
+        }
     }
 
     #[test]

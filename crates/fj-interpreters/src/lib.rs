@@ -511,11 +511,27 @@ fn evaluate_scan_sub_jaxprs(
     let xs = &xs_inputs[0];
     let scan_len = scan_input_len(xs)?;
     let y_count = body_jaxpr.outvars.len() - carry_count;
-    if scan_len == 0 && y_count > 0 {
-        return Err(InterpreterError::Primitive(EvalError::Unsupported {
-            primitive: Primitive::Scan,
-            detail: "zero-length functional scan outputs require abstract output shapes".to_owned(),
-        }));
+    if scan_len == 0 {
+        let input_avals = resolved
+            .iter()
+            .map(fj_trace::ShapedArray::from_value)
+            .collect::<Vec<_>>();
+        let output_avals =
+            fj_trace::infer_equation_output_avals(equation, &input_avals).map_err(|error| {
+                InterpreterError::InvariantViolation {
+                    detail: format!("empty scan output shape inference: {error}"),
+                }
+            })?;
+        let mut outputs = carry_inputs.to_vec();
+        for aval in output_avals.into_iter().skip(carry_count) {
+            let tensor = TensorValue::new(aval.dtype, aval.shape, Vec::new()).map_err(|error| {
+                InterpreterError::InvariantViolation {
+                    detail: format!("empty scan output construction: {error}"),
+                }
+            })?;
+            outputs.push(Value::Tensor(tensor));
+        }
+        return Ok(outputs);
     }
 
     let reverse = equation
@@ -25186,6 +25202,93 @@ mod tests {
             msg.contains("returned 2 carry values; expected 1"),
             "unexpected error: {msg}"
         );
+    }
+
+    fn empty_scan_with_captured_mixed_outputs(reverse: bool) -> Jaxpr {
+        let body = Jaxpr::new(
+            vec![VarId(10), VarId(11), VarId(12)],
+            vec![VarId(9)],
+            vec![VarId(10), VarId(11), VarId(13), VarId(14)],
+            vec![
+                Equation {
+                    primitive: Primitive::CustomCall,
+                    inputs: smallvec![Atom::Var(VarId(9))],
+                    outputs: smallvec![VarId(13)],
+                    params: BTreeMap::from([(
+                        "target".to_owned(),
+                        "empty_scan_must_not_execute".to_owned(),
+                    )]),
+                    effects: vec!["empty_scan_test_effect".to_owned()],
+                    sub_jaxprs: vec![],
+                },
+                Equation {
+                    primitive: Primitive::IsFinite,
+                    inputs: smallvec![Atom::Var(VarId(12))],
+                    outputs: smallvec![VarId(14)],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+            ],
+        );
+        Jaxpr::new(
+            (0..4).map(VarId).collect(),
+            vec![],
+            (4..8).map(VarId).collect(),
+            vec![Equation {
+                primitive: Primitive::Scan,
+                inputs: (0..4).map(|id| Atom::Var(VarId(id))).collect(),
+                outputs: (4..8).map(VarId).collect(),
+                params: BTreeMap::from([("reverse".to_owned(), reverse.to_string())]),
+                effects: vec![],
+                sub_jaxprs: vec![body],
+            }],
+        )
+    }
+
+    #[test]
+    fn empty_functional_scan_infers_each_output_without_executing_body() {
+        let capture = Value::Tensor(
+            TensorValue::new(
+                DType::F32,
+                Shape { dims: vec![2, 3] },
+                vec![Literal::from_f32(1.0); 6],
+            )
+            .unwrap(),
+        );
+        let args = vec![
+            capture,
+            Value::scalar_i64(11),
+            Value::vector_f64(&[2.0, 3.0]).unwrap(),
+            Value::Tensor(
+                TensorValue::new(DType::F32, Shape { dims: vec![0, 4] }, vec![]).unwrap(),
+            ),
+        ];
+        for reverse in [false, true] {
+            let program = empty_scan_with_captured_mixed_outputs(reverse);
+            // The unregistered, effectful callback would fail if any dummy
+            // iteration were evaluated to discover the output shapes.
+            let actual = eval_jaxpr(&program, &args).unwrap();
+            assert_eq!(actual, eval_jaxpr_hashed_env(&program, &[], &args).unwrap());
+            assert_eq!(actual[..2], args[1..3]);
+            for (output, dtype, shape) in [
+                (&actual[2], DType::F32, vec![0, 2, 3]),
+                (&actual[3], DType::Bool, vec![0, 4]),
+            ] {
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, dtype);
+                assert_eq!(tensor.shape.dims, shape);
+                assert!(tensor.elements.is_empty());
+            }
+
+            let mut invalid = program;
+            invalid.equations[0].sub_jaxprs[0].outvars[0] = VarId(9);
+            let error = eval_jaxpr(&invalid, &args).unwrap_err();
+            assert!(
+                error.to_string().contains("carry shapes and dtypes"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
