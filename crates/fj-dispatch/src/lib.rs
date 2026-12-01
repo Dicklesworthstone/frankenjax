@@ -750,6 +750,18 @@ impl DispatchCompilationCache {
             misses: 0,
         }
     }
+
+    fn insert(
+        &mut self,
+        artifact: fj_cache::CachedArtifact,
+        plan: std::sync::Arc<CachedDispatchPlan>,
+    ) {
+        let key = plan.cache_key.clone();
+        self.plans.insert(key.clone(), plan);
+        self.lru_store.put_with_evictions(&key, artifact, |evicted| {
+            self.plans.remove(evicted);
+        });
+    }
 }
 
 static DISPATCH_COMPILATION_CACHE: std::sync::OnceLock<std::sync::Mutex<DispatchCompilationCache>> =
@@ -823,8 +835,7 @@ pub fn register_compiled_dispatch_plan(
         guard.hits += 1;
     } else {
         guard.misses += 1;
-        guard.lru_store.put(&cache_key, artifact);
-        guard.plans.insert(cache_key, plan);
+        guard.insert(artifact, plan);
     }
 }
 
@@ -1629,10 +1640,7 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.misses += 1;
-            guard.lru_store.put(&cache_key, artifact);
-            guard
-                .plans
-                .insert(cache_key.as_ref().clone(), new_plan.clone());
+            guard.insert(artifact, new_plan.clone());
             guard.lru_store.stats()
         };
         (new_plan, false, stats)
@@ -4896,6 +4904,68 @@ mod tests {
             .find(|s| s.signal_name == "effect_token_count")
             .expect("should have effect_token_count signal");
         assert_eq!(count_signal.detail, "effect_tokens=0");
+    }
+
+    #[test]
+    fn dispatch_cache_evicts_plans_with_their_artifacts() {
+        use fj_cache::backend::{CacheBackend, InMemoryCache};
+        use fj_cache::eviction::{LruCache, LruConfig};
+        use std::sync::Arc;
+
+        // Keep this cache local so parallel tests and live executions are unaffected.
+        let mut cache = super::DispatchCompilationCache {
+            lru_store: LruCache::new(
+                InMemoryCache::new(),
+                LruConfig {
+                    max_entries: 2,
+                    max_bytes: 4,
+                },
+            ),
+            ..super::DispatchCompilationCache::new()
+        };
+        let plan = |id: &str| {
+            let jaxpr = build_program(ProgramSpec::Add2);
+            Arc::new(super::CachedDispatchPlan {
+                cache_key: fj_cache::CacheKey {
+                    namespace: "test",
+                    digest_hex: id.to_owned(),
+                },
+                compiled_jaxpr: fj_interpreters::compile_jaxpr_for_repeated_eval(&jaxpr)
+                    .map(Arc::new),
+                effective_jaxpr: Arc::new(jaxpr),
+                staged_program: None,
+                compiled_unknown_jaxpr: None,
+                dependency_waves: Vec::new(),
+                use_wave_parallel: false,
+            })
+        };
+        let artifact = |bytes: &[u8]| fj_cache::CachedArtifact {
+            data: bytes.to_vec(),
+            integrity_sha256_hex: fj_cache::sha256_hex(bytes),
+        };
+
+        let hot = plan("hot");
+        let in_flight = plan("in-flight");
+        let evicted = Arc::downgrade(&in_flight);
+        cache.insert(artifact(b"a"), hot.clone());
+        cache.insert(artifact(b"b"), in_flight.clone());
+        assert!(cache.lru_store.get(&hot.cache_key).is_some());
+        cache.insert(artifact(b"c"), plan("new"));
+        assert!(cache.plans.contains_key(&hot.cache_key));
+        assert!(!cache.plans.contains_key(&in_flight.cache_key));
+        let outputs = fj_interpreters::eval_jaxpr(
+            &in_flight.effective_jaxpr,
+            &[Value::scalar_i64(2), Value::scalar_i64(4)],
+        )
+        .expect("eviction must not cancel in-flight execution");
+        assert_eq!(outputs, vec![Value::scalar_i64(6)]);
+        drop(in_flight);
+        assert!(evicted.upgrade().is_none());
+
+        // One oversized entry can evict multiple older entries and itself.
+        cache.insert(artifact(b"12345"), plan("oversized"));
+        assert_eq!(cache.lru_store.stats().entry_count, 0);
+        assert!(cache.plans.is_empty());
     }
 
     #[test]

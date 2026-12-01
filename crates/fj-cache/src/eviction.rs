@@ -93,7 +93,7 @@ impl<B: CacheBackend> LruCache<B> {
     }
 
     /// Evict least-recently-used entries until within budget.
-    fn enforce_budget(&mut self) {
+    fn enforce_budget(&mut self, mut on_evict: impl FnMut(&CacheKey)) {
         loop {
             let evict_key = {
                 let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,6 +112,7 @@ impl<B: CacheBackend> LruCache<B> {
                 self.restore_oldest_cache_key_if_absent(evict_key);
                 break;
             }
+            on_evict(&evict_key);
         }
 
         // Evict by byte budget (if configured).
@@ -125,7 +126,25 @@ impl<B: CacheBackend> LruCache<B> {
                     self.restore_oldest_cache_key_if_absent(evict_key);
                     break;
                 }
+                on_evict(&evict_key);
             }
+        }
+    }
+
+    /// Store an artifact and notify the caller of keys removed from the LRU
+    /// by either budget, including the new key if it alone exceeds the limit.
+    /// Failed writes and failed evictions do not trigger the callback.
+    pub fn put_with_evictions(
+        &mut self,
+        key: &CacheKey,
+        artifact: CachedArtifact,
+        on_evict: impl FnMut(&CacheKey),
+    ) {
+        let put_failures_before = self.inner.put_failure_count();
+        self.inner.put(key, artifact);
+        if self.inner.put_failure_count() == put_failures_before {
+            self.touch(key);
+            self.enforce_budget(on_evict);
         }
     }
 }
@@ -141,14 +160,7 @@ impl<B: CacheBackend> CacheBackend for LruCache<B> {
     }
 
     fn put(&mut self, key: &CacheKey, artifact: CachedArtifact) {
-        let put_failures_before = self.inner.put_failure_count();
-        self.inner.put(key, artifact);
-        if self.inner.put_failure_count() != put_failures_before {
-            return;
-        }
-
-        self.touch(key);
-        self.enforce_budget();
+        self.put_with_evictions(key, artifact, |_| {});
     }
 
     fn evict(&mut self, key: &CacheKey) -> bool {
