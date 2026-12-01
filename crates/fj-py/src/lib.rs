@@ -7097,25 +7097,25 @@ fn dispatch_binary_op(
     ))
 }
 
-fn dispatch_array_operands(
-    py: Python<'_>,
-    operands: &[&Bound<'_, PyAny>],
+fn dispatch_array_operands<'py>(
+    py: Python<'py>,
+    operands: &[impl AsRef<Bound<'py, PyAny>>],
     f: impl FnOnce(&[fj_trace::TracerRef]) -> Result<fj_trace::TracerRef, fj_trace::TraceError>,
 ) -> PyResult<Py<PyAny>> {
     if let Some(anchor) = operands
         .iter()
-        .find_map(|obj| obj.extract::<PyRef<'_, PyTracer>>().ok())
+        .find_map(|obj| obj.as_ref().extract::<PyRef<'_, PyTracer>>().ok())
     {
         let inputs = operands
             .iter()
-            .map(|obj| py_any_to_tracer_with_dtype(&anchor.inner, obj, None))
+            .map(|obj| py_any_to_tracer_with_dtype(&anchor.inner, obj.as_ref(), None))
             .collect::<PyResult<Vec<_>>>()?;
         let out = f(&inputs).map_err(trace_error_to_py_err)?;
         return Ok(Py::new(py, PyTracer::from_tracer(out))?.into_any());
     }
     let inputs = operands
         .iter()
-        .map(|obj| py_constant_value(obj, None))
+        .map(|obj| py_constant_value(obj.as_ref(), None))
         .collect::<PyResult<Vec<_>>>()?;
     Ok(Py::new(py, eval_traced_single(&inputs, f)?)?.into_any())
 }
@@ -7613,6 +7613,17 @@ fn py_linalg_norm(
     dispatch_unary_op(py, x, |t| t.norm(axis))
 }
 
+/// Contract one or two array operands by labeled axes.
+#[pyfunction(name = "einsum", signature = (subscripts, *operands))]
+fn py_einsum<'py>(
+    py: Python<'py>,
+    subscripts: &str,
+    operands: &Bound<'py, PyTuple>,
+) -> PyResult<Py<PyAny>> {
+    let operands: Vec<_> = operands.iter().collect();
+    dispatch_array_operands(py, &operands, |inputs| fj_api::einsum(subscripts, inputs))
+}
+
 #[pyfunction(name = "matmul")]
 fn py_linalg_matmul(
     py: Python<'_>,
@@ -7767,6 +7778,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(make_jaxpr_add2, m)?)?;
     m.add_function(wrap_pyfunction!(make_jaxpr_add_one, m)?)?;
     m.add_function(wrap_pyfunction!(py_jit_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(py_einsum, m)?)?;
     m.add_function(wrap_pyfunction!(py_grad_entry, m)?)?;
     m.add_function(wrap_pyfunction!(py_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(py_vjp, m)?)?;
@@ -9193,6 +9205,39 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_einsum_executes_and_differentiates_captured_contractions() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+a = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape((2, 3))
+b = fj.Array.vector_f64([1, -1, 0, 2, 3, 4]).reshape((3, 2))
+assert fj.einsum("ij->ji", a).ravel().tolist() == [1, 4, 2, 5, 3, 6]
+assert fj.einsum("ij,jk->ik", a, b).ravel().tolist() == [10, 15, 22, 30]
+
+@fj.jit
+def product(x):
+    return fj.einsum("ij,jk->ik", a, x)
+
+assert product(b).ravel().tolist() == [10, 15, 22, 30]
+assert product(b + b).ravel().tolist() == [20, 30, 44, 60]
+(g,) = fj.grad(lambda x: product(x).sum(), [b])
+assert g.shape == (3, 2) and g.ravel().tolist() == [5, 5, 7, 7, 9, 9]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 

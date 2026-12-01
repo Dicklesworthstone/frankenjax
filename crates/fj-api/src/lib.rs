@@ -4,9 +4,11 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod einsum;
 pub mod errors;
 pub mod transforms;
 
+pub use einsum::einsum;
 pub use errors::ApiError;
 pub use fj_ad::{
     AdError, JvpResult, LinearizedTape, VjpTape, build_grad_jaxpr, build_grad_jaxpr_with_avals,
