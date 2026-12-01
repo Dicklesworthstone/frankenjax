@@ -1057,11 +1057,17 @@ impl PyTracer {
     }
 
     fn __truediv__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
-        self.binary_primitive(fj_core::Primitive::Div, rhs)
+        let rhs = self.coerce_other(rhs)?;
+        trace_array_true_divide(&self.inner, &rhs)
+            .map(Self::from_tracer)
+            .map_err(trace_error_to_py_err)
     }
 
     fn __rtruediv__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<Self> {
-        self.rbinary_primitive(fj_core::Primitive::Div, lhs)
+        let lhs = self.coerce_other(lhs)?;
+        trace_array_true_divide(&lhs, &self.inner)
+            .map(Self::from_tracer)
+            .map_err(trace_error_to_py_err)
     }
 
     fn __mod__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -2186,15 +2192,11 @@ impl PyValue {
     }
 
     fn __truediv__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
-            a.binary_op(fj_core::Primitive::Div, b)
-        })
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, trace_array_true_divide)
     }
 
     fn __rtruediv__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
-            a.binary_op(fj_core::Primitive::Div, b)
-        })
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), trace_array_true_divide)
     }
 
     fn __mod__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -3367,6 +3369,28 @@ fn extract_optional_reduce_axes(
             "reduction axis must be None, an integer, or a sequence of integers",
         )
     })
+}
+
+/// Python true division promotes integral operands before using lax's Div,
+/// whose integer truncation remains available to low-level primitive callers.
+fn trace_array_true_divide(
+    lhs: &fj_trace::TracerRef,
+    rhs: &fj_trace::TracerRef,
+) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+    let is_integral = |dtype| {
+        matches!(
+            dtype,
+            DType::Bool | DType::I32 | DType::I64 | DType::U32 | DType::U64
+        )
+    };
+    if is_integral(lhs.aval().dtype) && is_integral(rhs.aval().dtype) {
+        lhs.convert_element_type(DType::F64)?.binary_op(
+            fj_core::Primitive::Div,
+            &rhs.convert_element_type(DType::F64)?,
+        )
+    } else {
+        lhs.binary_op(fj_core::Primitive::Div, rhs)
+    }
 }
 
 /// Express mean entirely in ordinary traced primitives so eager execution,
@@ -10104,6 +10128,68 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_array_true_division_promotes_integral_inputs_in_all_transforms() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+
+for dtype in ("int32", "int64", "uint32", "uint64"):
+    x = fj.Array.vector_i64([1, 3]).astype(dtype)
+    denominator = fj.Array.vector_i64([2, 4]).astype(dtype)
+    for function in (lambda x: x / 2, fj.jit(lambda x: x / 2)):
+        result = function(x)
+        assert result.dtype == "F64" and result.tolist() == [0.5, 1.5]
+    for function in (lambda x, y: x / y, fj.jit(lambda x, y: x / y)):
+        result = function(x, denominator)
+        assert result.dtype == "F64" and result.tolist() == [0.5, 0.75]
+    for function in (lambda x: 1 / x, fj.jit(lambda x: 1 / x)):
+        result = function(denominator)
+        assert result.dtype == "F64" and result.tolist() == [0.5, 0.25]
+    mapped = fj.jit(fj.vmap(lambda x: x / 2))(x)
+    assert mapped.dtype == "F64" and mapped.tolist() == [0.5, 1.5]
+
+negative = fj.Array.vector_i64([-3, 3])
+assert (negative / 2).tolist() == [-1.5, 1.5]
+assert fj.jit(lambda x: x / 2)(negative).tolist() == [-1.5, 1.5]
+booleans = fj.Array.vector_i64([1, 0]).astype("bool")
+assert (booleans / 2).dtype == "F64" and (booleans / 2).tolist() == [0.5, 0]
+assert fj.jit(lambda x: x / 2)(booleans).tolist() == [0.5, 0]
+for dtype in ("bfloat16", "float16", "float32", "float64"):
+    x = fj.Array.vector_f64([1, 2]).astype(dtype)
+    for function in (lambda x: x / 2, fj.jit(lambda x: x / 2),
+                     lambda x: 1 / x, fj.jit(lambda x: 1 / x)):
+        assert function(x).dtype == x.dtype
+
+# Integer arguments may be non-differentiated data, while the selected input
+# is floating point. Promotion must remain visible in nested derivative IR.
+data = fj.Array.vector_i64([1, 3])
+gradient = fj.jit(fj.grad(lambda scale, x: (scale * (x / 2)).sum()))
+assert gradient(3.0, data).item() == 2
+inverse_gradient = fj.jit(fj.grad(lambda scale, x: (scale * (1 / x)).sum()))
+assert inverse_gradient(3.0, fj.Array.vector_i64([2, 4])).item() == 0.75
+assert fj.jit(fj.grad(lambda scale: (scale * (data / 2)).sum()))(3.0).item() == 2
+
+zero_cases = fj.Array.vector_i64([0, 1, -1])
+for function in (lambda x: x / 0, fj.jit(lambda x: x / 0)):
+    values = function(zero_cases).tolist()
+    assert math.isnan(values[0]) and values[1] == math.inf and values[2] == -math.inf
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
