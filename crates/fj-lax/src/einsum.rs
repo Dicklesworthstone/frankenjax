@@ -42,59 +42,170 @@ impl std::fmt::Display for EinsumError {
 
 impl std::error::Error for EinsumError {}
 
-/// Parse an einsum subscript string into input subscripts and output subscript.
-///
-/// Examples:
-/// - "ij,jk->ik" -> (["ij", "jk"], "ik")
-/// - "ij,jk" -> (["ij", "jk"], None) - implicit output
-fn parse_subscripts(subscripts: &str) -> Result<(Vec<String>, Option<String>), EinsumError> {
-    let subscripts = subscripts.replace(' ', "");
-
-    let (inputs_str, output_str) = if let Some(idx) = subscripts.find("->") {
-        (&subscripts[..idx], Some(&subscripts[idx + 2..]))
-    } else {
-        (subscripts.as_str(), None)
-    };
-
-    let input_subs: Vec<String> = inputs_str.split(',').map(|s| s.to_string()).collect();
-
-    // Validate subscripts contain only lowercase letters
-    for sub in &input_subs {
-        if !sub.chars().all(|c| c.is_ascii_lowercase() || c == '.') {
-            return Err(EinsumError::InvalidSubscript(format!(
-                "subscript '{sub}' contains invalid characters"
-            )));
-        }
-    }
-
-    if let Some(out) = output_str
-        && !out.chars().all(|c| c.is_ascii_lowercase() || c == '.')
-    {
-        return Err(EinsumError::InvalidSubscript(format!(
-            "output subscript '{out}' contains invalid characters"
-        )));
-    }
-
-    Ok((input_subs, output_str.map(|s| s.to_string())))
+/// A normalized Einstein summation expression. Each character denotes one axis.
+/// Ellipses expand to private labels shared from the right across operands.
+#[derive(Debug)]
+pub struct EinsumSpec {
+    pub inputs: Vec<String>,
+    pub output: String,
+    pub dimensions: HashMap<char, usize>,
 }
 
-/// Compute implicit output subscript (indices that appear exactly once).
-fn compute_implicit_output(input_subs: &[String]) -> String {
-    let mut counts: HashMap<char, usize> = HashMap::new();
-    for sub in input_subs {
-        for c in sub.chars() {
-            *counts.entry(c).or_insert(0) += 1;
+impl EinsumSpec {
+    /// Validate operand ranks, diagonals, broadcast extents and output labels.
+    pub fn parse(subscripts: &str, shapes: &[&[usize]]) -> Result<Self, EinsumError> {
+        let compact: String = subscripts
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let (inputs, explicit) = compact
+            .split_once("->")
+            .map_or((compact.as_str(), None), |(lhs, rhs)| (lhs, Some(rhs)));
+        let terms: Vec<_> = inputs.split(',').collect();
+        if terms.len() != shapes.len() {
+            return Err(EinsumError::MissingOperand {
+                expected: shapes.len(),
+                got: terms.len(),
+            });
         }
+        let parts = |term: &str| -> Result<usize, EinsumError> {
+            let (before, after) = term.split_once("...").unwrap_or((term, ""));
+            if !before
+                .bytes()
+                .chain(after.bytes())
+                .all(|c| c.is_ascii_alphabetic())
+            {
+                return Err(EinsumError::InvalidSubscript(format!(
+                    "invalid axis label in '{term}'"
+                )));
+            }
+            Ok(before.len() + after.len())
+        };
+        let mut ellipsis_rank = 0;
+        for (&term, &shape) in terms.iter().zip(shapes) {
+            let named = parts(term)?;
+            if shape.len() < named || (!term.contains("...") && named != shape.len()) {
+                return Err(EinsumError::InvalidSubscript(format!(
+                    "subscript '{term}' is incompatible with rank {}",
+                    shape.len()
+                )));
+            }
+            ellipsis_rank = ellipsis_rank.max(shape.len() - named);
+        }
+        // Unicode labels outside the ASCII alphabet can never collide with user labels.
+        let anonymous: Vec<char> = (0x10000..=0x10ffff)
+            .filter_map(char::from_u32)
+            .take(ellipsis_rank)
+            .collect();
+        if anonymous.len() != ellipsis_rank {
+            return Err(EinsumError::InvalidSubscript(
+                "ellipsis rank exceeds label space".into(),
+            ));
+        }
+        let expand = |term: &str, width: usize| {
+            if let Some((before, after)) = term.split_once("...") {
+                let mut labels = before.to_owned();
+                labels.extend(&anonymous[ellipsis_rank - width..]);
+                labels.push_str(after);
+                labels
+            } else {
+                term.to_owned()
+            }
+        };
+        let mut inputs = Vec::with_capacity(terms.len());
+        let mut dimensions = HashMap::new();
+        let mut counts = HashMap::new();
+        for (&term, &shape) in terms.iter().zip(shapes) {
+            let labels = expand(term, shape.len() - parts(term)?);
+            let mut local_dims = HashMap::new();
+            for (label, &extent) in labels.chars().zip(shape) {
+                if let Some(previous) = local_dims.insert(label, extent)
+                    && previous != extent
+                {
+                    return Err(EinsumError::ShapeMismatch {
+                        index: label,
+                        expected: previous,
+                        got: extent,
+                    });
+                }
+                let size = dimensions.entry(label).or_insert(1);
+                if *size == 1 {
+                    *size = extent;
+                } else if extent != 1 && extent != *size {
+                    return Err(EinsumError::ShapeMismatch {
+                        index: label,
+                        expected: *size,
+                        got: extent,
+                    });
+                }
+                *counts.entry(label).or_insert(0usize) += 1;
+            }
+            inputs.push(labels);
+        }
+        let output = if let Some(term) = explicit {
+            parts(term)?;
+            let labels = expand(term, ellipsis_rank);
+            let mut seen = HashSet::new();
+            for label in labels.chars() {
+                if !dimensions.contains_key(&label) || !seen.insert(label) {
+                    return Err(EinsumError::InvalidSubscript(format!(
+                        "unknown or duplicate output label '{label}'"
+                    )));
+                }
+            }
+            labels
+        } else {
+            let mut free: Vec<_> = counts
+                .into_iter()
+                .filter_map(|(c, n)| (n == 1 && c.is_ascii_alphabetic()).then_some(c))
+                .collect();
+            free.sort_unstable();
+            anonymous.iter().copied().chain(free).collect()
+        };
+        Ok(Self {
+            inputs,
+            output,
+            dimensions,
+        })
     }
 
-    // Output indices are those that appear exactly once, in alphabetical order
-    let mut output_chars: Vec<char> = counts
+    fn reduced_labels(&self) -> Vec<char> {
+        let mut seen: HashSet<_> = self.output.chars().collect();
+        self.inputs
+            .iter()
+            .flat_map(|term| term.chars())
+            .filter(|&c| seen.insert(c))
+            .collect()
+    }
+}
+
+fn element_count(shape: &[usize]) -> Result<usize, EinsumError> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape
         .iter()
-        .filter(|&(_, &count)| count == 1)
-        .map(|(&c, _)| c)
-        .collect();
-    output_chars.sort();
-    output_chars.into_iter().collect()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| EinsumError::InvalidSubscript("shape product overflow".into()))
+}
+
+fn zero_output(count: usize) -> Result<Vec<f64>, EinsumError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| EinsumError::InvalidSubscript("einsum output is too large".into()))?;
+    values.resize(count, 0.0);
+    Ok(values)
+}
+
+fn validate_operand(values: &[f64], shape: &[usize]) -> Result<(), EinsumError> {
+    if values.len() != element_count(shape)? {
+        return Err(EinsumError::InvalidSubscript(format!(
+            "operand with {} elements does not match shape {shape:?}",
+            values.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Execute einsum with two operands (most common case).
@@ -107,116 +218,64 @@ pub fn einsum2(
     b: &[f64],
     b_shape: &[usize],
 ) -> Result<(Vec<f64>, Vec<usize>), EinsumError> {
-    let (input_subs, output_sub) = parse_subscripts(subscripts)?;
-
-    if input_subs.len() != 2 {
-        return Err(EinsumError::MissingOperand {
-            expected: 2,
-            got: input_subs.len(),
-        });
+    let spec = EinsumSpec::parse(subscripts, &[a_shape, b_shape])?;
+    validate_operand(a, a_shape)?;
+    validate_operand(b, b_shape)?;
+    let (sub_a, sub_b) = (&spec.inputs[0], &spec.inputs[1]);
+    let sub_out = &spec.output;
+    let index_dims = &spec.dimensions;
+    let out_shape: Vec<usize> = sub_out.chars().map(|c| index_dims[&c]).collect();
+    let out_size = element_count(&out_shape)?;
+    if out_size == 0 || a.is_empty() || b.is_empty() {
+        return Ok((zero_output(out_size)?, out_shape));
     }
-
-    let sub_a = &input_subs[0];
-    let sub_b = &input_subs[1];
-    let sub_out = output_sub.unwrap_or_else(|| compute_implicit_output(&input_subs));
-
-    // Validate shapes match subscripts
-    if sub_a.len() != a_shape.len() {
-        return Err(EinsumError::InvalidSubscript(format!(
-            "subscript '{}' has {} indices but operand has {} dimensions",
-            sub_a,
-            sub_a.len(),
-            a_shape.len()
-        )));
+    if out_size > isize::MAX as usize / size_of::<f64>() {
+        return Err(EinsumError::InvalidSubscript(
+            "einsum output is too large".into(),
+        ));
     }
-    if sub_b.len() != b_shape.len() {
-        return Err(EinsumError::InvalidSubscript(format!(
-            "subscript '{}' has {} indices but operand has {} dimensions",
-            sub_b,
-            sub_b.len(),
-            b_shape.len()
-        )));
-    }
-
-    // Build index->dimension mapping
-    let mut index_dims: HashMap<char, usize> = HashMap::new();
-    for (i, c) in sub_a.chars().enumerate() {
-        index_dims.insert(c, a_shape[i]);
-    }
-    for (i, c) in sub_b.chars().enumerate() {
-        if let Some(&existing) = index_dims.get(&c) {
-            if existing != b_shape[i] {
-                return Err(EinsumError::ShapeMismatch {
-                    index: c,
-                    expected: existing,
-                    got: b_shape[i],
-                });
-            }
-        } else {
-            index_dims.insert(c, b_shape[i]);
+    let broadcast = |term: &str, shape: &[usize]| {
+        term.chars().zip(shape).any(|(c, &dim)| dim != index_dims[&c])
+    };
+    if !broadcast(sub_a, a_shape) && !broadcast(sub_b, b_shape) {
+        // A contiguous, optionally batched matrix product can use the GEMM kernels.
+        if let Some(fast) = try_einsum2_matmul(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+            return Ok(fast);
+        }
+        // Fast path: transposed-rhs matrix product "B…XY,B…ZY->B…XZ" (A·Bᵀ — attention
+        // QKᵀ / linear-layer x·Wᵀ). Same BLAS-class routing as above after an exact
+        // per-slice [n,k]->[k,n] transpose; bit-identical to the generic odometer.
+        if let Some(fast) = try_einsum2_matmul_bt(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+            return Ok(fast);
+        }
+        // Fast path: lhs-transposed matrix products "B…YX,B…YZ->B…XZ" (Aᵀ·B, backprop
+        // weight gradient) and "B…YX,B…ZY->B…XZ" (Aᵀ·Bᵀ). Transpose the lhs (and rhs
+        // when needed) then route to matmul_2d; bit-identical to the generic odometer.
+        if let Some(fast) = try_einsum2_matmul_at(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+            return Ok(fast);
+        }
+        // Fast path: pre-aligned GROUPED contraction "FA…K…,K…FB…->FA…FB…" — a matrix
+        // product whose free (M) / contracted (K) / free (N) roles are each a group of
+        // already-aligned axes (e.g. "abcd,cdef->abef"). A is [M,K] and B is [K,N]
+        // contiguous, so reshape is a no-op; route to matmul_2d.
+        if let Some(fast) = try_einsum2_matmul_grouped(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+            return Ok(fast);
+        }
+        // General fast path: any remaining distinct-label contraction (interleaved
+        // batch/free/contracted axes — e.g. attention `bqhd,bkhd->bhqk`, or tensordot
+        // over non-adjacent axes) is permuted into `[batch, M, K]`/`[batch, K, N]` and
+        // run as one cache-blocked GEMM per batch slice, replacing the O(out·sum)
+        // strided odometer below. Returns `None` (→ odometer) for diagonal/trace
+        // (repeated labels) or single-operand reductions.
+        if let Some(fast) = try_einsum2_matmul_general(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+            return Ok(fast);
         }
     }
 
-    // Fast path: the standard (optionally batched) matrix product
-    // "B…XY,B…YZ->B…XZ" (distinct X,Y,Z). The generic path below allocates a
-    // HashMap and decodes coordinates *per (output, contracted) pair* — O(out·sum)
-    // with per-iteration heap traffic — whereas each batch slice is exactly
-    // `matmul_2d`. Both sum the contracted index Y in ascending order into
-    // result[(batch)·M·N + X·N + Z], so the f64 output is bit-for-bit identical
-    // (see einsum2_matmul_fast_path_bit_identical and
-    // einsum2_batched_matmul_fast_path_bit_identical). Degenerate (zero-size)
-    // dims fall through to the generic path, which is correct and cheap there.
-    if let Some(fast) = try_einsum2_matmul(sub_a, sub_b, &sub_out, a, a_shape, b, b_shape) {
-        return Ok(fast);
-    }
-    // Fast path: transposed-rhs matrix product "B…XY,B…ZY->B…XZ" (A·Bᵀ — attention
-    // QKᵀ / linear-layer x·Wᵀ). Same BLAS-class routing as above after an exact
-    // per-slice [n,k]->[k,n] transpose; bit-identical to the generic odometer.
-    if let Some(fast) = try_einsum2_matmul_bt(sub_a, sub_b, &sub_out, a, a_shape, b, b_shape) {
-        return Ok(fast);
-    }
-    // Fast path: lhs-transposed matrix products "B…YX,B…YZ->B…XZ" (Aᵀ·B, backprop
-    // weight gradient) and "B…YX,B…ZY->B…XZ" (Aᵀ·Bᵀ). Transpose the lhs (and rhs
-    // when needed) then route to matmul_2d; bit-identical to the generic odometer.
-    if let Some(fast) = try_einsum2_matmul_at(sub_a, sub_b, &sub_out, a, a_shape, b, b_shape) {
-        return Ok(fast);
-    }
-    // Fast path: pre-aligned GROUPED contraction "FA…K…,K…FB…->FA…FB…" — a matrix
-    // product whose free (M) / contracted (K) / free (N) roles are each a group of
-    // already-aligned axes (e.g. "abcd,cdef->abef"). A is [M,K] and B is [K,N]
-    // contiguous, so reshape is a no-op; route to matmul_2d.
-    if let Some(fast) = try_einsum2_matmul_grouped(sub_a, sub_b, &sub_out, a, a_shape, b, b_shape) {
-        return Ok(fast);
-    }
-    // General fast path: any remaining distinct-label contraction (interleaved
-    // batch/free/contracted axes — e.g. attention `bqhd,bkhd->bhqk`, or tensordot
-    // over non-adjacent axes) is permuted into `[batch, M, K]`/`[batch, K, N]` and
-    // run as one cache-blocked GEMM per batch slice, replacing the O(out·sum)
-    // strided odometer below. Returns `None` (→ odometer) for diagonal/trace
-    // (repeated labels) or single-operand reductions.
-    if let Some(fast) = try_einsum2_matmul_general(sub_a, sub_b, &sub_out, a, a_shape, b, b_shape) {
-        return Ok(fast);
-    }
-
-    // Compute output shape
-    let out_shape: Vec<usize> = sub_out.chars().map(|c| index_dims[&c]).collect();
-
-    // Find summed (contracted) indices
-    let all_indices: HashSet<char> = sub_a.chars().chain(sub_b.chars()).collect();
-    let out_indices: HashSet<char> = sub_out.chars().collect();
-    let sum_indices: Vec<char> = all_indices.difference(&out_indices).copied().collect();
-
-    // Compute sum dimensions
-    let sum_dims: Vec<usize> = sum_indices.iter().map(|&c| index_dims[&c]).collect();
-    let sum_size: usize = sum_dims.iter().product();
-
-    // Output size
-    let out_size: usize = out_shape.iter().product();
-    if out_size == 0 {
-        return Ok((vec![], out_shape));
-    }
-
-    let mut result = vec![0.0; out_size.max(1)];
+    let sum_indices = spec.reduced_labels();
+    let sum_dims: Vec<usize> = sum_indices.iter().map(|c| index_dims[c]).collect();
+    let sum_size = element_count(&sum_dims)?;
+    let mut result = zero_output(out_size)?;
 
     // Allocation-free generic contraction. The previous interpreter rebuilt a
     // `HashMap<char, usize>` and re-decoded both operand subscripts *per
@@ -242,20 +301,21 @@ pub fn einsum2(
 
     // Per-axis plan entries: (stride, is_summed, pos) where `pos` indexes
     // out_coords for free axes or the summed-axis list for contracted axes.
-    let build_plan = |sub: &str, strides: &[usize]| -> Vec<(usize, bool, usize)> {
+    let build_plan = |sub: &str, strides: &[usize], shape: &[usize]| -> Vec<(usize, bool, usize)> {
         sub.chars()
             .enumerate()
             .map(|(i, c)| {
+                let stride = if shape[i] == 1 { 0 } else { strides[i] };
                 if let Some(&p) = out_pos.get(&c) {
-                    (strides[i], false, p)
+                    (stride, false, p)
                 } else {
-                    (strides[i], true, sum_pos[&c])
+                    (stride, true, sum_pos[&c])
                 }
             })
             .collect()
     };
-    let a_plan = build_plan(sub_a, &a_strides);
-    let b_plan = build_plan(sub_b, &b_strides);
+    let a_plan = build_plan(sub_a, &a_strides, a_shape);
+    let b_plan = build_plan(sub_b, &b_strides, b_shape);
 
     let num_sum = sum_dims.len();
     let mut a_sum_stride = vec![0usize; num_sum];
@@ -302,10 +362,8 @@ pub fn einsum2(
         let mut a_idx = a_base;
         let mut b_idx = b_base;
         let mut sum = 0.0;
-        for _ in 0..sum_size.max(1) {
-            if a_idx < a.len() && b_idx < b.len() {
-                sum += a[a_idx] * b[b_idx];
-            }
+        for _ in 0..sum_size {
+            sum += a[a_idx] * b[b_idx];
             for j in (0..num_sum).rev() {
                 sum_coords[j] += 1;
                 a_idx += a_sum_stride[j];
@@ -341,72 +399,17 @@ pub fn einsum1(
     a: &[f64],
     a_shape: &[usize],
 ) -> Result<(Vec<f64>, Vec<usize>), EinsumError> {
-    let (input_subs, output_sub) = parse_subscripts(subscripts)?;
-
-    if input_subs.len() != 1 {
-        return Err(EinsumError::MissingOperand {
-            expected: 1,
-            got: input_subs.len(),
-        });
+    let spec = EinsumSpec::parse(subscripts, &[a_shape])?;
+    validate_operand(a, a_shape)?;
+    let sub_a = &spec.inputs[0];
+    let sub_out = &spec.output;
+    let index_dims = &spec.dimensions;
+    let out_shape: Vec<_> = sub_out.chars().map(|c| index_dims[&c]).collect();
+    let out_size = element_count(&out_shape)?;
+    let mut result = zero_output(out_size)?;
+    if out_size == 0 || a.is_empty() {
+        return Ok((result, out_shape));
     }
-
-    let sub_a = &input_subs[0];
-    let sub_out = output_sub.unwrap_or_else(|| {
-        // For single operand, implicit output keeps indices appearing once
-        let mut counts: HashMap<char, usize> = HashMap::new();
-        for c in sub_a.chars() {
-            *counts.entry(c).or_insert(0) += 1;
-        }
-        let mut output_chars: Vec<char> = counts
-            .iter()
-            .filter(|&(_, &count)| count == 1)
-            .map(|(&c, _)| c)
-            .collect();
-        output_chars.sort();
-        output_chars.into_iter().collect()
-    });
-
-    if sub_a.len() != a_shape.len() {
-        return Err(EinsumError::InvalidSubscript(format!(
-            "subscript '{}' has {} indices but operand has {} dimensions",
-            sub_a,
-            sub_a.len(),
-            a_shape.len()
-        )));
-    }
-
-    // Build index->dimension mapping
-    let mut index_dims: HashMap<char, usize> = HashMap::new();
-    for (i, c) in sub_a.chars().enumerate() {
-        if let Some(&existing) = index_dims.get(&c) {
-            if existing != a_shape[i] {
-                return Err(EinsumError::ShapeMismatch {
-                    index: c,
-                    expected: existing,
-                    got: a_shape[i],
-                });
-            }
-        } else {
-            index_dims.insert(c, a_shape[i]);
-        }
-    }
-
-    // Compute output shape
-    let out_shape: Vec<usize> = sub_out.chars().map(|c| index_dims[&c]).collect();
-
-    // Find summed indices (those not in output)
-    let out_indices: HashSet<char> = sub_out.chars().collect();
-    let sum_indices: Vec<char> = sub_a.chars().filter(|c| !out_indices.contains(c)).collect();
-    let unique_sum: HashSet<char> = sum_indices.iter().copied().collect();
-    let sum_dims: Vec<usize> = unique_sum.iter().map(|&c| index_dims[&c]).collect();
-    let sum_size: usize = sum_dims.iter().product();
-
-    let out_size: usize = out_shape.iter().product();
-    if out_size == 0 {
-        return Ok((vec![], out_shape));
-    }
-
-    let mut result = vec![0.0; out_size.max(1)];
 
     // Allocation-free single-operand contraction (same technique as einsum2's
     // generic loop): precompute a per-axis (stride, coordinate-source) plan plus
@@ -423,8 +426,9 @@ pub fn einsum1(
     let out_pos: HashMap<char, usize> = sub_out.chars().enumerate().map(|(i, c)| (c, i)).collect();
     // Unique summed labels + their extents, captured from one iteration so the
     // odometer axes and dims stay aligned.
-    let sum_labels: Vec<char> = unique_sum.iter().copied().collect();
+    let sum_labels = spec.reduced_labels();
     let sum_extent: Vec<usize> = sum_labels.iter().map(|&c| index_dims[&c]).collect();
+    let sum_size = element_count(&sum_extent)?;
     let sum_pos: HashMap<char, usize> = sum_labels
         .iter()
         .enumerate()
@@ -470,10 +474,8 @@ pub fn einsum1(
         }
         let mut a_idx = a_base;
         let mut sum = 0.0;
-        for _ in 0..sum_size.max(1) {
-            if a_idx < a.len() {
-                sum += a[a_idx];
-            }
+        for _ in 0..sum_size {
+            sum += a[a_idx];
             for j in (0..num_sum).rev() {
                 sum_coords[j] += 1;
                 a_idx += a_sum_stride[j];
@@ -1484,10 +1486,7 @@ mod tests {
         }
         let (got, sh) = einsum2("ij,ij->", &am, &[m, k], &c2, &[m, k]).unwrap();
         assert!(sh.is_empty());
-        // Frobenius sums over TWO contracted indices, whose visitation order is
-        // implementation-defined (the `sum_indices` set order) and unchanged by
-        // this rewrite, so assert value equality within tolerance rather than
-        // exact bits against a fixed-order reference.
+        // The reference and the optimized kernel can group floating-point sums differently.
         assert!(
             (got[0] - fro).abs() < 1e-9,
             "frobenius: {} vs {fro}",
@@ -1590,7 +1589,7 @@ mod tests {
         assert!(sh.is_empty());
         assert_eq!(got[0].to_bits(), trace.to_bits(), "trace");
 
-        // multi-axis sum "ijk->i": value within tolerance (sum order set-defined).
+        // multi-axis sum "ijk->i": value within tolerance (sum order follows input axes).
         let (d0, d1, d2) = (4usize, 3usize, 5usize);
         let t3: Vec<f64> = (0..d0 * d1 * d2)
             .map(|i| (i as f64 * 0.013).sin())
@@ -1742,6 +1741,33 @@ mod tests {
         assert!((result[1] - 2.0).abs() < 1e-10);
         assert!((result[2] - 3.0).abs() < 1e-10);
         assert!((result[3] - 4.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn ellipses_align_from_the_right_and_named_labels_broadcast() {
+        let a = [1., 2., 3., 4., 5., 6., 7., 8.];
+        let b = [1., 0., 0., 1., 1., 1.];
+        let (out, shape) = einsum2("...IJ,...JK->...IK", &a, &[2, 1, 2, 2], &b, &[3, 2, 1]).unwrap();
+        assert_eq!(shape, [2, 3, 2, 1]);
+        assert_eq!(out, [1., 3., 2., 4., 3., 7., 5., 7., 6., 8., 11., 15.]);
+        assert_eq!(
+            einsum2("i,i->", &[3.], &[1], &[2., 4.], &[2]).unwrap().0,
+            [18.]
+        );
+        let (traces, shape) = einsum1("i...i", &a, &[2, 2, 2]).unwrap();
+        assert_eq!(shape, [2]);
+        assert_eq!(traces, [7., 11.]);
+        assert_eq!(einsum2("...i,i->...", &[], &[2, 0], &[3.], &[1]).unwrap().0, [0., 0.]);
+    }
+
+    #[test]
+    fn einsum_rejects_invalid_shapes_labels_and_buffers() {
+        for bad in ["i->j", "i->ii", "..i", "...i..."] {
+            assert!(einsum1(bad, &[1., 2.], &[2]).is_err(), "{bad}");
+        }
+        assert!(einsum2("ii,i->i", &[0.; 6], &[2, 3], &[0.; 3], &[3]).is_err());
+        assert!(einsum2("i,jj->i", &[1.], &[1], &[0.; 3], &[1, 3]).is_err());
+        assert!(einsum2("ij,jk->ik", &[0.; 3], &[2, 2], &[0.; 4], &[2, 2]).is_err());
     }
 
     #[test]
