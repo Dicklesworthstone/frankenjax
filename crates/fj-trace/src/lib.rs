@@ -480,7 +480,9 @@ struct TraceFrame {
     in_ids: Vec<TracerId>,
     const_ids: Vec<TracerId>,
     equations: Vec<TraceEquation>,
-    last_output_ids: Vec<TracerId>,
+    // An untouched low-level frame defaults to identity. An explicit zero-result
+    // primitive or closure has an empty output list of its own.
+    last_output_ids: Option<Vec<TracerId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,7 +577,7 @@ impl SimpleTraceContext {
             in_ids: Vec::new(),
             const_ids: Vec::new(),
             equations: Vec::new(),
-            last_output_ids: Vec::new(),
+            last_output_ids: None,
         }
     }
 
@@ -676,7 +678,7 @@ impl SimpleTraceContext {
             in_ids: Vec::with_capacity(in_avals.len()),
             const_ids: Vec::new(),
             equations: Vec::new(),
-            last_output_ids: Vec::new(),
+            last_output_ids: None,
         };
 
         for aval in in_avals {
@@ -743,7 +745,7 @@ impl SimpleTraceContext {
             params,
             sub_jaxprs,
         });
-        frame.last_output_ids = output_ids.clone();
+        frame.last_output_ids = Some(output_ids.clone());
 
         Ok(output_ids)
     }
@@ -779,8 +781,9 @@ impl SimpleTraceContext {
             params: BTreeMap::new(),
             sub_jaxprs: Vec::new(),
         });
-        frame.last_output_ids.clear();
-        frame.last_output_ids.push(output_id);
+        let output_ids = frame.last_output_ids.get_or_insert_with(Vec::new);
+        output_ids.clear();
+        output_ids.push(output_id);
 
         Ok((output_id, tracer_aval))
     }
@@ -3072,11 +3075,7 @@ impl SimpleTraceContext {
             .map(|tracer_id| dense_var(&tracer_to_var, *tracer_id))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let out_ids = if last_output_ids.is_empty() {
-            &in_ids
-        } else {
-            &last_output_ids
-        };
+        let out_ids = last_output_ids.as_deref().unwrap_or(&in_ids);
 
         let mut outvars = Vec::with_capacity(out_ids.len());
         for tracer_id in out_ids {
@@ -3175,7 +3174,7 @@ impl TraceContext for SimpleTraceContext {
             params,
             sub_jaxprs: vec![],
         });
-        frame.last_output_ids = output_ids.clone();
+        frame.last_output_ids = Some(output_ids.clone());
 
         Ok(output_ids)
     }
@@ -3219,10 +3218,11 @@ impl TraceToJaxpr for SimpleTraceContext {
         }
 
         if !trace.out_avals.is_empty() {
-            if trace.out_avals.len() != frame.last_output_ids.len() {
+            let output_ids = frame.last_output_ids.as_deref().unwrap_or(&frame.in_ids);
+            if trace.out_avals.len() != output_ids.len() {
                 return Err(TraceError::InvalidAbstractValue);
             }
-            for (idx, tracer_id) in frame.last_output_ids.iter().enumerate() {
+            for (idx, tracer_id) in output_ids.iter().enumerate() {
                 let actual_aval = self.tracer_aval(*tracer_id)?;
                 if actual_aval != &trace.out_avals[idx] {
                     return Err(TraceError::InvalidAbstractValue);
@@ -6789,7 +6789,7 @@ where
     {
         let mut ctx_mut = ctx.borrow_mut();
         let frame = ctx_mut.active_frame_mut()?;
-        frame.last_output_ids = output_ids;
+        frame.last_output_ids = Some(output_ids);
     }
 
     // Finalize: extract the context and build Jaxpr
@@ -6836,7 +6836,7 @@ where
     {
         let mut ctx_mut = ctx.borrow_mut();
         let frame = ctx_mut.active_frame_mut()?;
-        frame.last_output_ids = output_ids;
+        frame.last_output_ids = Some(output_ids);
     }
 
     let ctx_inner = match Rc::try_unwrap(ctx) {
@@ -6884,7 +6884,7 @@ where
     {
         let mut ctx_mut = ctx.borrow_mut();
         let frame = ctx_mut.active_frame_mut()?;
-        frame.last_output_ids = output_ids;
+        frame.last_output_ids = Some(output_ids);
     }
 
     let ctx_inner = Rc::try_unwrap(ctx)
@@ -11453,6 +11453,34 @@ mod tests {
             "identity should have no equations"
         );
         assert_eq!(closed.jaxpr.invars[0], closed.jaxpr.outvars[0]);
+    }
+
+    #[test]
+    fn empty_output_closures_and_implicit_identity_are_distinct() {
+        let aval = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let closed = super::make_jaxpr(|_| vec![], vec![aval.clone()]).unwrap();
+        assert_eq!(closed.jaxpr.invars.len(), 1);
+        assert!(closed.jaxpr.outvars.is_empty());
+
+        let closed = super::make_jaxpr_fallible(
+            |inputs| {
+                let _unused = &inputs[0] + &inputs[0];
+                Ok(vec![])
+            },
+            vec![aval.clone()],
+        )
+        .unwrap();
+        assert_eq!(closed.jaxpr.equations.len(), 1);
+        assert!(closed.jaxpr.outvars.is_empty());
+
+        let closed = SimpleTraceContext::with_inputs(vec![aval])
+            .finalize()
+            .unwrap();
+        assert_eq!(closed.jaxpr.invars.len(), 1);
+        assert_eq!(closed.jaxpr.outvars, closed.jaxpr.invars);
     }
 
     #[test]

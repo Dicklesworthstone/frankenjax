@@ -9316,6 +9316,16 @@ def structure(x):
     return 1 if isinstance(x, tuple) else 2
 
 assert structure((0,)).item() == 1 and structure([0]).item() == 2
+
+def empty_result(x):
+    return {"aux": (None, [])}
+
+empty = fj.jit(empty_result)
+nan = fj.Array.scalar_f64(float("nan"))
+with fj.debug_nans(True):
+    assert empty(nan) == {"aux": (None, [])}
+    assert empty(nan) == {"aux": (None, [])}
+    assert fj.jit(empty_result, [nan]) == {"aux": (None, [])}
 "#
                 ),
                 Some(&globals),
