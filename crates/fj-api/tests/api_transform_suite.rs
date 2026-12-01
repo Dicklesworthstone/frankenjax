@@ -224,6 +224,153 @@ fn api_switch_gradients_include_each_branchs_dynamic_captures() {
     }
 }
 
+#[test]
+fn api_scan_captures_recurrent_parameters_and_differentiates_them() {
+    let args = vec![
+        Value::scalar_f64(3.0),
+        Value::scalar_f64(2.0),
+        Value::vector_f64(&[1.0, 2.0, 4.0]).unwrap(),
+    ];
+    for (reverse, expected, sequence, dw, dx, second) in [
+        (false, 73.0, [7.0, 23.0, 73.0], 62.0, [9.0, 3.0, 1.0], 38.0),
+        (true, 97.0, [97.0, 32.0, 10.0], 80.0, [1.0, 3.0, 9.0], 44.0),
+    ] {
+        let mut program = fj_api::trace_jaxpr_for_values(
+            |outer| {
+                let (carry, ys) = fj_trace::trace_scan(
+                    &[&outer[1]],
+                    &outer[2],
+                    |carry, x| {
+                        let next = &(&outer[0] * &carry[0]) + x;
+                        Ok((vec![next.clone()], vec![next]))
+                    },
+                    reverse,
+                )?;
+                Ok(vec![carry[0].clone(), ys[0].clone()])
+            },
+            &args,
+        )
+        .unwrap();
+        assert_eq!(
+            jit(program.clone()).call(args.clone()).unwrap(),
+            vec![
+                Value::scalar_f64(expected),
+                Value::vector_f64(&sequence).unwrap(),
+            ]
+        );
+        // Only the final carry is the objective. The body still produces its
+        // sequence output, exercising reverse AD through a multi-output scan.
+        program.outvars.truncate(1);
+        assert_eq!(
+            grad(program.clone())
+                .with_argnums(&[0, 1, 2])
+                .call(args.clone())
+                .unwrap(),
+            vec![
+                Value::scalar_f64(dw),
+                Value::scalar_f64(27.0),
+                Value::vector_f64(&dx).unwrap(),
+            ]
+        );
+        let result = compose(
+            program,
+            vec![Transform::Jit, Transform::Grad, Transform::Grad],
+        )
+        .with_grad_argnums(&[0])
+        .with_finite_diff_grad_fallback(false)
+        .call_with_evidence(args.clone())
+        .unwrap();
+        assert_eq!(result.outputs, vec![Value::scalar_f64(second)]);
+        result.composition_proof.verify().unwrap();
+    }
+}
+
+#[test]
+fn api_scan_captures_preserve_empty_sequence_shape_and_gradients() {
+    let args = vec![
+        Value::scalar_f64(3.0),
+        Value::scalar_f64(2.0),
+        Value::vector_f64(&[]).unwrap(),
+    ];
+    let mut program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            let (carry, ys) = fj_trace::trace_scan(
+                &[&outer[1]],
+                &outer[2],
+                |carry, x| {
+                    let next = &(&outer[0] * &carry[0]) + x;
+                    Ok((vec![next.clone()], vec![next]))
+                },
+                false,
+            )?;
+            Ok(vec![carry[0].clone(), ys[0].clone()])
+        },
+        &args,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(program.clone()).call(args.clone()).unwrap(),
+        vec![Value::scalar_f64(2.0), Value::vector_f64(&[]).unwrap()]
+    );
+    program.outvars.truncate(1);
+    assert_eq!(
+        grad(program).with_argnums(&[0, 1, 2]).call(args).unwrap(),
+        vec![
+            Value::scalar_f64(0.0),
+            Value::scalar_f64(1.0),
+            Value::vector_f64(&[]).unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn api_while_captures_condition_and_body_parameters_independently() {
+    let initial = vec![
+        Value::scalar_i64(3),
+        Value::scalar_f64(3.0),
+        Value::scalar_f64(2.0),
+    ];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            let zero = outer[0].bind_literal(fj_core::Literal::I64(0))?;
+            let outputs = fj_trace::trace_while_loop(
+                &[&zero, &outer[2]],
+                |carry| carry[0].lt(&outer[0]),
+                |carry| {
+                    let one = carry[0].bind_literal(fj_core::Literal::I64(1))?;
+                    Ok(vec![&carry[0] + &one, &carry[1] * &outer[1]])
+                },
+                Some(16),
+            )?;
+            Ok(vec![outputs[1].clone()])
+        },
+        &initial,
+    )
+    .unwrap();
+    for (steps, value, dw, dc) in [
+        (0, 2.0, 0.0, 1.0),
+        (1, 6.0, 2.0, 3.0),
+        (3, 54.0, 54.0, 27.0),
+    ] {
+        let args = vec![
+            Value::scalar_i64(steps),
+            Value::scalar_f64(3.0),
+            Value::scalar_f64(2.0),
+        ];
+        assert_eq!(
+            jit(program.clone()).call(args.clone()).unwrap(),
+            vec![Value::scalar_f64(value)]
+        );
+        assert_eq!(
+            grad(program.clone())
+                .with_argnums(&[1, 2])
+                .call(args)
+                .unwrap(),
+            vec![Value::scalar_f64(dw), Value::scalar_f64(dc)]
+        );
+    }
+}
+
 fn chained_unary_jaxpr(first: Primitive, second: Primitive) -> Jaxpr {
     Jaxpr::new(
         vec![VarId(1)],

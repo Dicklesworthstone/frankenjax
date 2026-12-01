@@ -7119,60 +7119,13 @@ pub fn inline_jaxpr(jaxpr: &Jaxpr, args: &[TracerRef]) -> Result<Vec<TracerRef>,
     Ok(outputs)
 }
 
-fn trace_sub_jaxpr_with_avals<F>(
-    f: F,
-    in_avals: Vec<ShapedArray>,
-) -> Result<(ClosedJaxpr, Vec<ShapedArray>), TraceError>
-where
-    F: FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>,
-{
-    let ctx = Rc::new(RefCell::new(SimpleTraceContext::new()));
-
-    let input_refs: Vec<TracerRef> = in_avals
-        .into_iter()
-        .map(|aval| {
-            let id = ctx.borrow_mut().bind_input(aval.clone())?;
-            Ok(TracerRef {
-                id,
-                aval,
-                ctx: Rc::clone(&ctx),
-            })
-        })
-        .collect::<Result<Vec<_>, TraceError>>()?;
-
-    let active_guard = ActiveTraceCtxGuard::push(Rc::clone(&ctx));
-    let output_refs_result = f(&input_refs);
-    drop(active_guard);
-    let output_refs = output_refs_result?;
-
-    for output in &output_refs {
-        output.validate_against_ctx(&ctx)?;
-    }
-    let out_avals: Vec<ShapedArray> = output_refs.iter().map(|r| r.aval.clone()).collect();
-    let output_ids: Vec<TracerId> = output_refs.iter().map(|r| r.id).collect();
-    drop(input_refs);
-    drop(output_refs);
-
-    {
-        let mut ctx_mut = ctx.borrow_mut();
-        let frame = ctx_mut.active_frame_mut()?;
-        frame.last_output_ids = Some(output_ids);
-    }
-
-    let ctx_inner = Rc::try_unwrap(ctx)
-        .map_err(|_| TraceError::CompositionViolation)?
-        .into_inner();
-
-    Ok((ctx_inner.finalize()?, out_avals))
-}
-
 #[derive(Clone, PartialEq)]
 enum BranchCapture {
     Constant(Value),
     Dynamic(TracerId),
 }
 
-fn trace_branch_with_captures<F>(
+fn trace_sub_jaxpr_with_captures<F>(
     ctx: &Rc<RefCell<SimpleTraceContext>>,
     f: F,
     in_avals: Vec<ShapedArray>,
@@ -7191,7 +7144,7 @@ where
         },
         in_avals,
     )?;
-    // Retain concrete constants and append dynamic captures to the branch's
+    // Retain concrete constants and append dynamic captures to the subgraph's
     // capture prefix. Both bind through the enclosing control-flow equation.
     let mut jaxpr = closed.jaxpr;
     jaxpr
@@ -7320,9 +7273,9 @@ where
     }
 
     let (true_jaxpr, true_captures, true_out_avals) =
-        trace_branch_with_captures(&predicate.ctx, true_fn, operand_avals.clone())?;
+        trace_sub_jaxpr_with_captures(&predicate.ctx, true_fn, operand_avals.clone())?;
     let (false_jaxpr, false_captures, false_out_avals) =
-        trace_branch_with_captures(&predicate.ctx, false_fn, operand_avals)?;
+        trace_sub_jaxpr_with_captures(&predicate.ctx, false_fn, operand_avals)?;
 
     if true_out_avals != false_out_avals {
         return Err(TraceError::ShapeInferenceFailed {
@@ -7410,7 +7363,7 @@ where
 
     for (branch_idx, branch_fn) in branches.into_iter().enumerate() {
         let (jaxpr, captures, out_avals) =
-            trace_branch_with_captures(&index.ctx, branch_fn, operand_avals.clone())?;
+            trace_sub_jaxpr_with_captures(&index.ctx, branch_fn, operand_avals.clone())?;
         if let Some(ref exp_avals) = expected_out_avals {
             if &out_avals != exp_avals {
                 return Err(TraceError::ShapeInferenceFailed {
@@ -7469,6 +7422,7 @@ where
 }
 
 /// Trace a functional while loop (`Primitive::While`) with condition and body closures into `Equation::sub_jaxprs`.
+/// Both closures may capture values from the surrounding trace independently.
 pub fn trace_while_loop<C, B>(
     init_carries: &[&TracerRef],
     cond_fn: C,
@@ -7492,8 +7446,11 @@ where
         carry_avals.push(carry.aval.clone());
     }
 
-    let (cond_closed, cond_out_avals) =
-        trace_sub_jaxpr_with_avals(|carries| Ok(vec![cond_fn(carries)?]), carry_avals.clone())?;
+    let (cond_jaxpr, cond_captures, cond_out_avals) = trace_sub_jaxpr_with_captures(
+        ctx,
+        |carries| Ok(vec![cond_fn(carries)?]),
+        carry_avals.clone(),
+    )?;
     if cond_out_avals.len() != 1 || cond_out_avals[0].shape != Shape::scalar() {
         return Err(TraceError::ShapeInferenceFailed {
             primitive: Primitive::While,
@@ -7515,7 +7472,8 @@ where
         });
     }
 
-    let (body_closed, body_out_avals) = trace_sub_jaxpr_with_avals(body_fn, carry_avals.clone())?;
+    let (body_jaxpr, body_captures, body_out_avals) =
+        trace_sub_jaxpr_with_captures(ctx, body_fn, carry_avals.clone())?;
     if body_out_avals != carry_avals {
         return Err(TraceError::ShapeInferenceFailed {
             primitive: Primitive::While,
@@ -7525,16 +7483,13 @@ where
         });
     }
 
-    let mut input_ids = Vec::with_capacity(
-        cond_closed.const_values.len() + body_closed.const_values.len() + init_carries.len(),
-    );
-    for const_val in &cond_closed.const_values {
-        let cid = ctx.borrow_mut().bind_const_value(const_val.clone())?;
-        input_ids.push(cid);
-    }
-    for const_val in &body_closed.const_values {
-        let cid = ctx.borrow_mut().bind_const_value(const_val.clone())?;
-        input_ids.push(cid);
+    let mut input_ids =
+        Vec::with_capacity(cond_captures.len() + body_captures.len() + init_carries.len());
+    for capture in cond_captures.into_iter().chain(body_captures) {
+        input_ids.push(match capture {
+            BranchCapture::Constant(value) => ctx.borrow_mut().bind_const_value(value)?,
+            BranchCapture::Dynamic(id) => id,
+        });
     }
     for carry in init_carries {
         input_ids.push(carry.id);
@@ -7550,7 +7505,7 @@ where
         &input_ids,
         carry_avals.clone(),
         params,
-        vec![cond_closed.jaxpr, body_closed.jaxpr],
+        vec![cond_jaxpr, body_jaxpr],
     )?;
 
     Ok(output_ids
@@ -7568,6 +7523,7 @@ where
 ///
 /// The `body_fn` receives `(&[TracerRef], &TracerRef)` representing `(carries, x_slice)` and
 /// returns `(next_carries, y_slices)`. Returns `(final_carries, stacked_ys)`.
+/// Captured outer values remain dynamic inputs, including when differentiating the scan.
 pub fn trace_scan<B>(
     init_carries: &[&TracerRef],
     xs: &TracerRef,
@@ -7611,7 +7567,8 @@ where
     body_in_avals.push(x_slice_aval);
 
     let mut captured_y_count = 0usize;
-    let (body_closed, body_out_avals) = trace_sub_jaxpr_with_avals(
+    let (body_jaxpr, body_captures, body_out_avals) = trace_sub_jaxpr_with_captures(
+        ctx,
         |inputs| {
             let (carries, x_rest) = inputs.split_at(carry_count);
             let (next_carries, ys) = body_fn(carries, &x_rest[0])?;
@@ -7653,10 +7610,12 @@ where
         });
     }
 
-    let mut input_ids = Vec::with_capacity(body_closed.const_values.len() + init_carries.len() + 1);
-    for const_val in &body_closed.const_values {
-        let cid = ctx.borrow_mut().bind_const_value(const_val.clone())?;
-        input_ids.push(cid);
+    let mut input_ids = Vec::with_capacity(body_captures.len() + init_carries.len() + 1);
+    for capture in body_captures {
+        input_ids.push(match capture {
+            BranchCapture::Constant(value) => ctx.borrow_mut().bind_const_value(value)?,
+            BranchCapture::Dynamic(id) => id,
+        });
     }
     for carry in init_carries {
         input_ids.push(carry.id);
@@ -7673,7 +7632,7 @@ where
         &input_ids,
         output_avals.clone(),
         params,
-        vec![body_closed.jaxpr],
+        vec![body_jaxpr],
     )?;
 
     let mut all_refs: Vec<TracerRef> = output_ids
