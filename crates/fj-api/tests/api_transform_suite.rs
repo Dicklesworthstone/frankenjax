@@ -371,6 +371,159 @@ fn api_while_captures_condition_and_body_parameters_independently() {
     }
 }
 
+fn shaped_f64(dims: &[u32], values: &[f64]) -> Value {
+    Value::Tensor(
+        TensorValue::new(
+            DType::F64,
+            Shape {
+                dims: dims.to_vec(),
+            },
+            values
+                .iter()
+                .copied()
+                .map(fj_core::Literal::from_f64)
+                .collect(),
+        )
+        .unwrap(),
+    )
+}
+
+fn input_abstract_values(values: &[Value]) -> Vec<fj_core::AbstractValue> {
+    values
+        .iter()
+        .map(|value| {
+            let aval = fj_trace::ShapedArray::from_value(value);
+            fj_core::AbstractValue {
+                dtype: aval.dtype,
+                shape: aval.shape,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn api_symbolic_vmap_preserves_gradients_in_both_transform_orders() {
+    let example = vec![
+        Value::vector_f64(&[2.0, -1.0]).unwrap(),
+        Value::vector_f64(&[1.0, 2.0]).unwrap(),
+        Value::scalar_f64(0.5),
+    ];
+    let loss = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let prediction = &inputs[0].dot(&inputs[1])? + &inputs[2];
+            Ok(vec![prediction.square()?])
+        },
+        &example,
+    )
+    .unwrap();
+    let args = vec![
+        example[0].clone(),
+        shaped_f64(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        example[2].clone(),
+    ];
+    let avals = input_abstract_values(&args);
+    let batched =
+        fj_api::batch_jaxpr_with_avals(&loss, &avals, &[None, Some(0), None], &[Some(0)], 3)
+            .unwrap();
+    assert_eq!(
+        jit(batched.clone()).call(args.clone()).unwrap(),
+        vec![Value::vector_f64(&[0.25, 6.25, 20.25]).unwrap()]
+    );
+
+    // Differentiate the sum of the mapped losses with respect to shared
+    // parameters and every example. Shared cotangents must accumulate.
+    let aggregate = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let losses = fj_trace::inline_jaxpr(&batched, inputs)?;
+            Ok(vec![losses[0].reduce_sum(None)?])
+        },
+        &args,
+    )
+    .unwrap();
+    assert_eq!(
+        grad(aggregate)
+            .with_argnums(&[0, 1, 2])
+            .call(args.clone())
+            .unwrap(),
+        vec![
+            Value::vector_f64(&[61.0, 76.0]).unwrap(),
+            shaped_f64(&[3, 2], &[2.0, -1.0, 10.0, -5.0, 18.0, -9.0]),
+            Value::scalar_f64(15.0),
+        ]
+    );
+
+    // Reverse the transform order: produce each example's parameter gradient
+    // separately, without reducing over the mapped dimension.
+    let derivative =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_abstract_values(&example)).unwrap();
+    let per_example =
+        fj_api::batch_jaxpr_with_avals(&derivative, &avals, &[None, Some(0), None], &[Some(0)], 3)
+            .unwrap();
+    assert_eq!(
+        jit(per_example).call(args).unwrap(),
+        vec![shaped_f64(&[3, 2], &[1.0, 2.0, 15.0, 20.0, 45.0, 54.0])]
+    );
+}
+
+#[test]
+fn api_symbolic_vmap_nests_and_keeps_graph_size_independent_of_batch_length() {
+    let scalar = fj_api::trace_jaxpr_for_values(
+        |inputs| Ok(vec![&inputs[0] * &inputs[1]]),
+        &[Value::scalar_f64(2.0), Value::scalar_f64(3.0)],
+    )
+    .unwrap();
+    let inner_args = vec![
+        Value::scalar_f64(2.0),
+        Value::vector_f64(&[1.0, 3.0, 5.0]).unwrap(),
+    ];
+    let inner = fj_api::batch_jaxpr_with_avals(
+        &scalar,
+        &input_abstract_values(&inner_args),
+        &[None, Some(0)],
+        &[Some(0)],
+        3,
+    )
+    .unwrap();
+    let args = vec![
+        Value::vector_f64(&[2.0, 4.0]).unwrap(),
+        inner_args[1].clone(),
+    ];
+    let outer = fj_api::batch_jaxpr_with_avals(
+        &inner,
+        &input_abstract_values(&args),
+        &[Some(0), None],
+        &[Some(1)],
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(outer.clone()).call(args.clone()).unwrap(),
+        vec![shaped_f64(&[3, 2], &[2.0, 4.0, 6.0, 12.0, 10.0, 20.0])]
+    );
+
+    let mut large_avals = input_abstract_values(&args);
+    large_avals[0].shape.dims[0] = 100_000;
+    let large =
+        fj_api::batch_jaxpr_with_avals(&inner, &large_avals, &[Some(0), None], &[Some(1)], 100_000)
+            .unwrap();
+    assert_eq!(large.equations.len(), outer.equations.len());
+    assert_eq!(large.outvars.len(), outer.outvars.len());
+
+    let empty_args = vec![Value::vector_f64(&[]).unwrap(), inner_args[1].clone()];
+    let empty = fj_api::batch_jaxpr_with_avals(
+        &inner,
+        &input_abstract_values(&empty_args),
+        &[Some(0), None],
+        &[Some(1)],
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(empty).call(empty_args).unwrap(),
+        vec![shaped_f64(&[3, 0], &[])]
+    );
+}
+
 fn chained_unary_jaxpr(first: Primitive, second: Primitive) -> Jaxpr {
     Jaxpr::new(
         vec![VarId(1)],

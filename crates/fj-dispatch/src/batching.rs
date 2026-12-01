@@ -7428,6 +7428,805 @@ fn format_csv<T: std::fmt::Display>(vals: &[T]) -> String {
         .join(", ")
 }
 
+// ── Symbolic batching ─────────────────────────────────────────────
+
+/// Lower a pure, self-contained program to a vectorized program.
+///
+/// `input_avals` describe the actual arrays, including mapped dimensions.
+/// Axes are normalized nonnegative positions; `None` denotes an unmapped
+/// argument or result. `axis_size` is explicit so zero-input and entirely
+/// unmapped callables can also be vectorized. Concrete captures must first be
+/// materialized with `ClosedJaxpr::into_executable_jaxpr`; dynamic captures are
+/// ordinary inputs with `in_axes=None`.
+///
+/// This transformation operates on abstract values and never evaluates a lane.
+/// Its graph size is independent of `axis_size`. The result uses ordinary
+/// primitives, so it can be inlined into another trace and differentiated.
+/// Unsupported mapped primitives and effects fail explicitly. In particular,
+/// `out_axes=None` is accepted only for a genuinely unmapped result, even when
+/// a mapped expression happens to produce equal values in every lane.
+pub fn batch_jaxpr_with_avals(
+    jaxpr: &Jaxpr,
+    input_avals: &[fj_core::AbstractValue],
+    in_axes: &[Option<usize>],
+    out_axes: &[Option<usize>],
+    axis_size: usize,
+) -> Result<Jaxpr, BatchError> {
+    if !jaxpr.constvars.is_empty()
+        || jaxpr.invars.len() != input_avals.len()
+        || in_axes.len() != input_avals.len()
+        || out_axes.len() != jaxpr.outvars.len()
+    {
+        return Err(symbolic_batch_error(
+            "input/output axes must match a self-contained Jaxpr's bindings",
+        ));
+    }
+    jaxpr.validate_well_formed().map_err(symbolic_batch_error)?;
+    check_symbolic_batch_purity(jaxpr)?;
+    let axis_size = u32::try_from(axis_size)
+        .map_err(|_| symbolic_batch_error("axis_size exceeds the supported dimension range"))?;
+    let mut logical_inputs = Vec::with_capacity(input_avals.len());
+    for (aval, axis) in input_avals.iter().zip(in_axes) {
+        let mut shape = aval.shape.clone();
+        if let Some(axis) = *axis {
+            let Some(&size) = shape.dims.get(axis) else {
+                return Err(BatchError::BatchDimOutOfBounds {
+                    batch_dim: axis,
+                    rank: shape.rank(),
+                });
+            };
+            if size != axis_size {
+                return Err(symbolic_batch_error(format!(
+                    "mapped dimension has size {size}, expected axis_size {axis_size}",
+                )));
+            }
+            shape.dims.remove(axis);
+        }
+        logical_inputs.push(fj_trace::ShapedArray {
+            dtype: aval.dtype,
+            shape,
+        });
+    }
+    let logical_avals =
+        fj_trace::infer_jaxpr_var_avals(jaxpr, &logical_inputs).map_err(symbolic_batch_error)?;
+    let mut builder = SymbolicBatchBuilder {
+        next_var: 1,
+        axis_size,
+        equations: Vec::new(),
+    };
+    let mut inputs = Vec::with_capacity(input_avals.len());
+    let mut env = BTreeMap::new();
+    for ((old_var, aval), axis) in jaxpr.invars.iter().zip(input_avals).zip(in_axes) {
+        let var = builder.fresh_var()?;
+        inputs.push(var);
+        let mut value = SymbolicBatchValue {
+            atom: Atom::Var(var),
+            aval: fj_trace::ShapedArray {
+                dtype: aval.dtype,
+                shape: aval.shape.clone(),
+            },
+            mapped: axis.is_some(),
+        };
+        if let Some(axis) = *axis
+            && axis != 0
+        {
+            let permutation: Vec<_> = std::iter::once(axis)
+                .chain((0..aval.shape.rank()).filter(|&other| other != axis))
+                .collect();
+            value = builder.transpose(&value, &permutation)?;
+        }
+        env.insert(*old_var, value);
+    }
+
+    for equation in &jaxpr.equations {
+        let args = equation
+            .inputs
+            .iter()
+            .map(|atom| match atom {
+                Atom::Var(var) => env.get(var).cloned().ok_or_else(|| {
+                    symbolic_batch_error(format!("unbound input variable v{}", var.0))
+                }),
+                Atom::Lit(literal) => Ok(SymbolicBatchValue::literal(*literal)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_avals = equation
+            .outputs
+            .iter()
+            .map(|var| {
+                logical_avals.get(var).cloned().ok_or_else(|| {
+                    symbolic_batch_error(format!("missing output type for v{}", var.0))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let results = builder.batch_equation(equation, &args, &output_avals)?;
+        if results.len() != equation.outputs.len() {
+            return Err(symbolic_batch_error(
+                "batched equation output arity changed",
+            ));
+        }
+        for ((var, result), logical) in equation.outputs.iter().zip(results).zip(output_avals) {
+            let mut expected = logical;
+            if result.mapped {
+                expected.shape.dims.insert(0, axis_size);
+            }
+            if result.aval != expected {
+                return Err(symbolic_batch_error(format!(
+                    "{} produced {:?}, expected {:?}",
+                    equation.primitive.as_str(),
+                    result.aval,
+                    expected,
+                )));
+            }
+            env.insert(*var, result);
+        }
+    }
+
+    let mut outputs = Vec::with_capacity(jaxpr.outvars.len());
+    for (index, (var, axis)) in jaxpr.outvars.iter().zip(out_axes).enumerate() {
+        let value = env
+            .get(var)
+            .ok_or_else(|| symbolic_batch_error(format!("unbound output variable v{}", var.0)))?;
+        let mut result = match *axis {
+            None if value.mapped => {
+                return Err(symbolic_batch_error(format!(
+                    "output {index} is mapped but out_axes is None",
+                )));
+            }
+            None => value.clone(),
+            Some(axis) => {
+                let logical_shape = value.logical_shape()?;
+                let rank = logical_shape.rank() + 1;
+                if axis >= rank {
+                    return Err(BatchError::BatchDimOutOfBounds {
+                        batch_dim: axis,
+                        rank,
+                    });
+                }
+                if axis_size == 0 {
+                    // No lane exists. Construct only the typed empty result;
+                    // dead-code removal below retains any separately requested
+                    // unmapped results without evaluating a fabricated slice.
+                    let mut shape = logical_shape.dims;
+                    shape.insert(axis, 0);
+                    builder.broadcast(
+                        &SymbolicBatchValue::literal(symbolic_batch_zero(value.aval.dtype)),
+                        &shape,
+                        &[],
+                        true,
+                    )?
+                } else if value.mapped {
+                    let mut permutation: Vec<_> = (1..rank).collect();
+                    permutation.insert(axis, 0);
+                    builder.transpose(value, &permutation)?
+                } else {
+                    let mut shape = logical_shape.dims;
+                    shape.insert(axis, axis_size);
+                    let dimensions: Vec<_> = (0..value.aval.shape.rank())
+                        .map(|dim| dim + usize::from(dim >= axis))
+                        .collect();
+                    builder.broadcast(value, &shape, &dimensions, true)?
+                }
+            }
+        };
+        if let Atom::Var(var) = result.atom
+            && outputs.contains(&var)
+        {
+            result = builder.emit_one(
+                Primitive::Copy,
+                std::slice::from_ref(&result),
+                BTreeMap::new(),
+                result.mapped,
+            )?;
+        }
+        match result.atom {
+            Atom::Var(var) => outputs.push(var),
+            Atom::Lit(_) => {
+                return Err(symbolic_batch_error("result must have a variable binding"));
+            }
+        }
+    }
+
+    // All programs accepted here are pure. Prune unused shape references and,
+    // for an empty mapped axis, avoid executing unused unbatched computations.
+    let mut live: std::collections::BTreeSet<_> = outputs.iter().copied().collect();
+    let mut equations = Vec::with_capacity(builder.equations.len());
+    for equation in builder.equations.into_iter().rev() {
+        if equation.outputs.iter().any(|var| live.contains(var)) {
+            live.extend(equation.inputs.iter().filter_map(|atom| match atom {
+                Atom::Var(var) => Some(*var),
+                Atom::Lit(_) => None,
+            }));
+            equations.push(equation);
+        }
+    }
+    equations.reverse();
+    let result = Jaxpr::new(inputs, Vec::new(), outputs, equations);
+    result
+        .validate_well_formed()
+        .map_err(symbolic_batch_error)?;
+    let physical_inputs: Vec<_> = input_avals
+        .iter()
+        .map(|aval| fj_trace::ShapedArray {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect();
+    fj_trace::infer_jaxpr_var_avals(&result, &physical_inputs).map_err(symbolic_batch_error)?;
+    Ok(result)
+}
+
+fn symbolic_batch_error(detail: impl std::fmt::Display) -> BatchError {
+    BatchError::EvalError(format!("symbolic vmap: {detail}"))
+}
+
+fn check_symbolic_batch_purity(jaxpr: &Jaxpr) -> Result<(), BatchError> {
+    if !jaxpr.effects.is_empty() {
+        return Err(symbolic_batch_error(
+            "effectful programs require an explicit batching rule",
+        ));
+    }
+    for equation in &jaxpr.equations {
+        if !equation.effects.is_empty() {
+            return Err(symbolic_batch_error(
+                "effectful equations require an explicit batching rule",
+            ));
+        }
+        if matches!(
+            equation.primitive,
+            Primitive::CustomCall
+                | Primitive::Psum
+                | Primitive::Pmean
+                | Primitive::AllGather
+                | Primitive::AllToAll
+                | Primitive::AxisIndex
+        ) {
+            return Err(BatchError::NoBatchRule(equation.primitive));
+        }
+        for branch in &equation.sub_jaxprs {
+            check_symbolic_batch_purity(branch)?;
+        }
+    }
+    Ok(())
+}
+
+fn symbolic_batch_zero(dtype: DType) -> Literal {
+    match dtype {
+        DType::Bool => Literal::Bool(false),
+        DType::I32 => Literal::I32(0),
+        DType::I64 => Literal::I64(0),
+        DType::U32 => Literal::U32(0),
+        DType::U64 => Literal::U64(0),
+        DType::BF16 => Literal::from_bf16_f32(0.0),
+        DType::F16 => Literal::from_f16_f32(0.0),
+        DType::F32 => Literal::from_f32(0.0),
+        DType::F64 => Literal::from_f64(0.0),
+        DType::Complex64 => Literal::from_complex64(0.0, 0.0),
+        DType::Complex128 => Literal::from_complex128(0.0, 0.0),
+    }
+}
+
+#[derive(Clone)]
+struct SymbolicBatchValue {
+    atom: Atom,
+    aval: fj_trace::ShapedArray,
+    // Every mapped value has its batch dimension at the front inside a body.
+    mapped: bool,
+}
+
+impl SymbolicBatchValue {
+    fn literal(literal: Literal) -> Self {
+        Self {
+            atom: Atom::Lit(literal),
+            aval: fj_trace::ShapedArray::from_value(&Value::Scalar(literal)),
+            mapped: false,
+        }
+    }
+
+    fn logical_shape(&self) -> Result<Shape, BatchError> {
+        let mut shape = self.aval.shape.clone();
+        if self.mapped {
+            if shape.dims.is_empty() {
+                return Err(symbolic_batch_error(
+                    "a mapped value requires a batch dimension",
+                ));
+            }
+            shape.dims.remove(0);
+        }
+        Ok(shape)
+    }
+}
+
+struct SymbolicBatchBuilder {
+    next_var: u32,
+    axis_size: u32,
+    equations: Vec<Equation>,
+}
+
+impl SymbolicBatchBuilder {
+    fn fresh_var(&mut self) -> Result<VarId, BatchError> {
+        let var = VarId(self.next_var);
+        self.next_var = self
+            .next_var
+            .checked_add(1)
+            .ok_or_else(|| symbolic_batch_error("program exceeds the supported variable count"))?;
+        Ok(var)
+    }
+
+    fn emit_equation(
+        &mut self,
+        template: &Equation,
+        inputs: &[SymbolicBatchValue],
+        mapped: bool,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let mut equation = template.clone();
+        equation.inputs = inputs.iter().map(|value| value.atom.clone()).collect();
+        equation.outputs = (0..template.outputs.len())
+            .map(|_| self.fresh_var())
+            .collect::<Result<_, _>>()?;
+        let input_avals: Vec<_> = inputs.iter().map(|value| value.aval.clone()).collect();
+        let output_avals = fj_trace::infer_equation_output_avals(&equation, &input_avals)
+            .map_err(symbolic_batch_error)?;
+        let outputs = equation
+            .outputs
+            .iter()
+            .copied()
+            .zip(output_avals)
+            .map(|(var, aval)| SymbolicBatchValue {
+                atom: Atom::Var(var),
+                aval,
+                mapped,
+            })
+            .collect();
+        self.equations.push(equation);
+        Ok(outputs)
+    }
+
+    fn emit_one(
+        &mut self,
+        primitive: Primitive,
+        inputs: &[SymbolicBatchValue],
+        params: BTreeMap<String, String>,
+        mapped: bool,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        let template = Equation {
+            primitive,
+            inputs: Default::default(),
+            outputs: [VarId(0)].into_iter().collect(),
+            params,
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        };
+        self.emit_equation(&template, inputs, mapped)?
+            .pop()
+            .ok_or_else(|| symbolic_batch_error("primitive did not return its declared result"))
+    }
+
+    fn transpose(
+        &mut self,
+        value: &SymbolicBatchValue,
+        permutation: &[usize],
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        if permutation.iter().copied().eq(0..permutation.len()) {
+            return Ok(value.clone());
+        }
+        self.emit_one(
+            Primitive::Transpose,
+            std::slice::from_ref(value),
+            BTreeMap::from([("permutation".to_owned(), format_csv(permutation))]),
+            value.mapped,
+        )
+    }
+
+    fn reshape(
+        &mut self,
+        value: &SymbolicBatchValue,
+        shape: &[u32],
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        if value.aval.shape.dims == shape {
+            return Ok(value.clone());
+        }
+        self.emit_one(
+            Primitive::Reshape,
+            std::slice::from_ref(value),
+            BTreeMap::from([("new_shape".to_owned(), format_csv(shape))]),
+            value.mapped,
+        )
+    }
+
+    fn broadcast(
+        &mut self,
+        value: &SymbolicBatchValue,
+        shape: &[u32],
+        dimensions: &[usize],
+        mapped: bool,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        if value.aval.shape.dims == shape {
+            let mut value = value.clone();
+            value.mapped = mapped;
+            return Ok(value);
+        }
+        self.emit_one(
+            Primitive::BroadcastInDim,
+            std::slice::from_ref(value),
+            BTreeMap::from([
+                ("shape".to_owned(), format_csv(shape)),
+                ("broadcast_dimensions".to_owned(), format_csv(dimensions)),
+            ]),
+            mapped,
+        )
+    }
+
+    fn pointwise(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        output: &fj_trace::ShapedArray,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let rank = output.shape.rank();
+        let mut shape = output.shape.dims.clone();
+        shape.insert(0, self.axis_size);
+        let aligned = inputs
+            .iter()
+            .map(|input| {
+                let input_rank = input.logical_shape()?.rank();
+                let offset = rank.checked_sub(input_rank).ok_or_else(|| {
+                    symbolic_batch_error("pointwise output rank is smaller than an input")
+                })?;
+                let dimensions: Vec<_> = input
+                    .mapped
+                    .then_some(0)
+                    .into_iter()
+                    .chain((0..input_rank).map(|axis| 1 + offset + axis))
+                    .collect();
+                self.broadcast(input, &shape, &dimensions, true)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.emit_equation(equation, &aligned, true)
+    }
+
+    fn contraction(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        output: &fj_trace::ShapedArray,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let [lhs, rhs] = inputs else {
+            return Err(symbolic_batch_error("contraction requires two operands"));
+        };
+        let left = lhs.logical_shape()?;
+        let right = rhs.logical_shape()?;
+        let mut params = if equation.primitive == Primitive::DotGeneral {
+            equation.params.clone()
+        } else {
+            BTreeMap::new()
+        };
+        if equation.primitive == Primitive::Dot && left.rank() > 0 && right.rank() > 0 {
+            params.insert(
+                "lhs_contracting_dims".to_owned(),
+                (left.rank() - 1).to_string(),
+            );
+            params.insert(
+                "rhs_contracting_dims".to_owned(),
+                right.rank().saturating_sub(2).to_string(),
+            );
+        }
+        let dimensions = fj_core::DotGeneralDimensions::from_params(&left, &right, &params)
+            .map_err(symbolic_batch_error)?;
+        if left.rank() == 0 || right.rank() == 0 {
+            let mut product = equation.clone();
+            product.params.clear();
+            product.primitive = if lhs.aval.dtype == DType::Bool && rhs.aval.dtype == DType::Bool {
+                Primitive::BitwiseAnd
+            } else {
+                Primitive::Mul
+            };
+            let mut promoted = inputs.to_vec();
+            if (lhs.aval.dtype == DType::Bool) != (rhs.aval.dtype == DType::Bool) {
+                let mask = usize::from(rhs.aval.dtype == DType::Bool);
+                let dtype = promoted[1 - mask].aval.dtype;
+                promoted[mask] = self.emit_one(
+                    Primitive::ConvertElementType,
+                    std::slice::from_ref(&promoted[mask]),
+                    BTreeMap::from([("new_dtype".to_owned(), format!("{dtype:?}"))]),
+                    promoted[mask].mapped,
+                )?;
+            }
+            return self.pointwise(&product, &promoted, output);
+        }
+        let lift = |axes: &[usize], mapped: bool| -> Vec<usize> {
+            axes.iter().map(|axis| axis + usize::from(mapped)).collect()
+        };
+        let mut lhs_batch = lift(&dimensions.lhs_batch, lhs.mapped);
+        let mut rhs_batch = lift(&dimensions.rhs_batch, rhs.mapped);
+        let batch_axis = match (lhs.mapped, rhs.mapped) {
+            (true, true) => {
+                lhs_batch.insert(0, 0);
+                rhs_batch.insert(0, 0);
+                0
+            }
+            (true, false) => dimensions.lhs_batch.len(),
+            (false, true) => dimensions.lhs_batch.len() + dimensions.lhs_free_dims.len(),
+            (false, false) => return self.emit_equation(equation, inputs, false),
+        };
+        for (key, axes) in [
+            ("lhs_batch_dims", lhs_batch),
+            ("rhs_batch_dims", rhs_batch),
+            (
+                "lhs_contracting_dims",
+                lift(&dimensions.lhs_contracting, lhs.mapped),
+            ),
+            (
+                "rhs_contracting_dims",
+                lift(&dimensions.rhs_contracting, rhs.mapped),
+            ),
+        ] {
+            params.insert(key.to_owned(), format_csv(&axes));
+        }
+        let value = self.emit_one(Primitive::DotGeneral, inputs, params, true)?;
+        let permutation: Vec<_> = std::iter::once(batch_axis)
+            .chain((0..value.aval.shape.rank()).filter(|&axis| axis != batch_axis))
+            .collect();
+        Ok(vec![self.transpose(&value, &permutation)?])
+    }
+
+    fn batch_equation(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        outputs: &[fj_trace::ShapedArray],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        // The second operand of reshape(like) contributes only a shape. A
+        // mapped shape reference must not turn shared data into mapped data.
+        if equation.primitive == Primitive::Reshape
+            && equation
+                .params
+                .get("like")
+                .is_some_and(|value| value == "true")
+        {
+            let Some(input) = inputs.first() else {
+                return Err(symbolic_batch_error("reshape requires data"));
+            };
+            let Some(output) = outputs.first() else {
+                return Err(symbolic_batch_error("reshape requires an output"));
+            };
+            let mut shape = output.shape.dims.clone();
+            if input.mapped {
+                shape.insert(0, self.axis_size);
+            }
+            return Ok(vec![self.reshape(input, &shape)?]);
+        }
+        if inputs.iter().all(|input| !input.mapped) {
+            return self.emit_equation(equation, inputs, false);
+        }
+        if !equation.sub_jaxprs.is_empty() {
+            return Err(BatchError::NoBatchRule(equation.primitive));
+        }
+        let Some(output) = outputs.first() else {
+            return Err(BatchError::NoBatchRule(equation.primitive));
+        };
+        if symbolic_pointwise_primitive(equation.primitive) {
+            return self.pointwise(equation, inputs, output);
+        }
+        let Some(input) = inputs.first() else {
+            return Err(symbolic_batch_error("mapped equation requires an input"));
+        };
+        let mut adjusted = equation.clone();
+        match equation.primitive {
+            Primitive::Dot | Primitive::DotGeneral => self.contraction(equation, inputs, output),
+            Primitive::ReduceSum
+            | Primitive::ReduceMax
+            | Primitive::ReduceMin
+            | Primitive::ReduceProd
+            | Primitive::ReduceAnd
+            | Primitive::ReduceOr
+            | Primitive::ReduceXor => {
+                let rank = input.logical_shape()?.rank();
+                let axes = match equation.params.get("axes") {
+                    None => (0..rank).collect(),
+                    Some(raw) if is_empty_list(raw) => Vec::new(),
+                    Some(raw) => parse_i64_list(raw, "axes")?
+                        .into_iter()
+                        .map(|axis| symbolic_batch_axis(axis, rank))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let axes: Vec<_> = axes.into_iter().map(|axis| axis + 1).collect();
+                adjusted.params.insert("axes".to_owned(), format_csv(&axes));
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::Reshape | Primitive::Squeeze | Primitive::ExpandDims => {
+                let mut shape = output.shape.dims.clone();
+                shape.insert(0, self.axis_size);
+                Ok(vec![self.reshape(input, &shape)?])
+            }
+            Primitive::Transpose => {
+                let rank = input.logical_shape()?.rank();
+                let permutation = match equation.params.get("permutation") {
+                    None => (0..rank).rev().collect(),
+                    Some(raw) if is_empty_list(raw) => Vec::new(),
+                    Some(raw) => parse_usize_list(raw, "permutation")?,
+                };
+                let permutation: Vec<_> = std::iter::once(0)
+                    .chain(permutation.into_iter().map(|axis| axis + 1))
+                    .collect();
+                Ok(vec![self.transpose(input, &permutation)?])
+            }
+            Primitive::BroadcastInDim => {
+                let rank = input.logical_shape()?.rank();
+                let out_rank = output.shape.rank();
+                let dimensions = match equation.params.get("broadcast_dimensions") {
+                    None => (out_rank - rank..out_rank).collect(),
+                    Some(raw) if is_empty_list(raw) => Vec::new(),
+                    Some(raw) => parse_usize_list(raw, "broadcast_dimensions")?,
+                };
+                let dimensions: Vec<_> = std::iter::once(0)
+                    .chain(dimensions.into_iter().map(|axis| axis + 1))
+                    .collect();
+                let mut shape = output.shape.dims.clone();
+                shape.insert(0, self.axis_size);
+                Ok(vec![self.broadcast(input, &shape, &dimensions, true)?])
+            }
+            Primitive::Concatenate => {
+                let raw_dimension = equation.params.get("dimension").map_or(Ok(0), |raw| {
+                    raw.trim().parse::<i64>().map_err(symbolic_batch_error)
+                })?;
+                let dimension = symbolic_batch_axis(raw_dimension, input.logical_shape()?.rank())?;
+                adjusted
+                    .params
+                    .insert("dimension".to_owned(), (dimension + 1).to_string());
+                let promoted = inputs
+                    .iter()
+                    .map(|value| {
+                        if value.mapped {
+                            return Ok(value.clone());
+                        }
+                        let mut shape = value.aval.shape.dims.clone();
+                        shape.insert(0, self.axis_size);
+                        let dimensions: Vec<_> = (1..shape.len()).collect();
+                        self.broadcast(value, &shape, &dimensions, true)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit_equation(&adjusted, &promoted, true)
+            }
+            Primitive::Slice => {
+                let rank = input.logical_shape()?.rank();
+                for (key, leading, default) in [
+                    ("start_indices", 0, None),
+                    ("limit_indices", self.axis_size as usize, None),
+                    ("strides", 1, Some(vec![1; rank])),
+                ] {
+                    let values = match equation.params.get(key) {
+                        Some(raw) if is_empty_list(raw) => Vec::new(),
+                        Some(raw) => parse_usize_list(raw, key)?,
+                        None => {
+                            default.ok_or_else(|| symbolic_batch_error(format!("missing {key}")))?
+                        }
+                    };
+                    let values: Vec<_> = std::iter::once(leading).chain(values).collect();
+                    adjusted.params.insert(key.to_owned(), format_csv(&values));
+                }
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            _ => Err(BatchError::NoBatchRule(equation.primitive)),
+        }
+    }
+}
+
+fn symbolic_batch_axis(axis: i64, rank: usize) -> Result<usize, BatchError> {
+    let rank_signed = i64::try_from(rank).map_err(symbolic_batch_error)?;
+    let normalized = if axis < 0 { rank_signed + axis } else { axis };
+    if normalized < 0 || normalized >= rank_signed {
+        return Err(symbolic_batch_error(format!(
+            "axis {axis} is out of bounds for rank {rank}"
+        )));
+    }
+    usize::try_from(normalized).map_err(symbolic_batch_error)
+}
+
+fn symbolic_pointwise_primitive(primitive: Primitive) -> bool {
+    matches!(
+        primitive,
+        Primitive::Add
+            | Primitive::Sub
+            | Primitive::Mul
+            | Primitive::Neg
+            | Primitive::Abs
+            | Primitive::Max
+            | Primitive::Min
+            | Primitive::Fma
+            | Primitive::Pow
+            | Primitive::Hypot
+            | Primitive::LogAddExp
+            | Primitive::LogAddExp2
+            | Primitive::Exp
+            | Primitive::Log
+            | Primitive::Sqrt
+            | Primitive::Rsqrt
+            | Primitive::Floor
+            | Primitive::Ceil
+            | Primitive::Round
+            | Primitive::Trunc
+            | Primitive::Sin
+            | Primitive::Cos
+            | Primitive::Tan
+            | Primitive::Asin
+            | Primitive::Acos
+            | Primitive::Atan
+            | Primitive::Deg2Rad
+            | Primitive::Rad2Deg
+            | Primitive::Sinh
+            | Primitive::Cosh
+            | Primitive::Tanh
+            | Primitive::Asinh
+            | Primitive::Acosh
+            | Primitive::Atanh
+            | Primitive::Expm1
+            | Primitive::Log1p
+            | Primitive::Log2
+            | Primitive::Exp2
+            | Primitive::Sinc
+            | Primitive::Sign
+            | Primitive::Square
+            | Primitive::Reciprocal
+            | Primitive::Logistic
+            | Primitive::Erf
+            | Primitive::Erfc
+            | Primitive::Div
+            | Primitive::Rem
+            | Primitive::Gcd
+            | Primitive::Lcm
+            | Primitive::Atan2
+            | Primitive::Complex
+            | Primitive::Conj
+            | Primitive::Real
+            | Primitive::Imag
+            | Primitive::Select
+            | Primitive::SelectN
+            | Primitive::Clamp
+            | Primitive::Eq
+            | Primitive::Ne
+            | Primitive::Lt
+            | Primitive::Le
+            | Primitive::Gt
+            | Primitive::Ge
+            | Primitive::Cbrt
+            | Primitive::Lgamma
+            | Primitive::Digamma
+            | Primitive::Polygamma
+            | Primitive::ErfInv
+            | Primitive::Igamma
+            | Primitive::Igammac
+            | Primitive::Betainc
+            | Primitive::Zeta
+            | Primitive::BesselI0e
+            | Primitive::BesselI1e
+            | Primitive::IsFinite
+            | Primitive::IsNan
+            | Primitive::IsInf
+            | Primitive::Signbit
+            | Primitive::Heaviside
+            | Primitive::CopySign
+            | Primitive::Ldexp
+            | Primitive::XLogY
+            | Primitive::XLog1PY
+            | Primitive::IntegerPow
+            | Primitive::Nextafter
+            | Primitive::Copy
+            | Primitive::StopGradient
+            | Primitive::ConvertElementType
+            | Primitive::ReducePrecision
+            | Primitive::BitwiseAnd
+            | Primitive::BitwiseOr
+            | Primitive::BitwiseXor
+            | Primitive::BitwiseNot
+            | Primitive::ShiftLeft
+            | Primitive::ShiftRightArithmetic
+            | Primitive::ShiftRightLogical
+            | Primitive::PopulationCount
+            | Primitive::CountLeadingZeros
+            | Primitive::CountTrailingZeros
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8031,6 +8830,335 @@ mod tests {
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() <= 1e-5, "{a} != {e}");
         }
+    }
+
+    fn symbolic_batch_input_avals(values: &[Value]) -> Vec<fj_core::AbstractValue> {
+        values
+            .iter()
+            .map(|value| {
+                let aval = fj_trace::ShapedArray::from_value(value);
+                fj_core::AbstractValue {
+                    dtype: aval.dtype,
+                    shape: aval.shape,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn symbolic_batch_pointwise_shapes_and_nonleading_axes() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible};
+        let vector = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(3),
+        };
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = make_jaxpr_fallible(
+            |x| {
+                let zero = TracerRef::literal(Literal::from_f64(0.0))?;
+                let upper = TracerRef::literal(Literal::from_f64(25.0))?;
+                let value = (&x[0] + &x[1]).clamp(&zero, &upper)?;
+                let predicate = x[1].binary_op(Primitive::Gt, &zero)?;
+                let selected = predicate.select(&value, &x[2])?;
+                Ok(vec![
+                    selected.reshape(&[1, 3])?.transpose(Some(&[1, 0]))?,
+                    selected.broadcast_in_dim(&[2, 3], &[1])?,
+                    selected.reduce_sum(Some(&[-1]))?,
+                    x[2].clone(),
+                ])
+            },
+            vec![vector.clone(), scalar, vector],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            make_f64_tensor(&[3, 2], &[-2.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
+            make_f64_tensor(&[2], &[-1.0, 20.0]),
+            make_f64_tensor(&[3], &[100.0, 200.0, 300.0]),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(1), Some(0), None],
+            &[Some(1), Some(0), Some(0), None],
+            2,
+        )
+        .unwrap();
+        let outputs = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+        assert_eq!(
+            outputs,
+            vec![
+                make_f64_tensor(&[3, 2, 1], &[100.0, 24.0, 200.0, 25.0, 300.0, 25.0]),
+                make_f64_tensor(
+                    &[2, 2, 3],
+                    &[
+                        100.0, 200.0, 300.0, 100.0, 200.0, 300.0, 24.0, 25.0, 25.0, 24.0, 25.0,
+                        25.0,
+                    ]
+                ),
+                make_f64_tensor(&[2], &[600.0, 74.0]),
+                args[2].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_preserves_mapped_status_constants_and_empty_axes() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible};
+        let vector = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(3),
+        };
+        let constant = make_f64_tensor(&[2], &[11.0, 17.0]);
+        let graph = make_jaxpr_fallible(
+            |x| {
+                let shape_only = x[1]
+                    .primitive_with_params(
+                        Primitive::Reshape,
+                        &[&x[0]],
+                        BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+                    )?
+                    .remove(0);
+                Ok(vec![
+                    &x[0] - &x[0],
+                    shape_only,
+                    TracerRef::literal(Literal::from_f64(7.0))?,
+                    TracerRef::constant(constant.clone())?,
+                ])
+            },
+            vec![vector.clone(), vector],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            make_f64_tensor(&[0, 3], &[]),
+            make_f64_tensor(&[3], &[2.0, 3.0, 4.0]),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(0), None],
+            &[Some(1), None, Some(0), None],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![
+                make_f64_tensor(&[3, 0], &[]),
+                args[1].clone(),
+                make_f64_tensor(&[0], &[]),
+                constant,
+            ]
+        );
+        for size in [0, 2] {
+            let args = vec![
+                make_f64_tensor(&[size, 3], &vec![1.0; size as usize * 3]),
+                args[1].clone(),
+            ];
+            let error = batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &[Some(0), None],
+                &[None, None, Some(0), None],
+                size as usize,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("output 0 is mapped"));
+        }
+        let constant_graph = make_jaxpr_fallible(
+            |_| Ok(vec![TracerRef::literal(Literal::from_f64(7.0))?]),
+            vec![],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let repeated = batch_jaxpr_with_avals(&constant_graph, &[], &[], &[Some(0)], 3).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&repeated, &[]).unwrap(),
+            vec![make_f64_tensor(&[3], &[7.0, 7.0, 7.0])]
+        );
+        let empty_graph = Jaxpr::new(vec![VarId(1)], vec![], vec![], vec![]);
+        let empty = batch_jaxpr_with_avals(
+            &empty_graph,
+            &symbolic_batch_input_avals(&args[..1]),
+            &[Some(0)],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert!(empty.outvars.is_empty());
+        assert!(
+            fj_interpreters::eval_jaxpr(&empty, &args[..1])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_contractions_preserve_partial_mapping_and_logical_batch_axes() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible};
+        let graph = make_jaxpr_fallible(
+            |x| Ok(vec![x[0].dot_general(&x[1], &[2], &[1], &[0], &[0])?]),
+            vec![
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![2, 2, 3],
+                    },
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![2, 3, 2],
+                    },
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        for axes in [[Some(1), None], [None, Some(2)], [Some(1), Some(2)]] {
+            let args: Vec<_> = [vec![2, 2, 3], vec![2, 3, 2]]
+                .into_iter()
+                .zip(axes)
+                .enumerate()
+                .map(|(operand, (mut dims, axis))| {
+                    if let Some(axis) = axis {
+                        dims.insert(axis, 2);
+                    }
+                    let count = dims.iter().product::<u32>() as usize;
+                    let values: Vec<_> =
+                        (0..count).map(|i| (i + 1 + operand) as f64 / 4.0).collect();
+                    make_f64_tensor(&dims, &values)
+                })
+                .collect();
+            let batched = batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &axes,
+                &[Some(0)],
+                2,
+            )
+            .unwrap();
+            let expected: Vec<_> = (0..2)
+                .map(|lane| {
+                    let sliced: Vec<_> = args
+                        .iter()
+                        .zip(axes)
+                        .map(|(value, axis)| match axis {
+                            Some(axis) => slice_batched_value(
+                                &move_batch_dim_to_front(value, axis).unwrap(),
+                                lane,
+                            )
+                            .unwrap(),
+                            None => value.clone(),
+                        })
+                        .collect();
+                    fj_interpreters::eval_jaxpr(&graph, &sliced)
+                        .unwrap()
+                        .remove(0)
+                })
+                .collect();
+            let actual = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+            assert_eq!(
+                actual,
+                vec![Value::Tensor(TensorValue::stack_axis0(&expected).unwrap())]
+            );
+            assert_eq!(
+                batched
+                    .equations
+                    .iter()
+                    .filter(|eq| eq.primitive == Primitive::DotGeneral)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_slice_and_negative_axis_concatenation() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible};
+        let graph = make_jaxpr_fallible(
+            |x| {
+                let sliced = x[0].slice(&[0, 0], &[2, 3], Some(&[1, 2]))?;
+                let shared = TracerRef::constant(make_f64_tensor(&[2, 2], &[1.0, 2.0, 3.0, 4.0]))?;
+                let joined = sliced
+                    .primitive_with_params(
+                        Primitive::Concatenate,
+                        &[&shared],
+                        BTreeMap::from([("dimension".to_owned(), "-1".to_owned())]),
+                    )?
+                    .remove(0);
+                Ok(vec![joined.reduce_sum(Some(&[-2]))?])
+            },
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape { dims: vec![2, 3] },
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![make_f64_tensor(
+            &[2, 2, 3],
+            &[
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+            ],
+        )];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(0)],
+            &[Some(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(
+                &[2, 4],
+                &[5.0, 9.0, 4.0, 6.0, 17.0, 21.0, 4.0, 6.0]
+            )]
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_rejects_invalid_axes_effects_and_unsupported_mapped_rules() {
+        let identity = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
+        let avals = vec![fj_core::AbstractValue {
+            dtype: DType::F64,
+            shape: Shape::vector(2),
+        }];
+        assert!(batch_jaxpr_with_avals(&identity, &avals, &[Some(1)], &[Some(0)], 2).is_err());
+        assert!(batch_jaxpr_with_avals(&identity, &avals, &[Some(0)], &[Some(1)], 2).is_err());
+        assert!(batch_jaxpr_with_avals(&identity, &avals, &[Some(0)], &[Some(0)], 3).is_err());
+        let mut effectful = identity.clone();
+        effectful.effects.push("callback".to_owned());
+        assert!(batch_jaxpr_with_avals(&effectful, &avals, &[Some(0)], &[Some(0)], 2).is_err());
+        let decomposition = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Cholesky,
+                inputs: smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec![VarId(2)],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            }],
+        );
+        let matrix_avals = vec![fj_core::AbstractValue {
+            dtype: DType::F64,
+            shape: Shape {
+                dims: vec![2, 2, 2],
+            },
+        }];
+        assert!(matches!(
+            batch_jaxpr_with_avals(&decomposition, &matrix_avals, &[Some(0)], &[Some(0)], 2,),
+            Err(BatchError::NoBatchRule(Primitive::Cholesky))
+        ));
     }
 
     fn make_switch_branch_identity_jaxpr() -> Jaxpr {
