@@ -24,6 +24,206 @@ fn log_pass(name: &str, fixture: &impl serde::Serialize) {
     assert_eq!(log.schema_version, fj_test_utils::TEST_LOG_SCHEMA_VERSION);
 }
 
+fn trace_scalar_gradient<F>(
+    inputs: &[fj_trace::TracerRef],
+    f: F,
+) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>
+where
+    F: FnOnce(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>,
+{
+    let avals = inputs.iter().map(|input| input.aval().clone()).collect();
+    let (closed, captures) = fj_trace::trace_with_captures(f, avals)?;
+    let mut bindings = inputs.to_vec();
+    bindings.extend(captures);
+    let avals: Vec<_> = bindings
+        .iter()
+        .map(|input| fj_core::AbstractValue {
+            dtype: input.aval().dtype,
+            shape: input.aval().shape.clone(),
+        })
+        .collect();
+    let derivative =
+        fj_api::build_grad_jaxpr_with_avals(&closed.into_executable_jaxpr(), &[0], &avals)
+            .map_err(|error| fj_trace::TraceError::ShapeInferenceFailed {
+                primitive: Primitive::Mul,
+                detail: error.to_string(),
+            })?;
+    fj_trace::inline_jaxpr(&derivative, &bindings)
+}
+
+#[test]
+fn api_nested_gradient_keeps_explicit_and_captured_aliases_independent() {
+    let args = vec![Value::scalar_f64(3.0)];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| trace_scalar_gradient(outer, |inner| Ok(vec![&inner[0] * &outer[0]])),
+        &args,
+    )
+    .unwrap();
+    // The inner function differentiates y while x is a capture. Calling it
+    // with y=x still returns x, whose derivative with respect to x is one.
+    assert_eq!(jit(program.clone()).call(args.clone()).unwrap(), args);
+    assert_eq!(
+        grad(program).call(args).unwrap(),
+        vec![Value::scalar_f64(1.0)]
+    );
+}
+
+#[test]
+fn api_nested_second_gradient_retains_captures_at_each_trace_depth() {
+    let args = vec![Value::scalar_f64(2.0), Value::scalar_f64(3.0)];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            trace_scalar_gradient(&outer[1..], |middle| {
+                trace_scalar_gradient(middle, |inner| {
+                    let square = &inner[0] * &inner[0];
+                    let cube = &square * &inner[0];
+                    Ok(vec![&outer[0] * &cube])
+                })
+            })
+        },
+        &args,
+    )
+    .unwrap();
+    // d²(a*x³)/dx² = 6*a*x, with a captured through both nested traces.
+    assert_eq!(
+        jit(program.clone()).call(args.clone()).unwrap(),
+        vec![Value::scalar_f64(36.0)]
+    );
+    assert_eq!(
+        grad(program).with_argnums(&[0, 1]).call(args).unwrap(),
+        vec![Value::scalar_f64(18.0), Value::scalar_f64(12.0)]
+    );
+}
+
+#[test]
+fn api_inlined_gradient_preserves_conditional_subgraphs_and_constants() {
+    let args = vec![Value::scalar_f64(2.0), Value::scalar_f64(3.0)];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            trace_scalar_gradient(&outer[..1], |inner| {
+                let zero = inner[0].bind_literal(fj_core::Literal::from_f64(0.0))?;
+                let predicate = inner[0].gt(&zero)?;
+                let value = fj_trace::trace_cond(
+                    &predicate,
+                    &[&inner[0]],
+                    |branch| {
+                        let square = &branch[0] * &branch[0];
+                        Ok(vec![&square * &branch[0]])
+                    },
+                    |branch| {
+                        let square = &branch[0] * &branch[0];
+                        Ok(vec![-(&square * &branch[0])])
+                    },
+                )?;
+                let weights = inner[0].bind_constant(Value::vector_f64(&[1.0, 2.0]).unwrap())?;
+                let factor = weights.reduce_sum(None)?;
+                Ok(vec![&(&value[0] * &outer[1]) + &factor])
+            })
+        },
+        &args,
+    )
+    .unwrap();
+    assert!(program.equations.iter().any(|eq| !eq.sub_jaxprs.is_empty()));
+    for (x, expected) in [(2.0, 36.0), (-2.0, -36.0)] {
+        assert_eq!(
+            jit(program.clone())
+                .call(vec![Value::scalar_f64(x), Value::scalar_f64(3.0)])
+                .unwrap(),
+            vec![Value::scalar_f64(expected)]
+        );
+    }
+}
+
+#[test]
+fn api_conditional_gradients_include_dynamic_closure_captures() {
+    let args = vec![
+        Value::scalar_f64(2.0),
+        Value::scalar_f64(3.0),
+        Value::scalar_bool(true),
+    ];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            fj_trace::trace_cond(
+                &outer[2],
+                &[],
+                |_| Ok(vec![&outer[0] * &outer[0]]),
+                |_| Ok(vec![&outer[0] * &outer[1]]),
+            )
+        },
+        &args,
+    )
+    .unwrap();
+    for (predicate, value, dx, dy) in [(true, 4.0, 4.0, 0.0), (false, 6.0, 3.0, 2.0)] {
+        let args = vec![
+            Value::scalar_f64(2.0),
+            Value::scalar_f64(3.0),
+            Value::scalar_bool(predicate),
+        ];
+        assert_eq!(
+            jit(program.clone()).call(args.clone()).unwrap(),
+            vec![Value::scalar_f64(value)]
+        );
+        assert_eq!(
+            grad(program.clone())
+                .with_argnums(&[0, 1])
+                .call(args)
+                .unwrap(),
+            vec![Value::scalar_f64(dx), Value::scalar_f64(dy)]
+        );
+    }
+}
+
+#[test]
+fn api_switch_gradients_include_each_branchs_dynamic_captures() {
+    let args = vec![
+        Value::scalar_f64(2.0),
+        Value::scalar_f64(3.0),
+        Value::scalar_i64(0),
+    ];
+    let program = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            let branches = (0..3).map(|branch| {
+                let x = outer[0].clone();
+                let y = outer[1].clone();
+                move |_: &[fj_trace::TracerRef]| {
+                    Ok(vec![match branch {
+                        0 => &x * &x,
+                        1 => &x * &y,
+                        _ => &y * &y,
+                    }])
+                }
+            });
+            fj_trace::trace_switch(&outer[2], &[], branches)
+        },
+        &args,
+    )
+    .unwrap();
+    for (index, value, dx, dy) in [
+        (-1, 4.0, 4.0, 0.0),
+        (0, 4.0, 4.0, 0.0),
+        (1, 6.0, 3.0, 2.0),
+        (2, 9.0, 0.0, 6.0),
+        (99, 9.0, 0.0, 6.0),
+    ] {
+        let args = vec![
+            Value::scalar_f64(2.0),
+            Value::scalar_f64(3.0),
+            Value::scalar_i64(index),
+        ];
+        assert_eq!(
+            jit(program.clone()).call(args.clone()).unwrap(),
+            vec![Value::scalar_f64(value)]
+        );
+        assert_eq!(
+            grad(program.clone())
+                .with_argnums(&[0, 1])
+                .call(args)
+                .unwrap(),
+            vec![Value::scalar_f64(dx), Value::scalar_f64(dy)]
+        );
+    }
+}
+
 fn chained_unary_jaxpr(first: Primitive, second: Primitive) -> Jaxpr {
     Jaxpr::new(
         vec![VarId(1)],

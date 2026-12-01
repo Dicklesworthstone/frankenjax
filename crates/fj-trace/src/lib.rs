@@ -6884,7 +6884,8 @@ impl Drop for CapturedTraceGuard {
         let mut ctx = self.ctx.borrow_mut();
         ctx.frame_stack.truncate(self.parent_depth);
         ctx.const_values.retain(|id, _| *id < self.first_tracer_id);
-        ctx.literal_values.retain(|id, _| *id < self.first_tracer_id);
+        ctx.literal_values
+            .retain(|id, _| *id < self.first_tracer_id);
         ctx.deferred_operator_error = self.parent_operator_error.take();
     }
 }
@@ -6906,9 +6907,13 @@ pub fn trace_with_captures<F>(
 where
     F: FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>,
 {
-    let ctx = match active_trace_ctx() {
-        Ok(ctx) => ctx,
-        Err(_) => return make_jaxpr_fallible(f, in_avals).map(|closed| (closed, Vec::new())),
+    let (ctx, _active_guard) = match active_trace_ctx() {
+        Ok(ctx) => (ctx, None),
+        Err(_) => {
+            let ctx = Rc::new(RefCell::new(SimpleTraceContext::new()));
+            let guard = ActiveTraceCtxGuard::push(Rc::clone(&ctx));
+            (ctx, Some(guard))
+        }
     };
     let guard = {
         let mut state = ctx.borrow_mut();
@@ -6951,7 +6956,12 @@ where
         .in_ids
         .iter()
         .chain(&frame.const_ids)
-        .chain(frame.equations.iter().flat_map(|equation| &equation.outputs))
+        .chain(
+            frame
+                .equations
+                .iter()
+                .flat_map(|equation| &equation.outputs),
+        )
         .copied()
         .collect();
     let references: Vec<_> = frame
@@ -7000,8 +7010,8 @@ pub fn inline_jaxpr(jaxpr: &Jaxpr, args: &[TracerRef]) -> Result<Vec<TracerRef>,
     if !jaxpr.constvars.is_empty() || jaxpr.invars.len() != args.len() {
         return Err(TraceError::InvalidAbstractValue);
     }
-    let ctx = active_trace_ctx()
-        .or_else(|error| args.first().map(TracerRef::context).ok_or(error))?;
+    let ctx =
+        active_trace_ctx().or_else(|error| args.first().map(TracerRef::context).ok_or(error))?;
     for arg in args {
         arg.validate_against_ctx(&ctx)?;
     }
@@ -7020,11 +7030,14 @@ pub fn inline_jaxpr(jaxpr: &Jaxpr, args: &[TracerRef]) -> Result<Vec<TracerRef>,
             .inputs
             .iter()
             .map(|atom| match atom {
-                Atom::Var(var) => bindings.get(var).copied().ok_or(
-                    TraceError::UnboundTracerInput {
-                        tracer_id: TracerId(var.0),
-                    },
-                ),
+                Atom::Var(var) => {
+                    bindings
+                        .get(var)
+                        .copied()
+                        .ok_or(TraceError::UnboundTracerInput {
+                            tracer_id: TracerId(var.0),
+                        })
+                }
                 Atom::Lit(literal) => state.bind_literal(*literal),
             })
             .collect::<Result<SmallVec<[TracerId; 4]>, TraceError>>()?;
@@ -7053,9 +7066,12 @@ pub fn inline_jaxpr(jaxpr: &Jaxpr, args: &[TracerRef]) -> Result<Vec<TracerRef>,
         .outvars
         .iter()
         .map(|var| {
-            let id = bindings.get(var).copied().ok_or(TraceError::UnresolvedOutvar {
-                tracer_id: TracerId(var.0),
-            })?;
+            let id = bindings
+                .get(var)
+                .copied()
+                .ok_or(TraceError::UnresolvedOutvar {
+                    tracer_id: TracerId(var.0),
+                })?;
             Ok(TracerRef {
                 id,
                 aval: state.tracer_aval(id)?.clone(),
@@ -7121,50 +7137,84 @@ where
     Ok((ctx_inner.finalize()?, out_avals))
 }
 
-/// Give every branch the same capture signature without changing its operands.
-/// Each branch keeps its original capture variables in its own segment of the
-/// shared prefix. Fresh unused variables bind captures belonging to the other
-/// branches, so neither equations nor nested variable scopes need renaming.
-fn unify_branch_constants(
-    branches: Vec<ClosedJaxpr>,
-) -> Result<(Vec<Jaxpr>, Vec<Value>), TraceError> {
+#[derive(Clone, PartialEq)]
+enum BranchCapture {
+    Constant(Value),
+    Dynamic(TracerId),
+}
+
+fn trace_branch_with_captures<F>(
+    ctx: &Rc<RefCell<SimpleTraceContext>>,
+    f: F,
+    in_avals: Vec<ShapedArray>,
+) -> Result<(Jaxpr, Vec<BranchCapture>, Vec<ShapedArray>), TraceError>
+where
+    F: FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>,
+{
+    let explicit_inputs = in_avals.len();
+    let mut out_avals = Vec::new();
+    let _active_guard = ActiveTraceCtxGuard::push(Rc::clone(ctx));
+    let (closed, captures) = trace_with_captures(
+        |inputs| {
+            let outputs = f(inputs)?;
+            out_avals = outputs.iter().map(|output| output.aval.clone()).collect();
+            Ok(outputs)
+        },
+        in_avals,
+    )?;
+    // Retain concrete constants and append dynamic captures to the branch's
+    // capture prefix. Both bind through the enclosing control-flow equation.
+    let mut jaxpr = closed.jaxpr;
+    jaxpr
+        .constvars
+        .extend(jaxpr.invars.split_off(explicit_inputs));
+    let captures = closed
+        .const_values
+        .into_iter()
+        .map(BranchCapture::Constant)
+        .chain(
+            captures
+                .iter()
+                .map(|capture| BranchCapture::Dynamic(capture.id)),
+        )
+        .collect();
+    Ok((jaxpr, captures, out_avals))
+}
+
+/// Give every branch the same dynamic capture signature without changing its
+/// equations. Captures belonging to other branches receive unused variables.
+fn unify_branch_captures(
+    branches: Vec<(Jaxpr, Vec<BranchCapture>)>,
+) -> Result<(Vec<Jaxpr>, Vec<BranchCapture>), TraceError> {
     if branches
         .iter()
-        .any(|branch| branch.jaxpr.constvars.len() != branch.const_values.len())
+        .any(|(jaxpr, captures)| jaxpr.constvars.len() != captures.len())
     {
         return Err(TraceError::CompositionViolation);
     }
-    let Some(first) = branches.first() else {
+    let Some((_, first_captures)) = branches.first() else {
         return Ok((Vec::new(), Vec::new()));
     };
-
-    // Preserve the existing representation when branches already agree. This
-    // also covers capture-free programs and avoids repeating shared weights.
     if branches
         .iter()
-        .all(|branch| branch.const_values == first.const_values)
+        .all(|(_, captures)| captures == first_captures)
     {
-        let const_values = first.const_values.clone();
+        let captures = first_captures.clone();
         return Ok((
-            branches.into_iter().map(|branch| branch.jaxpr).collect(),
-            const_values,
+            branches.into_iter().map(|(jaxpr, _)| jaxpr).collect(),
+            captures,
         ));
     }
-
-    let total_constants = branches.iter().try_fold(0usize, |total, branch| {
+    let total_captures = branches.iter().try_fold(0usize, |total, (_, captures)| {
         total
-            .checked_add(branch.const_values.len())
+            .checked_add(captures.len())
             .ok_or(TraceError::CompositionViolation)
     })?;
-    let mut const_values = Vec::with_capacity(total_constants);
+    let mut captures = Vec::with_capacity(total_captures);
     let mut jaxprs = Vec::with_capacity(branches.len());
-    for ClosedJaxpr {
-        mut jaxpr,
-        const_values: branch_constants,
-    } in branches
-    {
-        let own_start = const_values.len();
-        let own_end = own_start + branch_constants.len();
+    for (mut jaxpr, branch_captures) in branches {
+        let own_start = captures.len();
+        let own_end = own_start + branch_captures.len();
         let mut last_var = jaxpr
             .invars
             .iter()
@@ -7179,8 +7229,8 @@ fn unify_branch_constants(
             .map(|var| var.0)
             .max()
             .unwrap_or(0);
-        let mut shared_constvars = Vec::with_capacity(total_constants);
-        for slot in 0..total_constants {
+        let mut shared_constvars = Vec::with_capacity(total_captures);
+        for slot in 0..total_captures {
             if (own_start..own_end).contains(&slot) {
                 shared_constvars.push(jaxpr.constvars[slot - own_start]);
             } else {
@@ -7192,17 +7242,18 @@ fn unify_branch_constants(
         }
         jaxpr.constvars = shared_constvars;
         jaxprs.push(jaxpr);
-        const_values.extend(branch_constants);
+        captures.extend(branch_captures);
     }
-    Ok((jaxprs, const_values))
+    Ok((jaxprs, captures))
 }
 
 /// Trace a conditional (`Primitive::Cond`) with two branch closures into `Equation::sub_jaxprs`.
 ///
 /// Both branches receive tracers with the abstract values of `operands` and must return
 /// outputs with identical abstract values (count, dtype, and shape).
-/// Branches may capture different tensor constants, including different numbers
-/// and shapes of constants; their capture bindings are normalized automatically.
+/// Branches may capture outer tracers and tensor constants independently.
+/// Their dynamic capture bindings are normalized automatically, so gradients
+/// flow through captured values in the selected branch.
 pub fn trace_cond<T, F>(
     predicate: &TracerRef,
     operands: &[&TracerRef],
@@ -7239,8 +7290,10 @@ where
         operand_avals.push(op.aval.clone());
     }
 
-    let (true_closed, true_out_avals) = trace_sub_jaxpr_with_avals(true_fn, operand_avals.clone())?;
-    let (false_closed, false_out_avals) = trace_sub_jaxpr_with_avals(false_fn, operand_avals)?;
+    let (true_jaxpr, true_captures, true_out_avals) =
+        trace_branch_with_captures(&predicate.ctx, true_fn, operand_avals.clone())?;
+    let (false_jaxpr, false_captures, false_out_avals) =
+        trace_branch_with_captures(&predicate.ctx, false_fn, operand_avals)?;
 
     if true_out_avals.is_empty() {
         return Err(TraceError::ShapeInferenceFailed {
@@ -7256,16 +7309,18 @@ where
             ),
         });
     }
-    let (sub_jaxprs, const_values) = unify_branch_constants(vec![true_closed, false_closed])?;
+    let (sub_jaxprs, captures) = unify_branch_captures(vec![
+        (true_jaxpr, true_captures),
+        (false_jaxpr, false_captures),
+    ])?;
 
-    let mut input_ids = Vec::with_capacity(1 + const_values.len() + operands.len());
+    let mut input_ids = Vec::with_capacity(1 + captures.len() + operands.len());
     input_ids.push(predicate.id);
-    for const_val in &const_values {
-        let cid = predicate
-            .ctx
-            .borrow_mut()
-            .bind_const_value(const_val.clone())?;
-        input_ids.push(cid);
+    for capture in captures {
+        input_ids.push(match capture {
+            BranchCapture::Constant(value) => predicate.ctx.borrow_mut().bind_const_value(value)?,
+            BranchCapture::Dynamic(id) => id,
+        });
     }
     for op in operands {
         input_ids.push(op.id);
@@ -7291,7 +7346,7 @@ where
 }
 
 /// Trace a multi-way indexed branch (`Primitive::Switch`) into `Equation::sub_jaxprs`.
-/// Each branch may capture its own tensor constants independently of the others.
+/// Each branch may capture outer tracers and tensor constants independently.
 pub fn trace_switch<I, B>(
     index: &TracerRef,
     operands: &[&TracerRef],
@@ -7327,11 +7382,12 @@ where
         operand_avals.push(op.aval.clone());
     }
 
-    let mut closed_branches = Vec::new();
+    let mut captured_branches = Vec::new();
     let mut expected_out_avals: Option<Vec<ShapedArray>> = None;
 
     for (branch_idx, branch_fn) in branches.into_iter().enumerate() {
-        let (closed, out_avals) = trace_sub_jaxpr_with_avals(branch_fn, operand_avals.clone())?;
+        let (jaxpr, captures, out_avals) =
+            trace_branch_with_captures(&index.ctx, branch_fn, operand_avals.clone())?;
         if out_avals.is_empty() {
             return Err(TraceError::ShapeInferenceFailed {
                 primitive: Primitive::Switch,
@@ -7350,7 +7406,7 @@ where
         } else {
             expected_out_avals = Some(out_avals);
         }
-        closed_branches.push(closed);
+        captured_branches.push((jaxpr, captures));
     }
 
     let Some(out_avals) = expected_out_avals else {
@@ -7359,13 +7415,15 @@ where
             detail: "switch requires at least 1 branch".to_owned(),
         });
     };
-    let (sub_jaxprs, const_values) = unify_branch_constants(closed_branches)?;
+    let (sub_jaxprs, captures) = unify_branch_captures(captured_branches)?;
 
-    let mut input_ids = Vec::with_capacity(1 + const_values.len() + operands.len());
+    let mut input_ids = Vec::with_capacity(1 + captures.len() + operands.len());
     input_ids.push(index.id);
-    for const_val in &const_values {
-        let cid = index.ctx.borrow_mut().bind_const_value(const_val.clone())?;
-        input_ids.push(cid);
+    for capture in captures {
+        input_ids.push(match capture {
+            BranchCapture::Constant(value) => index.ctx.borrow_mut().bind_const_value(value)?,
+            BranchCapture::Dynamic(id) => id,
+        });
     }
     for op in operands {
         input_ids.push(op.id);
@@ -8109,11 +8167,7 @@ mod tests {
                 );
                 assert_eq!(closed.jaxpr.invars.len(), 3);
                 assert_eq!(closed.const_values, [weights.clone()]);
-                let args = [
-                    outer[0].clone(),
-                    captures[0].clone(),
-                    captures[1].clone(),
-                ];
+                let args = [outer[0].clone(), captures[0].clone(), captures[1].clone()];
                 let mut outputs = super::inline_jaxpr(&closed.into_executable_jaxpr(), &args)?;
                 // Finalizing the child must retain the parent's concrete binding.
                 outputs.push(constant);
@@ -8168,6 +8222,57 @@ mod tests {
     }
 
     #[test]
+    fn detached_capture_tracers_expire_after_success_error_and_unwind() {
+        for fail in [false, true] {
+            let mut escaped = None;
+            let result = super::trace_with_captures(
+                |_| {
+                    let value = TracerRef::literal(Literal::from_f64(7.0))?;
+                    escaped = Some(value.clone());
+                    if fail {
+                        Err(TraceError::InvalidAbstractValue)
+                    } else {
+                        Ok(vec![value])
+                    }
+                },
+                vec![],
+            );
+            if fail {
+                assert!(matches!(result, Err(TraceError::InvalidAbstractValue)));
+            } else {
+                let (closed, captures) = result.unwrap();
+                assert!(captures.is_empty());
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&closed.jaxpr, &[]).unwrap(),
+                    [Value::scalar_f64(7.0)]
+                );
+            }
+            assert!(!super::is_tracing());
+            assert!(matches!(
+                escaped.unwrap().unary_op(Primitive::Neg),
+                Err(TraceError::UnboundTracerInput { .. })
+            ));
+        }
+
+        let mut escaped = None;
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            super::trace_with_captures(
+                |_| {
+                    escaped = Some(TracerRef::literal(Literal::from_f64(3.0))?);
+                    panic!("detached trace unwind");
+                },
+                vec![],
+            )
+        }));
+        assert!(panicked.is_err());
+        assert!(!super::is_tracing());
+        assert!(matches!(
+            escaped.unwrap().unary_op(Primitive::Neg),
+            Err(TraceError::UnboundTracerInput { .. })
+        ));
+    }
+
+    #[test]
     fn inline_jaxpr_preserves_subgraphs_multi_outputs_and_effects() {
         let branch = Jaxpr::new(
             vec![VarId(1)],
@@ -8214,7 +8319,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(graph.jaxpr.effects, program.effects);
-        assert_eq!(graph.jaxpr.equations[0].effects, program.equations[0].effects);
+        assert_eq!(
+            graph.jaxpr.equations[0].effects,
+            program.equations[0].effects
+        );
         assert_eq!(
             graph.jaxpr.equations[0].sub_jaxprs,
             program.equations[0].sub_jaxprs
@@ -12877,7 +12985,9 @@ mod tests {
     fn traced_lstsq_detaches_rank_spectrum_before_both_reductions() {
         let aval = |dims: &[u32]| ShapedArray {
             dtype: DType::Complex128,
-            shape: Shape { dims: dims.to_vec() },
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
         };
         let program = super::make_jaxpr_fallible(
             |args| Ok(vec![args[0].lstsq(&args[1])?]),
@@ -12885,24 +12995,36 @@ mod tests {
         )
         .unwrap();
         let equations = &program.jaxpr.equations;
-        let rank_svd = equations.iter().find(|eq| eq.primitive == Primitive::Svd).unwrap();
+        let rank_svd = equations
+            .iter()
+            .find(|eq| eq.primitive == Primitive::Svd)
+            .unwrap();
         // No seed can reach a rank-detection output, even when QR's scaling
         // contributions do not sum to exactly zero in floating point.
         let consumers: Vec<_> = equations
             .iter()
             .filter(|eq| {
-                eq.inputs.iter().any(|arg| {
-                    matches!(arg, fj_core::Atom::Var(v) if rank_svd.outputs.contains(v))
-                })
+                eq.inputs
+                    .iter()
+                    .any(|arg| matches!(arg, fj_core::Atom::Var(v) if rank_svd.outputs.contains(v)))
             })
             .collect();
         assert_eq!(consumers.len(), 1);
         let detached = consumers[0];
         assert_eq!(detached.primitive, Primitive::StopGradient);
-        assert_eq!(detached.inputs.as_slice(), &[fj_core::Atom::Var(rank_svd.outputs[1])]);
+        assert_eq!(
+            detached.inputs.as_slice(),
+            &[fj_core::Atom::Var(rank_svd.outputs[1])]
+        );
         for reduction in [Primitive::ReduceMin, Primitive::ReduceMax] {
-            let eq = equations.iter().find(|eq| eq.primitive == reduction).unwrap();
-            assert_eq!(eq.inputs.as_slice(), &[fj_core::Atom::Var(detached.outputs[0])]);
+            let eq = equations
+                .iter()
+                .find(|eq| eq.primitive == reduction)
+                .unwrap();
+            assert_eq!(
+                eq.inputs.as_slice(),
+                &[fj_core::Atom::Var(detached.outputs[0])]
+            );
         }
     }
 
