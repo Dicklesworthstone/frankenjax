@@ -6958,44 +6958,27 @@ fn dispatch_binary_op(
     ))
 }
 
-fn dispatch_ternary_op(
+fn dispatch_array_operands(
     py: Python<'_>,
-    a: &Bound<'_, PyAny>,
-    b: &Bound<'_, PyAny>,
-    c: &Bound<'_, PyAny>,
-    f: impl FnOnce(
-        &fj_trace::TracerRef,
-        &fj_trace::TracerRef,
-        &fj_trace::TracerRef,
-    ) -> Result<fj_trace::TracerRef, fj_trace::TraceError>,
+    operands: &[&Bound<'_, PyAny>],
+    f: impl FnOnce(&[fj_trace::TracerRef]) -> Result<fj_trace::TracerRef, fj_trace::TraceError>,
 ) -> PyResult<Py<PyAny>> {
-    if let Ok(tr_a) = a.extract::<PyRef<'_, PyTracer>>() {
-        let tr_b = tr_a.coerce_other(b)?;
-        let tr_c = tr_a.coerce_other(c)?;
-        let out = f(&tr_a.inner, &tr_b, &tr_c).map_err(trace_error_to_py_err)?;
+    if let Some(anchor) = operands
+        .iter()
+        .find_map(|obj| obj.extract::<PyRef<'_, PyTracer>>().ok())
+    {
+        let inputs = operands
+            .iter()
+            .map(|obj| py_any_to_tracer_with_dtype(&anchor.inner, obj, None))
+            .collect::<PyResult<Vec<_>>>()?;
+        let out = f(&inputs).map_err(trace_error_to_py_err)?;
         return Ok(Py::new(py, PyTracer::from_tracer(out))?.into_any());
     }
-    if let (Ok(val_a), Ok(val_b), Ok(val_c)) = (
-        a.extract::<PyRef<'_, PyValue>>(),
-        b.extract::<PyRef<'_, PyValue>>(),
-        c.extract::<PyRef<'_, PyValue>>(),
-    ) {
-        val_a.ensure_not_deleted()?;
-        val_b.ensure_not_deleted()?;
-        val_c.ensure_not_deleted()?;
-        let out = eval_traced_single(
-            &[
-                val_a.inner.clone(),
-                val_b.inner.clone(),
-                val_c.inner.clone(),
-            ],
-            |inputs| f(&inputs[0], &inputs[1], &inputs[2]),
-        )?;
-        return Ok(Py::new(py, out)?.into_any());
-    }
-    Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-        "expected Tracer or Array (PyValue) arguments",
-    ))
+    let inputs = operands
+        .iter()
+        .map(|obj| py_constant_value(obj, None))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Py::new(py, eval_traced_single(&inputs, f)?)?.into_any())
 }
 
 fn dispatch_unary_pair(
@@ -7362,15 +7345,33 @@ fn py_nn_soft_target_cross_entropy(
     })
 }
 
-#[pyfunction(name = "dot_product_attention")]
-fn py_nn_dot_product_attention(
-    py: Python<'_>,
-    query: &Bound<'_, PyAny>,
-    key: &Bound<'_, PyAny>,
-    value: &Bound<'_, PyAny>,
+#[pyfunction(name = "dot_product_attention", signature = (query, key, value, bias=None, mask=None, *, scale=None, is_causal=false))]
+#[allow(clippy::too_many_arguments)]
+fn py_nn_dot_product_attention<'py>(
+    py: Python<'py>,
+    query: &Bound<'py, PyAny>,
+    key: &Bound<'py, PyAny>,
+    value: &Bound<'py, PyAny>,
+    bias: Option<&Bound<'py, PyAny>>,
+    mask: Option<&Bound<'py, PyAny>>,
+    scale: Option<f64>,
+    is_causal: bool,
 ) -> PyResult<Py<PyAny>> {
-    dispatch_ternary_op(py, query, key, value, |q, k, v| {
-        fj_api::nn::dot_product_attention(q, k, v, None)
+    let mut operands = vec![query, key, value];
+    operands.extend(bias);
+    operands.extend(mask);
+    dispatch_array_operands(py, &operands, |inputs| {
+        fj_api::nn::dot_product_attention_with_options(
+            &inputs[0],
+            &inputs[1],
+            &inputs[2],
+            fj_api::nn::AttentionOptions {
+                bias: bias.map(|_| &inputs[3]),
+                mask: mask.map(|_| &inputs[3 + usize::from(bias.is_some())]),
+                scale,
+                is_causal,
+            },
+        )
     })
 }
 
@@ -10332,6 +10333,23 @@ assert fj.grad(lambda p: p["x"].square(), [{"x": x}])[0]["x"].item() == 4
                 .extract()
                 .unwrap();
             assert_eq!(attn_val.shape_dims(), vec![2, 2]);
+
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("is_causal", true).unwrap();
+            kwargs.set_item("bias", q_py.bind(py)).unwrap();
+            kwargs.set_item("scale", 0.0).unwrap();
+            let causal: PyValue = nn
+                .getattr("dot_product_attention")
+                .unwrap()
+                .call((q_py.bind(py), q_py.bind(py), q_py.bind(py)), Some(&kwargs))
+                .unwrap()
+                .extract()
+                .unwrap();
+            let data = causal.as_f64_list().unwrap();
+            let p = 1.0 / (1.0 + (-1.0_f64).exp());
+            for (got, want) in data.iter().zip([1.0, 0.0, 1.0 - p, p]) {
+                assert!((got - want).abs() < 1e-12);
+            }
 
             // 2. Eager frankenjax.linalg dual-dispatch (inv, lstsq, norm, lu)
             let a_mat = PyValue::from_value(

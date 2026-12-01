@@ -645,6 +645,43 @@ pub mod nn {
         value: &TracerRef,
         mask: Option<&TracerRef>,
     ) -> Result<TracerRef, TraceError> {
+        let (bias, mask) = match mask {
+            Some(m) if m.aval().dtype != DType::Bool => (Some(m), None),
+            _ => (None, mask),
+        };
+        dot_product_attention_with_options(
+            query,
+            key,
+            value,
+            AttentionOptions {
+                bias,
+                mask,
+                ..AttentionOptions::default()
+            },
+        )
+    }
+
+    /// Score modifiers for scaled dot-product attention, broadcast over
+    /// `[batch, query_head, query_position, key_position]`.
+    #[derive(Default)]
+    pub struct AttentionOptions<'a> {
+        /// Additive logit bias, applied before masking.
+        pub bias: Option<&'a TracerRef>,
+        /// Boolean visibility mask (true means the query can attend to the key).
+        pub mask: Option<&'a TracerRef>,
+        /// Multiplier on the query/key contraction. Defaults to inverse square-root depth.
+        pub scale: Option<f64>,
+        /// Also require key position <= query position.
+        pub is_causal: bool,
+    }
+
+    /// Scaled dot-product attention with optional additive bias and visibility masks.
+    pub fn dot_product_attention_with_options(
+        query: &TracerRef,
+        key: &TracerRef,
+        value: &TracerRef,
+        options: AttentionOptions<'_>,
+    ) -> Result<TracerRef, TraceError> {
         let invalid = |detail: &str| TraceError::ShapeInferenceFailed {
             primitive: fj_core::Primitive::DotGeneral,
             detail: format!("dot_product_attention: {detail}"),
@@ -659,12 +696,18 @@ pub mod nn {
         if key.aval().shape.rank() != rank || value.aval().shape.rank() != rank {
             return Err(invalid("query, key and value must have the same rank"));
         }
-        if rank == 2 && mask.is_none_or(|m| m.aval().dtype != DType::Bool) {
+        if options.mask.is_some_and(|m| m.aval().dtype != DType::Bool) {
+            return Err(invalid("mask must have boolean dtype"));
+        }
+        if rank == 2 && options.mask.is_none() && !options.is_causal {
             // Preserve the existing matrix fast path and additive-bias behavior.
             let depth = query.aval().shape.dims[1].max(1);
-            let scale = scalar_like(query, 1.0 / f64::from(depth).sqrt())?;
+            let scale = options
+                .scale
+                .unwrap_or_else(|| 1.0 / f64::from(depth).sqrt());
+            let scale = scalar_like(query, scale)?;
             let mut scores = query.dot(&key.transpose(None)?)?.mul_op(&scale)?;
-            if let Some(bias) = mask {
+            if let Some(bias) = options.bias {
                 scores = scores.add_op(bias)?;
             }
             return softmax(&scores, -1)?.dot(value);
@@ -708,28 +751,41 @@ pub mod nn {
             .dot_general(&key, &[4], &[3], &[0, 2], &[0, 2])?
             .transpose(Some(&[0, 1, 3, 2, 4]))?
             .reshape(&[b, n, t, s])?;
-        scores = scores.mul_op(&scalar_like(&scores, 1.0 / f64::from(h).sqrt())?)?;
-        if let Some(mask) = mask {
-            let shape = &mask.aval().shape.dims;
-            let target = [b, n, t, s];
+        let scale = options.scale.unwrap_or_else(|| 1.0 / f64::from(h).sqrt());
+        scores = scores.mul_op(&scalar_like(&scores, scale)?)?;
+        let target = [b, n, t, s];
+        let broadcast = |operand: &TracerRef| {
+            let rank = operand.aval().shape.rank();
             let start = target
                 .len()
-                .checked_sub(shape.len())
-                .ok_or_else(|| invalid("mask has more axes than the attention scores"))?;
+                .checked_sub(rank)
+                .ok_or_else(|| invalid("bias or mask has more axes than the attention scores"))?;
             let dims: Vec<_> = (start..target.len()).collect();
-            let mask = mask.broadcast_in_dim(&target, &dims)?;
-            scores = if mask.aval().dtype == DType::Bool {
-                // A fully masked row has equal finite logits and uniform weights.
-                let limit = if score_dtype == DType::F64 {
-                    f64::MAX
-                } else {
-                    f64::from(f32::MAX)
-                };
-                let fill = scalar_like(&scores, -0.7 * limit)?.broadcast_in_dim(&target, &[])?;
-                mask.select(&scores, &fill)?
+            operand.broadcast_in_dim(&target, &dims)
+        };
+        if let Some(bias) = options.bias {
+            scores = scores.add_op(&broadcast(bias)?.convert_element_type(score_dtype)?)?;
+        }
+        let mut allowed = options.mask.map(broadcast).transpose()?;
+        if options.is_causal {
+            let ctx = query.context();
+            let rows = TracerRef::broadcasted_iota_in(&ctx, &[t, s], 0, DType::I64)?;
+            let cols = TracerRef::broadcasted_iota_in(&ctx, &[t, s], 1, DType::I64)?;
+            let causal = rows.ge(&cols)?.broadcast_in_dim(&target, &[2, 3])?;
+            allowed = Some(match allowed {
+                Some(mask) => mask.bitwise_and(&causal)?,
+                None => causal,
+            });
+        }
+        if let Some(mask) = allowed {
+            // A fully masked row has equal finite logits and uniform weights.
+            let limit = if score_dtype == DType::F64 {
+                f64::MAX
             } else {
-                scores.add_op(&mask.convert_element_type(score_dtype)?)?
+                f64::from(f32::MAX)
             };
+            let fill = scalar_like(&scores, -0.7 * limit)?.broadcast_in_dim(&target, &[])?;
+            scores = mask.select(&scores, &fill)?;
         }
         let weights = softmax(&scores, -1)?;
         let weights = if dtype == score_dtype {

@@ -2158,7 +2158,10 @@ fn grouped_attention_keeps_batches_heads_and_masks_independent() {
         let out = fj_api::jit_fn(
             |xs| {
                 Ok(vec![fj_api::nn::dot_product_attention(
-                    &xs[0], &xs[1], &xs[2], Some(&xs[3]),
+                    &xs[0],
+                    &xs[1],
+                    &xs[2],
+                    Some(&xs[3]),
                 )?])
             },
             vec![q, k, v, mask],
