@@ -16434,9 +16434,7 @@ fn general_integral_tensordot(
         batched_rank2_i64_matmul(a.as_ref(), batch, m, k, b.as_ref(), n)
     };
     if output_dims.is_empty() {
-        // Full contraction -> scalar (dtype-less i64 literal, matching the odometer's
-        // dot_output_value scalar branch and integral_dot_literal_from_i64).
-        return Ok(Some(Value::Scalar(Literal::I64(values[0]))));
+        return dot_output_value(int_dtype, Vec::new(), vec![Literal::I64(values[0])]).map(Some);
     }
     let mut out = TensorValue::new_i64_values(
         Shape {
@@ -30305,10 +30303,13 @@ mod tests {
                 values.map(Literal::I64).to_vec(),
             ).unwrap())
         };
-        assert_eq!(
-            eval_dot(&[ints([i64::from(i32::MAX), 2]), ints([2, 1])]).unwrap(),
-            Value::scalar_i32(0)
-        );
+        let vectors = [ints([i64::from(i32::MAX), 2]), ints([2, 1])];
+        let contract = BTreeMap::from([
+            ("lhs_contracting_dims".to_owned(), "0".to_owned()),
+            ("rhs_contracting_dims".to_owned(), "0".to_owned()),
+        ]);
+        assert_eq!(eval_dot(&vectors).unwrap(), Value::scalar_i32(0));
+        assert_eq!(eval_dot_general(&vectors, &contract).unwrap(), Value::scalar_i32(0));
         let args = [Value::scalar_bool(true), bool_tensor(&[2], &[false, true])];
         assert_eq!(eval_dot_general(&args, &params).unwrap(), args[1]);
         for pair in [

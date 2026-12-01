@@ -491,10 +491,7 @@ pub fn apply_batch_rule(
         | Primitive::ReduceXor => batch_reduce(primitive, inputs, params),
 
         // ── Dot product ────────────────────────────────────────
-        Primitive::Dot => batch_dot(inputs, params),
-        // dot_general's dimension_numbers index the unbatched operand ranks,
-        // so per-slice eval (which drops the batch dim) applies them correctly.
-        Primitive::DotGeneral => batch_dot_general(inputs, params),
+        Primitive::Dot | Primitive::DotGeneral => batch_contraction(primitive, inputs, params),
 
         // ── Shape manipulation ─────────────────────────────────
         Primitive::Reshape => batch_reshape(inputs, params),
@@ -1238,290 +1235,139 @@ fn batch_tile(
 
 // ── Dot Product Batching ───────────────────────────────────────────
 
-fn batch_dot(
+/// Lift each logical contraction axis across its operand's mapped dimension.
+/// Two mapped axes form a new leading batch pair. A lone mapped axis is free
+/// and lands among that operand's free output axes in operand order.
+fn batch_contraction(
+    primitive: Primitive,
     inputs: &[BatchTracer],
     params: &BTreeMap<String, String>,
 ) -> Result<BatchTracer, BatchError> {
-    let a = &inputs[0];
-    let b = &inputs[1];
-
-    match (a.batch_dim, b.batch_dim) {
-        (None, None) => {
-            let result =
-                eval_primitive(Primitive::Dot, &[a.value.clone(), b.value.clone()], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            Ok(BatchTracer::unbatched(result))
-        }
-        (Some(bd_a), None) => {
-            // Batched LHS, unbatched RHS: when the batched operand still has a
-            // real per-slice tensor rank, fj-lax dot can handle the whole batch
-            // directly by treating the batch axis as an LHS prefix dimension.
-            let a_val = move_batch_dim_to_front(&a.value, bd_a)?;
-            if dot_lhs_single_batch_can_eval_direct(&a_val, &b.value) {
-                let result = eval_primitive(Primitive::Dot, &[a_val, b.value.clone()], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-                let result =
-                    coerce_real_dot_result_dtype(result, a.value.dtype(), b.value.dtype())?;
-                return Ok(BatchTracer::batched(result, 0));
-            }
-
-            let batch_size = get_batch_size(&a_val, 0)?;
-            let a_tensor = a_val
-                .as_tensor()
-                .ok_or(BatchError::BatchDimMoveError("expected tensor".into()))?;
-
-            let mut results = Vec::with_capacity(batch_size);
-            for i in 0..batch_size {
-                let slice = a_tensor
-                    .slice_axis0(i)
-                    .map_err(|e| BatchError::TensorError(e.to_string()))?;
-                let r = eval_primitive(Primitive::Dot, &[slice, b.value.clone()], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-                let r = coerce_real_dot_result_dtype(r, a_tensor.dtype, b.value.dtype())?;
-                results.push(r);
-            }
-            let stacked = TensorValue::stack_axis0(&results)
-                .map_err(|e| BatchError::TensorError(e.to_string()))?;
-            Ok(BatchTracer::batched(Value::Tensor(stacked), 0))
-        }
-        (None, Some(bd_b)) => {
-            // Unbatched LHS, batched RHS: direct fj-lax dot is valid when the
-            // RHS slice rank is at least two, so the leading batch axis is a
-            // prefix dimension rather than the dot contraction dimension.
-            let b_val = move_batch_dim_to_front(&b.value, bd_b)?;
-            if dot_rhs_single_batch_can_eval_direct(&a.value, &b_val) {
-                let result = eval_primitive(Primitive::Dot, &[a.value.clone(), b_val], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-                let result =
-                    coerce_real_dot_result_dtype(result, a.value.dtype(), b.value.dtype())?;
-                let output_batch_dim = match &a.value {
-                    Value::Scalar(_) => 0,
-                    Value::Tensor(tensor) => tensor.rank().saturating_sub(1),
-                };
-                let result = move_batch_dim_to_front(&result, output_batch_dim)?;
-                return Ok(BatchTracer::batched(result, 0));
-            }
-
-            let batch_size = get_batch_size(&b_val, 0)?;
-            let b_tensor = b_val
-                .as_tensor()
-                .ok_or(BatchError::BatchDimMoveError("expected tensor".into()))?;
-
-            let mut results = Vec::with_capacity(batch_size);
-            for i in 0..batch_size {
-                let slice = b_tensor
-                    .slice_axis0(i)
-                    .map_err(|e| BatchError::TensorError(e.to_string()))?;
-                let r = eval_primitive(Primitive::Dot, &[a.value.clone(), slice], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-                let r = coerce_real_dot_result_dtype(r, a.value.dtype(), b_tensor.dtype)?;
-                results.push(r);
-            }
-            let stacked = TensorValue::stack_axis0(&results)
-                .map_err(|e| BatchError::TensorError(e.to_string()))?;
-            Ok(BatchTracer::batched(Value::Tensor(stacked), 0))
-        }
-        (Some(bd_a), Some(bd_b)) => {
-            // Both batched: move both to front, loop
-            let a_val = move_batch_dim_to_front(&a.value, bd_a)?;
-            let b_val = move_batch_dim_to_front(&b.value, bd_b)?;
-            if let Some(result) = batch_paired_i64_vector_dot(&a_val, &b_val)? {
-                return Ok(result);
-            }
-            if let Some(result) = batch_paired_numeric_dot(&a_val, &b_val)? {
-                return Ok(result);
-            }
-
-            let batch_size = get_batch_size(&a_val, 0)?;
-            let a_tensor = a_val
-                .as_tensor()
-                .ok_or(BatchError::BatchDimMoveError("expected tensor".into()))?;
-            let b_tensor = b_val
-                .as_tensor()
-                .ok_or(BatchError::BatchDimMoveError("expected tensor".into()))?;
-
-            let mut results = Vec::with_capacity(batch_size);
-            for i in 0..batch_size {
-                let a_slice = a_tensor
-                    .slice_axis0(i)
-                    .map_err(|e| BatchError::TensorError(e.to_string()))?;
-                let b_slice = b_tensor
-                    .slice_axis0(i)
-                    .map_err(|e| BatchError::TensorError(e.to_string()))?;
-                let r = eval_primitive(Primitive::Dot, &[a_slice, b_slice], params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
-                let r = coerce_real_dot_result_dtype(r, a_tensor.dtype, b_tensor.dtype)?;
-                results.push(r);
-            }
-            let stacked = TensorValue::stack_axis0(&results)
-                .map_err(|e| BatchError::TensorError(e.to_string()))?;
-            Ok(BatchTracer::batched(Value::Tensor(stacked), 0))
-        }
-    }
-}
-
-/// vmap rule for `DotGeneral`. When BOTH operands are batched, prepend the vmap
-/// axis as a NEW batch dimension of the contraction (shifting every existing dim
-/// index +1) rather than looping `eval` per slice. This routes the whole batch
-/// through `eval_dot_general`'s single vectorized, multi-threaded batched kernel
-/// (`batched_standard_f64_matmul`, parallelized over the flattened batch×row
-/// space) — a large win over the per-slice passthrough for batched matmul. The
-/// vmap batch lands at output axis 0 (batch dims come first in the dot_general
-/// output), so the result is bit-identical to the per-slice stack — exactly JAX's
-/// dot_general batching rule. Mixed / single-operand batching (where the vmap
-/// axis becomes a free dim rather than a batch dim) stays on the per-slice path.
-fn batch_dot_general(
-    inputs: &[BatchTracer],
-    params: &BTreeMap<String, String>,
-) -> Result<BatchTracer, BatchError> {
-    let a = &inputs[0];
-    let b = &inputs[1];
-    match (a.batch_dim, b.batch_dim) {
-        // Both batched: prepend the vmap axis as a NEW batch dim of the contraction.
-        (Some(bd_a), Some(bd_b)) => {
-            let a_val = move_batch_dim_to_front(&a.value, bd_a)?;
-            let b_val = move_batch_dim_to_front(&b.value, bd_b)?;
-            let new_params = dot_general_params_with_prepended_batch(params);
-            let result = eval_primitive(Primitive::DotGeneral, &[a_val, b_val], &new_params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            Ok(BatchTracer::batched(result, 0))
-        }
-        // Only LHS batched: the vmap axis becomes a new LHS FREE dim. dot_general
-        // output is [lhs_batch ++ lhs_free ++ rhs_free]; the prepended axis (lhs dim
-        // 0) is the SMALLEST lhs_free index, so it lands first among lhs_free — at
-        // output position |lhs_batch|. Move it to the front. Single matmul over the
-        // batch instead of the per-slice loop.
-        (Some(bd_a), None) => {
-            let a_val = move_batch_dim_to_front(&a.value, bd_a)?;
-            let new_params = dot_general_params_shift_one(params, true);
-            let result = eval_primitive(
-                Primitive::DotGeneral,
-                &[a_val, b.value.clone()],
-                &new_params,
-            )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            let pos = dot_dim_count(params, "lhs_batch_dims");
-            let result = move_batch_dim_to_front(&result, pos)?;
-            Ok(BatchTracer::batched(result, 0))
-        }
-        // Only RHS batched: the vmap axis becomes a new RHS FREE dim, landing first
-        // among rhs_free — at output position |lhs_batch| + |lhs_free| =
-        // (lhs_rank - |lhs_contracting|). Move it to the front.
-        (None, Some(bd_b)) => {
-            let b_val = move_batch_dim_to_front(&b.value, bd_b)?;
-            let new_params = dot_general_params_shift_one(params, false);
-            let result = eval_primitive(
-                Primitive::DotGeneral,
-                &[a.value.clone(), b_val],
-                &new_params,
-            )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
-            let lhs_rank = a.value.as_tensor().map_or(0, |t| t.shape.rank());
-            let pos = lhs_rank.saturating_sub(dot_dim_count(params, "lhs_contracting_dims"));
-            let result = move_batch_dim_to_front(&result, pos)?;
-            Ok(BatchTracer::batched(result, 0))
-        }
-        (None, None) => batch_passthrough_leading(Primitive::DotGeneral, inputs, params),
-    }
-}
-
-/// Number of dimension indices listed in a dot_general dimension-numbers param.
-fn dot_dim_count(params: &BTreeMap<String, String>, key: &str) -> usize {
-    params
-        .get(key)
-        .map_or(0, |s| s.split(',').filter(|x| !x.trim().is_empty()).count())
-}
-
-/// Rewrite dot_general dimension_numbers for a vmap axis prepended at position 0
-/// on ONE operand only: that operand's contracting and batch dim indices shift +1
-/// (the vmap axis becomes a new FREE dim of it); the other operand is unchanged.
-fn dot_general_params_shift_one(
-    params: &BTreeMap<String, String>,
-    shift_lhs: bool,
-) -> BTreeMap<String, String> {
-    let shifted = |key: &str| -> String {
-        let dims: Vec<usize> = params
-            .get(key)
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|x| x.trim().parse::<usize>().ok())
-                    .map(|d| d + 1)
-                    .collect()
-            })
-            .unwrap_or_default();
-        format_csv(&dims)
+    let [lhs, rhs] = inputs else {
+        return Err(BatchError::EvalError(format!(
+            "{primitive:?} expects two inputs"
+        )));
     };
-    let mut new_params = params.clone();
-    if shift_lhs {
-        new_params.insert(
-            "lhs_contracting_dims".to_owned(),
-            shifted("lhs_contracting_dims"),
-        );
-        new_params.insert("lhs_batch_dims".to_owned(), shifted("lhs_batch_dims"));
+    let logical_shape = |operand: &BatchTracer| -> Result<Shape, BatchError> {
+        let mut shape = operand
+            .value
+            .as_tensor()
+            .map_or_else(Shape::scalar, |t| t.shape.clone());
+        if let Some(axis) = operand.batch_dim {
+            if axis >= shape.rank() {
+                return Err(BatchError::BatchDimOutOfBounds {
+                    batch_dim: axis,
+                    rank: shape.rank(),
+                });
+            }
+            shape.dims.remove(axis);
+        }
+        Ok(shape)
+    };
+    let left = logical_shape(lhs)?;
+    let right = logical_shape(rhs)?;
+    if let (Some(l), Some(r)) = (lhs.batch_dim, rhs.batch_dim)
+        && get_batch_size(&lhs.value, l)? != get_batch_size(&rhs.value, r)?
+    {
+        return Err(BatchError::EvalError(
+            "dot mapped axis sizes differ".to_owned(),
+        ));
+    }
+
+    let mut normalized = if primitive == Primitive::DotGeneral {
+        params.clone()
     } else {
-        new_params.insert(
-            "rhs_contracting_dims".to_owned(),
-            shifted("rhs_contracting_dims"),
-        );
-        new_params.insert("rhs_batch_dims".to_owned(), shifted("rhs_batch_dims"));
-    }
-    new_params
-}
-
-/// Rewrite dot_general dimension_numbers for a vmap axis prepended at position 0:
-/// every existing dim index shifts +1, and a fresh batch dim `0` is prepended to
-/// both operands' batch-dim lists.
-fn dot_general_params_with_prepended_batch(
-    params: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let parse_shift = |key: &str| -> Vec<usize> {
-        params
-            .get(key)
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|x| x.trim().parse::<usize>().ok())
-                    .map(|d| d + 1)
-                    .collect()
-            })
-            .unwrap_or_default()
+        BTreeMap::new()
     };
-    let lhs_contracting = parse_shift("lhs_contracting_dims");
-    let rhs_contracting = parse_shift("rhs_contracting_dims");
-    let mut lhs_batch = parse_shift("lhs_batch_dims");
-    let mut rhs_batch = parse_shift("rhs_batch_dims");
-    lhs_batch.insert(0, 0);
-    rhs_batch.insert(0, 0);
-
-    let mut new_params = params.clone();
-    new_params.insert(
-        "lhs_contracting_dims".to_owned(),
-        format_csv(&lhs_contracting),
-    );
-    new_params.insert(
-        "rhs_contracting_dims".to_owned(),
-        format_csv(&rhs_contracting),
-    );
-    new_params.insert("lhs_batch_dims".to_owned(), format_csv(&lhs_batch));
-    new_params.insert("rhs_batch_dims".to_owned(), format_csv(&rhs_batch));
-    new_params
-}
-
-#[derive(Clone, Copy)]
-enum BatchDotOutputKind {
-    Integral,
-    /// Real dot product; payload is the JAX-promoted real dtype to emit
-    /// (BF16, F16, F32, or F64) so F32 inputs don't silently produce F64
-    /// outputs (parity with `lax.dot_general` real-input promotion).
-    Real(DType),
-}
-
-impl BatchDotOutputKind {
-    fn dtype(self) -> DType {
-        match self {
-            Self::Integral => DType::I64,
-            Self::Real(dt) => dt,
-        }
+    let scalar_product = left.rank() == 0 || right.rank() == 0;
+    if primitive == Primitive::Dot && !scalar_product {
+        normalized.insert(
+            "lhs_contracting_dims".to_owned(),
+            (left.rank() - 1).to_string(),
+        );
+        normalized.insert(
+            "rhs_contracting_dims".to_owned(),
+            right.rank().saturating_sub(2).to_string(),
+        );
     }
+    let dims = fj_core::DotGeneralDimensions::from_params(&left, &right, &normalized)
+        .map_err(BatchError::EvalError)?;
+
+    if scalar_product {
+        // A rank-zero slice scales the other operand. Batched multiplication
+        // aligns logical ranks and preserves signed zero, including for a mapped
+        // scalar times an unmapped matrix. Boolean dot uses conjunction.
+        let (ld, rd) = (lhs.value.dtype(), rhs.value.dtype());
+        let multiply = if ld == DType::Bool && rd == DType::Bool {
+            Primitive::BitwiseAnd
+        } else {
+            Primitive::Mul
+        };
+        if (ld == DType::Bool) != (rd == DType::Bool) {
+            let mut promoted = [lhs.clone(), rhs.clone()];
+            let mask = usize::from(rd == DType::Bool);
+            let dtype = promoted[1 - mask].value.dtype();
+            let cast = BTreeMap::from([("new_dtype".to_owned(), format!("{dtype:?}"))]);
+            promoted[mask].value = eval_primitive(
+                Primitive::ConvertElementType,
+                std::slice::from_ref(&promoted[mask].value),
+                &cast,
+            )
+            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            return batch_binary_elementwise(multiply, &promoted, &normalized);
+        }
+        return batch_binary_elementwise(multiply, inputs, &normalized);
+    }
+
+    let lift = |axes: &[usize], mapped: Option<usize>| -> Vec<usize> {
+        axes.iter()
+            .map(|&axis| axis + usize::from(mapped.is_some_and(|m| axis >= m)))
+            .collect()
+    };
+    let mut lhs_batch = lift(&dims.lhs_batch, lhs.batch_dim);
+    let mut rhs_batch = lift(&dims.rhs_batch, rhs.batch_dim);
+    let output_axis = match (lhs.batch_dim, rhs.batch_dim) {
+        (Some(l), Some(r)) => {
+            lhs_batch.insert(0, l);
+            rhs_batch.insert(0, r);
+            0
+        }
+        (Some(l), None) => {
+            dims.lhs_batch.len() + dims.lhs_free_dims.partition_point(|&axis| axis < l)
+        }
+        (None, Some(r)) => {
+            dims.lhs_batch.len()
+                + dims.lhs_free_dims.len()
+                + dims.rhs_free_dims.partition_point(|&axis| axis < r)
+        }
+        (None, None) => return batch_passthrough_leading(primitive, inputs, params),
+    };
+    for (key, axes) in [
+        ("lhs_batch_dims", lhs_batch),
+        ("rhs_batch_dims", rhs_batch),
+        (
+            "lhs_contracting_dims",
+            lift(&dims.lhs_contracting, lhs.batch_dim),
+        ),
+        (
+            "rhs_contracting_dims",
+            lift(&dims.rhs_contracting, rhs.batch_dim),
+        ),
+    ] {
+        normalized.insert(key.to_owned(), format_csv(&axes));
+    }
+    let result = eval_primitive(
+        Primitive::DotGeneral,
+        &[lhs.value.clone(), rhs.value.clone()],
+        &normalized,
+    )
+    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+    let result = if output_axis == 0 {
+        result
+    } else {
+        move_batch_dim_to_front(&result, output_axis)?
+    };
+    Ok(BatchTracer::batched(result, 0))
 }
 
 fn real_literal_from_f64_dtype(dtype: DType, value: f64) -> Literal {
@@ -1530,481 +1376,6 @@ fn real_literal_from_f64_dtype(dtype: DType, value: f64) -> Literal {
         DType::F16 => Literal::from_f16_f32(value as f32),
         DType::F32 => Literal::from_f32(value as f32),
         _ => Literal::from_f64(value),
-    }
-}
-
-fn real_dot_promoted_dtype(lhs_dtype: DType, rhs_dtype: DType) -> Option<DType> {
-    if matches!(lhs_dtype, DType::Complex64 | DType::Complex128)
-        || matches!(rhs_dtype, DType::Complex64 | DType::Complex128)
-    {
-        return None;
-    }
-
-    match promote_dtype_public(lhs_dtype, rhs_dtype) {
-        dtype @ (DType::BF16 | DType::F16 | DType::F32 | DType::F64) => Some(dtype),
-        _ => None,
-    }
-}
-
-fn coerce_real_dot_result_dtype(
-    result: Value,
-    lhs_dtype: DType,
-    rhs_dtype: DType,
-) -> Result<Value, BatchError> {
-    let Some(dtype) = real_dot_promoted_dtype(lhs_dtype, rhs_dtype) else {
-        return Ok(result);
-    };
-    if result.dtype() == dtype {
-        return Ok(result);
-    }
-
-    match result {
-        Value::Scalar(literal) => {
-            let value = literal.as_f64().ok_or_else(|| {
-                BatchError::EvalError("real dot expected numeric scalar output".to_owned())
-            })?;
-            Ok(Value::Scalar(real_literal_from_f64_dtype(dtype, value)))
-        }
-        Value::Tensor(tensor) => {
-            let mut elements = Vec::with_capacity(tensor.elements.len());
-            for literal in tensor.elements {
-                let value = literal.as_f64().ok_or_else(|| {
-                    BatchError::EvalError("real dot expected numeric tensor output".to_owned())
-                })?;
-                elements.push(real_literal_from_f64_dtype(dtype, value));
-            }
-            TensorValue::new(dtype, tensor.shape, elements)
-                .map(Value::Tensor)
-                .map_err(|e| BatchError::TensorError(e.to_string()))
-        }
-    }
-}
-
-fn batch_paired_i64_vector_dot(
-    lhs_value: &Value,
-    rhs_value: &Value,
-) -> Result<Option<BatchTracer>, BatchError> {
-    let (Value::Tensor(lhs), Value::Tensor(rhs)) = (lhs_value, rhs_value) else {
-        return Ok(None);
-    };
-    if lhs.dtype != DType::I64
-        || rhs.dtype != DType::I64
-        || lhs.rank() != 2
-        || rhs.rank() != 2
-        || lhs.shape.dims != rhs.shape.dims
-    {
-        return Ok(None);
-    }
-
-    let batch = lhs.shape.dims[0] as usize;
-    let width = lhs.shape.dims[1] as usize;
-    let expected_len = batch
-        .checked_mul(width)
-        .ok_or_else(|| BatchError::TensorError("paired dot size overflowed".to_owned()))?;
-    if lhs.elements.len() != expected_len || rhs.elements.len() != expected_len {
-        return Ok(None);
-    }
-
-    let mut elements = Vec::with_capacity(batch);
-    for batch_idx in 0..batch {
-        let offset = batch_idx * width;
-        let mut sum = 0_i64;
-        for kk in 0..width {
-            let Literal::I64(left) = lhs.elements[offset + kk] else {
-                return Ok(None);
-            };
-            let Literal::I64(right) = rhs.elements[offset + kk] else {
-                return Ok(None);
-            };
-            sum = sum.wrapping_add(left.wrapping_mul(right));
-        }
-        elements.push(Literal::I64(sum));
-    }
-
-    let output = TensorValue::new(DType::I64, Shape::vector(lhs.shape.dims[0]), elements)
-        .map_err(|error| BatchError::TensorError(error.to_string()))?;
-    Ok(Some(BatchTracer::batched(Value::Tensor(output), 0)))
-}
-
-fn batch_paired_numeric_dot(
-    lhs_value: &Value,
-    rhs_value: &Value,
-) -> Result<Option<BatchTracer>, BatchError> {
-    let (Value::Tensor(lhs), Value::Tensor(rhs)) = (lhs_value, rhs_value) else {
-        return Ok(None);
-    };
-
-    if lhs.rank() < 2 || rhs.rank() < 2 || lhs.shape.dims[0] != rhs.shape.dims[0] {
-        return Ok(None);
-    }
-
-    let batch = lhs.shape.dims[0] as usize;
-
-    // Complex batched dot (both operands complex): route through fj-lax's THREADED +
-    // 4-row-register-blocked complex batched GEMM instead of the serial per-slice
-    // `eval_primitive(Dot)` loop the caller falls back to (one un-threaded
-    // `rank2_complex_matmul` per slice + per-slice dispatch/slice/stack overhead).
-    // `batched_rank2_complex_matmul` folds the contracted index `l` in ascending order
-    // exactly like the per-slice path, so the result is bit-identical to the per-slice
-    // stack (4-row blocking only interleaves independent same-batch rows). Mixed
-    // complex/real dot falls through to the per-slice path (correct promotion via eval).
-    if matches!(lhs.dtype, DType::Complex64 | DType::Complex128)
-        && matches!(rhs.dtype, DType::Complex64 | DType::Complex128)
-    {
-        let dims = match (lhs.rank(), rhs.rank()) {
-            (2, 2) if rhs.shape.dims[1] == lhs.shape.dims[1] => Some((
-                1usize,
-                lhs.shape.dims[1] as usize,
-                1usize,
-                vec![batch as u32],
-            )),
-            (3, 2) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                Some((rows, k, 1usize, vec![batch as u32, rows as u32]))
-            }
-            (2, 3) if rhs.shape.dims[1] == lhs.shape.dims[1] => {
-                let k = lhs.shape.dims[1] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((1usize, k, cols, vec![batch as u32, cols as u32]))
-            }
-            (3, 3) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((rows, k, cols, vec![batch as u32, rows as u32, cols as u32]))
-            }
-            _ => None,
-        };
-        let Some((m, k, n, out_dims)) = dims else {
-            return Ok(None);
-        };
-        let to_pairs = |t: &TensorValue| -> Result<Vec<(f64, f64)>, BatchError> {
-            if let Some(s) = t.elements.as_complex_slice() {
-                Ok(s.to_vec())
-            } else {
-                t.elements
-                    .iter()
-                    .map(|l| {
-                        l.as_complex128()
-                            .or_else(|| l.as_complex64().map(|(re, im)| (re as f64, im as f64)))
-                    })
-                    .collect::<Option<Vec<(f64, f64)>>>()
-                    .ok_or_else(|| BatchError::EvalError("expected complex dot tensor".to_owned()))
-            }
-        };
-        let a = to_pairs(lhs)?;
-        let b = to_pairs(rhs)?;
-        // Match `dot`'s complex output promotion (Complex64 only when both inputs are
-        // Complex64; anything involving Complex128 widens to Complex128).
-        let out_dtype = match promote_dtype_public(lhs.dtype, rhs.dtype) {
-            DType::Complex64 => DType::Complex64,
-            _ => DType::Complex128,
-        };
-        let c = fj_lax::tensor_contraction::batched_rank2_complex_matmul(&a, batch, m, k, &b, n);
-        let out = TensorValue::new_complex_values(out_dtype, Shape { dims: out_dims }, c)
-            .map_err(|e| BatchError::TensorError(e.to_string()))?;
-        return Ok(Some(BatchTracer::batched(Value::Tensor(out), 0)));
-    }
-
-    let Some(output_kind) = batch_dot_output_kind(lhs, rhs) else {
-        return Ok(None);
-    };
-
-    // Route the REAL (f64/f32/…) batched dot through fj-lax's vectorized/threaded GEMM
-    // instead of the per-element-boxed triple loop below. Each rank pair is a batched
-    // [batch,m,k]·[batch,k,n] product (a rank-2/vector operand uses extent 1 on its free
-    // axis). The per-slice fallback already uses this same blocked GEMM, so batched Dot
-    // becomes CONSISTENT with it; tolerance-legal (f64 accumulation, same ascending-k
-    // order). Measured same-binary A/B (`bench_batched_dot_naive_vs_gemm`): 37.9x @
-    // b128/64³, 66.2x @ b32/128³. Integral output falls through to the loop below.
-    if let BatchDotOutputKind::Real(dtype) = output_kind {
-        let dims = match (lhs.rank(), rhs.rank()) {
-            (2, 2) if rhs.shape.dims[1] == lhs.shape.dims[1] => Some((
-                1usize,
-                lhs.shape.dims[1] as usize,
-                1usize,
-                vec![batch as u32],
-            )),
-            (3, 2) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                Some((rows, k, 1usize, vec![batch as u32, rows as u32]))
-            }
-            (2, 3) if rhs.shape.dims[1] == lhs.shape.dims[1] => {
-                let k = lhs.shape.dims[1] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((1usize, k, cols, vec![batch as u32, cols as u32]))
-            }
-            (3, 3) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((rows, k, cols, vec![batch as u32, rows as u32, cols as u32]))
-            }
-            _ => None,
-        };
-        let Some((m, k, n, out_dims)) = dims else {
-            return Ok(None);
-        };
-        let to_f64 = |t: &TensorValue| -> Result<Vec<f64>, BatchError> {
-            if let Some(s) = t.elements.as_f64_slice() {
-                Ok(s.to_vec())
-            } else {
-                t.elements
-                    .iter()
-                    .map(|l| l.as_f64())
-                    .collect::<Option<Vec<f64>>>()
-                    .ok_or_else(|| BatchError::EvalError("expected numeric dot tensor".to_owned()))
-            }
-        };
-        let a = to_f64(lhs)?;
-        let b = to_f64(rhs)?;
-        let c = fj_lax::tensor_contraction::batched_matmul_2d(&a, batch, m, k, &b, n);
-        let elements: Vec<Literal> = c
-            .into_iter()
-            .map(|v| real_literal_from_f64_dtype(dtype, v))
-            .collect();
-        let out = TensorValue::new(dtype, Shape { dims: out_dims }, elements)
-            .map_err(|e| BatchError::TensorError(e.to_string()))?;
-        return Ok(Some(BatchTracer::batched(Value::Tensor(out), 0)));
-    }
-
-    // Same lever for the INTEGER batched dot: route through fj-lax's wrapping i64 batched
-    // GEMM instead of the per-element-boxed loop. Output is I64 (BatchDotOutputKind::Integral
-    // dtype), matching the naive `sum += left*right` i64 accumulation; release-mode `+` wraps
-    // exactly like `batched_rank2_i64_matmul`'s `wrapping_add`/`wrapping_mul`, so it is
-    // bit-identical (no overflow on realistic data). Mirrors the Real path above.
-    if let BatchDotOutputKind::Integral = output_kind {
-        let dims = match (lhs.rank(), rhs.rank()) {
-            (2, 2) if rhs.shape.dims[1] == lhs.shape.dims[1] => Some((
-                1usize,
-                lhs.shape.dims[1] as usize,
-                1usize,
-                vec![batch as u32],
-            )),
-            (3, 2) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                Some((rows, k, 1usize, vec![batch as u32, rows as u32]))
-            }
-            (2, 3) if rhs.shape.dims[1] == lhs.shape.dims[1] => {
-                let k = lhs.shape.dims[1] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((1usize, k, cols, vec![batch as u32, cols as u32]))
-            }
-            (3, 3) if rhs.shape.dims[1] == lhs.shape.dims[2] => {
-                let rows = lhs.shape.dims[1] as usize;
-                let k = lhs.shape.dims[2] as usize;
-                let cols = rhs.shape.dims[2] as usize;
-                Some((rows, k, cols, vec![batch as u32, rows as u32, cols as u32]))
-            }
-            _ => None,
-        };
-        let Some((m, k, n, out_dims)) = dims else {
-            return Ok(None);
-        };
-        let to_i64 = |t: &TensorValue| -> Result<Vec<i64>, BatchError> {
-            if let Some(s) = t.elements.as_i64_slice() {
-                Ok(s.to_vec())
-            } else {
-                t.elements
-                    .iter()
-                    .map(|l| l.as_i64())
-                    .collect::<Option<Vec<i64>>>()
-                    .ok_or_else(|| BatchError::EvalError("expected integral dot tensor".to_owned()))
-            }
-        };
-        let a = to_i64(lhs)?;
-        let b = to_i64(rhs)?;
-        let c = fj_lax::tensor_contraction::batched_rank2_i64_matmul(&a, batch, m, k, &b, n);
-        let elements: Vec<Literal> = c.into_iter().map(Literal::I64).collect();
-        let out = TensorValue::new(DType::I64, Shape { dims: out_dims }, elements)
-            .map_err(|e| BatchError::TensorError(e.to_string()))?;
-        return Ok(Some(BatchTracer::batched(Value::Tensor(out), 0)));
-    }
-
-    let output = match (lhs.rank(), rhs.rank()) {
-        (2, 2) => {
-            let k = lhs.shape.dims[1] as usize;
-            if rhs.shape.dims[1] as usize != k {
-                return Ok(None);
-            }
-            let mut elements = Vec::with_capacity(batch);
-            for batch_idx in 0..batch {
-                elements.push(batch_dot_accumulate(output_kind, k, |kk| {
-                    (
-                        lhs.elements[batch_idx * k + kk],
-                        rhs.elements[batch_idx * k + kk],
-                    )
-                })?);
-            }
-            TensorValue::new(output_kind.dtype(), Shape::vector(batch as u32), elements)
-        }
-        (3, 2) => {
-            let rows = lhs.shape.dims[1] as usize;
-            let k = lhs.shape.dims[2] as usize;
-            if rhs.shape.dims[1] as usize != k {
-                return Ok(None);
-            }
-            let mut elements = Vec::with_capacity(batch * rows);
-            for batch_idx in 0..batch {
-                for row in 0..rows {
-                    elements.push(batch_dot_accumulate(output_kind, k, |kk| {
-                        let lhs_idx = (batch_idx * rows + row) * k + kk;
-                        let rhs_idx = batch_idx * k + kk;
-                        (lhs.elements[lhs_idx], rhs.elements[rhs_idx])
-                    })?);
-                }
-            }
-            TensorValue::new(
-                output_kind.dtype(),
-                Shape {
-                    dims: vec![batch as u32, rows as u32],
-                },
-                elements,
-            )
-        }
-        (2, 3) => {
-            let k = lhs.shape.dims[1] as usize;
-            let cols = rhs.shape.dims[2] as usize;
-            if rhs.shape.dims[1] as usize != k {
-                return Ok(None);
-            }
-            let mut elements = Vec::with_capacity(batch * cols);
-            for batch_idx in 0..batch {
-                for col in 0..cols {
-                    elements.push(batch_dot_accumulate(output_kind, k, |kk| {
-                        let lhs_idx = batch_idx * k + kk;
-                        let rhs_idx = (batch_idx * k + kk) * cols + col;
-                        (lhs.elements[lhs_idx], rhs.elements[rhs_idx])
-                    })?);
-                }
-            }
-            TensorValue::new(
-                output_kind.dtype(),
-                Shape {
-                    dims: vec![batch as u32, cols as u32],
-                },
-                elements,
-            )
-        }
-        (3, 3) => {
-            let rows = lhs.shape.dims[1] as usize;
-            let k = lhs.shape.dims[2] as usize;
-            let cols = rhs.shape.dims[2] as usize;
-            if rhs.shape.dims[1] as usize != k {
-                return Ok(None);
-            }
-            let mut elements = Vec::with_capacity(batch * rows * cols);
-            for batch_idx in 0..batch {
-                for row in 0..rows {
-                    for col in 0..cols {
-                        elements.push(batch_dot_accumulate(output_kind, k, |kk| {
-                            let lhs_idx = (batch_idx * rows + row) * k + kk;
-                            let rhs_idx = (batch_idx * k + kk) * cols + col;
-                            (lhs.elements[lhs_idx], rhs.elements[rhs_idx])
-                        })?);
-                    }
-                }
-            }
-            TensorValue::new(
-                output_kind.dtype(),
-                Shape {
-                    dims: vec![batch as u32, rows as u32, cols as u32],
-                },
-                elements,
-            )
-        }
-        _ => return Ok(None),
-    }
-    .map_err(|e| BatchError::TensorError(e.to_string()))?;
-
-    Ok(Some(BatchTracer::batched(Value::Tensor(output), 0)))
-}
-
-fn batch_dot_output_kind(lhs: &TensorValue, rhs: &TensorValue) -> Option<BatchDotOutputKind> {
-    if matches!(lhs.dtype, DType::Complex64 | DType::Complex128)
-        || matches!(rhs.dtype, DType::Complex64 | DType::Complex128)
-    {
-        return None;
-    }
-    if lhs.elements.iter().all(|literal| literal.is_integral())
-        && rhs.elements.iter().all(|literal| literal.is_integral())
-    {
-        Some(BatchDotOutputKind::Integral)
-    } else {
-        // Match JAX promotion semantics so an F32 batched dot stays F32,
-        // BF16/F16 stay narrow, mixed half + F32 promotes to F32, etc.
-        let promoted = promote_dtype_public(lhs.dtype, rhs.dtype);
-        let real_dtype = match promoted {
-            DType::BF16 | DType::F16 | DType::F32 | DType::F64 => promoted,
-            _ => DType::F64,
-        };
-        Some(BatchDotOutputKind::Real(real_dtype))
-    }
-}
-
-fn batch_dot_accumulate(
-    output_kind: BatchDotOutputKind,
-    len: usize,
-    mut pair_at: impl FnMut(usize) -> (Literal, Literal),
-) -> Result<Literal, BatchError> {
-    match output_kind {
-        BatchDotOutputKind::Integral => {
-            let mut sum = 0_i64;
-            for index in 0..len {
-                let (left, right) = pair_at(index);
-                let left = left.as_i64().ok_or_else(|| {
-                    BatchError::EvalError("integral dot expected i64 elements".to_owned())
-                })?;
-                let right = right.as_i64().ok_or_else(|| {
-                    BatchError::EvalError("integral dot expected i64 elements".to_owned())
-                })?;
-                sum += left * right;
-            }
-            Ok(Literal::I64(sum))
-        }
-        BatchDotOutputKind::Real(dtype) => {
-            let mut sum = 0.0_f64;
-            for index in 0..len {
-                let (left, right) = pair_at(index);
-                let left = left.as_f64().ok_or_else(|| {
-                    BatchError::EvalError("expected numeric lhs tensor".to_owned())
-                })?;
-                let right = right.as_f64().ok_or_else(|| {
-                    BatchError::EvalError("expected numeric rhs tensor".to_owned())
-                })?;
-                sum += left * right;
-            }
-            Ok(real_literal_from_f64_dtype(dtype, sum))
-        }
-    }
-}
-
-fn dot_lhs_single_batch_can_eval_direct(lhs_value: &Value, rhs_value: &Value) -> bool {
-    match (lhs_value, rhs_value) {
-        (_, Value::Scalar(_)) => true,
-        (Value::Tensor(lhs), Value::Tensor(rhs)) if lhs.rank() >= 2 && rhs.rank() >= 1 => {
-            let lhs_contract = lhs.shape.dims[lhs.rank() - 1];
-            let rhs_contract = if rhs.rank() == 1 {
-                rhs.shape.dims[0]
-            } else {
-                rhs.shape.dims[rhs.rank() - 2]
-            };
-            lhs_contract == rhs_contract
-        }
-        _ => false,
-    }
-}
-
-fn dot_rhs_single_batch_can_eval_direct(lhs_value: &Value, rhs_value: &Value) -> bool {
-    match (lhs_value, rhs_value) {
-        (Value::Scalar(_), _) => true,
-        (Value::Tensor(lhs), Value::Tensor(rhs)) if lhs.rank() >= 1 && rhs.rank() >= 3 => {
-            lhs.shape.dims[lhs.rank() - 1] == rhs.shape.dims[rhs.rank() - 2]
-        }
-        _ => false,
     }
 }
 
@@ -8176,10 +7547,15 @@ mod tests {
             )
             .unwrap(),
         );
-        // Fast path under test.
-        let fast = batch_paired_numeric_dot(&a_t, &b_t)
-            .unwrap()
-            .expect("complex batched-dot fast path should fire");
+        let fast = apply_batch_rule(
+            Primitive::Dot,
+            &[
+                BatchTracer::batched(a_t.clone(), 0),
+                BatchTracer::batched(b_t.clone(), 0),
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let fast_t = fast.value.as_tensor().unwrap();
         // Per-slice reference: eval_primitive(Dot) per batch slice, then stack.
         let a_tensor = a_t.as_tensor().unwrap();
@@ -9091,6 +8467,110 @@ mod tests {
     }
 
     #[test]
+    fn batch_dot_general_validates_logical_axes_and_preserves_output_order() {
+        let operand = |shape: &[u32], axis: Option<usize>| {
+            let mut dims = shape.to_vec();
+            if let Some(pos) = axis {
+                dims.insert(pos, 3);
+            }
+            let len = dims.iter().map(|&d| d as usize).product::<usize>();
+            let data: Vec<_> = (0..len).map(|i| (i % 17) as f64 - 8.0).collect();
+            BatchTracer {
+                value: make_f64_tensor(&dims, &data),
+                batch_dim: axis,
+            }
+        };
+        let params = BTreeMap::from([
+            ("lhs_batch_dims".to_owned(), "[0]".to_owned()),
+            ("rhs_batch_dims".to_owned(), "[0]".to_owned()),
+            ("lhs_contracting_dims".to_owned(), "[2]".to_owned()),
+            ("rhs_contracting_dims".to_owned(), "[1]".to_owned()),
+        ]);
+        for (l, r) in [(Some(3), Some(2)), (Some(3), None), (None, Some(3))] {
+            let args = [operand(&[2, 3, 4], l), operand(&[2, 4, 5], r)];
+            let actual = apply_batch_rule(Primitive::DotGeneral, &args, &params).unwrap();
+            let expected =
+                batch_passthrough_leading(Primitive::DotGeneral, &args, &params).unwrap();
+            assert_eq!(actual.batch_dim, expected.batch_dim);
+            assert_eq!(actual.value, expected.value);
+            for malformed in ["2,broken", "2,", "99"] {
+                let mut bad = params.clone();
+                bad.insert("lhs_contracting_dims".to_owned(), malformed.to_owned());
+                assert!(apply_batch_rule(Primitive::DotGeneral, &args, &bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn batch_dot_preserves_unsigned_boolean_and_empty_result_types() {
+        let tensor = |dtype, dims: &[u32], elements: Vec<Literal>| {
+            Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape {
+                        dims: dims.to_vec(),
+                    },
+                    elements,
+                )
+                .unwrap(),
+            )
+        };
+        let check = |a, b, want| {
+            let args = [BatchTracer::batched(a, 0), BatchTracer::batched(b, 0)];
+            let actual = apply_batch_rule(Primitive::Dot, &args, &BTreeMap::new()).unwrap();
+            assert_eq!(actual.batch_dim, Some(0));
+            assert_eq!(actual.value, want);
+        };
+        let u64s = |dims: &[u32], data: &[u64]| {
+            tensor(
+                DType::U64,
+                dims,
+                data.iter().copied().map(Literal::U64).collect(),
+            )
+        };
+        check(
+            u64s(&[2, 2], &[u64::MAX, 1, 2, 3]),
+            u64s(&[2, 2], &[2, 1, 4, 1]),
+            u64s(&[2], &[u64::MAX, 11]),
+        );
+        let bools = |dims: &[u32], data: &[bool]| {
+            tensor(
+                DType::Bool,
+                dims,
+                data.iter().copied().map(Literal::Bool).collect(),
+            )
+        };
+        check(
+            bools(&[2, 2], &[true, true, true, false]),
+            bools(&[2, 2], &[true, true, false, true]),
+            bools(&[2], &[true, false]),
+        );
+        check(
+            tensor(DType::F32, &[2, 0], vec![]),
+            tensor(DType::F32, &[2, 0], vec![]),
+            tensor(DType::F32, &[2], vec![Literal::from_f32(0.0); 2]),
+        );
+        check(
+            tensor(
+                DType::F32,
+                &[2],
+                vec![Literal::from_f32(-0.0), Literal::from_f32(2.0)],
+            ),
+            tensor(DType::F32, &[2, 2], vec![Literal::from_f32(1.0); 4]),
+            tensor(
+                DType::F32,
+                &[2, 2],
+                [-0.0, -0.0, 2.0, 2.0].map(Literal::from_f32).to_vec(),
+            ),
+        );
+        check(
+            bools(&[2], &[true, false]),
+            u64s(&[2, 2], &[u64::MAX, 4, 2, 1]),
+            u64s(&[2, 2], &[u64::MAX, 4, 0, 0]),
+        );
+    }
+
+    #[test]
     fn test_batch_dot_general_single_operand_matches_per_slice() {
         // The single-operand-batched dot_general routing (vmap axis -> a free dim)
         // must be bit-for-bit identical to the per-slice passthrough it replaces,
@@ -9177,14 +8657,16 @@ mod tests {
             let a = BatchTracer::batched(make_f64_tensor(&dims, &a_data), 0);
             let b = BatchTracer::batched(make_f64_tensor(&dims, &b_data), 0);
             let reps = 40;
-            let _ = batch_dot_general(&[a.clone(), b.clone()], &params).unwrap();
+            let _ =
+                batch_contraction(Primitive::DotGeneral, &[a.clone(), b.clone()], &params).unwrap();
             let _ =
                 batch_passthrough_leading(Primitive::DotGeneral, &[a.clone(), b.clone()], &params)
                     .unwrap();
             let mut new_min = f64::MAX;
             for _ in 0..reps {
                 let t = Instant::now();
-                let _ = batch_dot_general(&[a.clone(), b.clone()], &params).unwrap();
+                let _ = batch_contraction(Primitive::DotGeneral, &[a.clone(), b.clone()], &params)
+                    .unwrap();
                 new_min = new_min.min(t.elapsed().as_secs_f64());
             }
             let mut old_min = f64::MAX;
@@ -9218,11 +8700,14 @@ mod tests {
             let w_t = BatchTracer::unbatched(w);
             let x_t = BatchTracer::batched(make_f64_tensor(&[batch as u32, k as u32], &x_data), 0);
             let reps = 40;
-            let _ = batch_dot_general(&[w_t.clone(), x_t.clone()], &params).unwrap();
+            let _ = batch_contraction(Primitive::DotGeneral, &[w_t.clone(), x_t.clone()], &params)
+                .unwrap();
             let mut new_min = f64::MAX;
             for _ in 0..reps {
                 let t = Instant::now();
-                let _ = batch_dot_general(&[w_t.clone(), x_t.clone()], &params).unwrap();
+                let _ =
+                    batch_contraction(Primitive::DotGeneral, &[w_t.clone(), x_t.clone()], &params)
+                        .unwrap();
                 new_min = new_min.min(t.elapsed().as_secs_f64());
             }
             let mut old_min = f64::MAX;
