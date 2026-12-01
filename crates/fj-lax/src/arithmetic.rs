@@ -15403,7 +15403,13 @@ fn dot_output_value(
     elements: Vec<Literal>,
 ) -> Result<Value, EvalError> {
     if shape_dims.is_empty() {
-        Ok(Value::Scalar(elements[0]))
+        // I32 tensor elements use I64 storage. Restore the scalar dtype and
+        // its wrapping semantics when removing the last tensor dimension.
+        let literal = match (dtype, elements[0]) {
+            (DType::I32, Literal::I64(value)) => Literal::I32(value as i32),
+            (_, value) => value,
+        };
+        Ok(Value::Scalar(literal))
     } else {
         Ok(Value::Tensor(TensorValue::new(
             dtype,
@@ -16999,35 +17005,21 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
     }
 
     let inputs = promote_bool_dot_inputs(inputs)?;
-    match (&inputs[0], &inputs[1]) {
-        (Value::Scalar(_), _) | (_, Value::Scalar(_))
-            if inputs[0].dtype() == DType::Bool && inputs[1].dtype() == DType::Bool =>
-        {
-            crate::eval_bitwise_binary(Primitive::BitwiseAnd, &inputs)
-        }
-        (Value::Scalar(lhs), Value::Scalar(rhs)) if lhs.is_complex() || rhs.is_complex() => {
-            let output_kind = DotOutputKind::Complex(complex_binary_output_dtype(
-                literal_dtype(*lhs),
-                literal_dtype(*rhs),
-            ));
-            Ok(Value::Scalar(dot_accumulate(
-                primitive,
-                output_kind,
-                1,
-                |_| (*lhs, *rhs),
-            )?))
-        }
-        (Value::Scalar(lhs), Value::Scalar(rhs)) => Ok(Value::Scalar(binary_literal_op(
-            *lhs,
-            *rhs,
-            primitive,
-            &|a, b| a * b,
-            &|a, b| a * b,
-        )?)),
-        (Value::Scalar(_), Value::Tensor(_)) | (Value::Tensor(_), Value::Scalar(_)) => {
-            eval_binary_elementwise(Primitive::Mul, &inputs, |a, b| a * b, |a, b| a * b)
-        }
-        (Value::Tensor(lhs), Value::Tensor(rhs)) => eval_tensor_dot(primitive, lhs, rhs),
+    if let (Value::Tensor(lhs), Value::Tensor(rhs)) = (&inputs[0], &inputs[1])
+        && lhs.rank() > 0 && rhs.rank() > 0
+    {
+        return eval_tensor_dot(primitive, lhs, rhs);
+    }
+    // Scalar dot is multiplication. Reuse the typed kernels for signed zero,
+    // complex components, and exact wrapping integer arithmetic.
+    let product = if inputs[0].dtype() == DType::Bool && inputs[1].dtype() == DType::Bool {
+        crate::eval_bitwise_binary(Primitive::BitwiseAnd, &inputs)?
+    } else {
+        crate::eval_primitive(Primitive::Mul, &inputs, &BTreeMap::new())?
+    };
+    match product {
+        Value::Tensor(t) if t.rank() == 0 => dot_output_value(t.dtype, Vec::new(), vec![t.elements[0]]),
+        other => Ok(other),
     }
 }
 
@@ -17044,6 +17036,20 @@ pub(crate) fn eval_dot_general(
         });
     }
 
+    if inputs
+        .iter()
+        .any(|value| value.as_tensor().is_none_or(|tensor| tensor.rank() == 0))
+    {
+        // With a scalar operand, valid dimension lists must all be empty:
+        // every output axis is free and the contraction scales the other input.
+        fj_core::DotGeneralDimensions::from_params(
+            &crate::value_shape(&inputs[0]),
+            &crate::value_shape(&inputs[1]),
+            params,
+        )
+        .map_err(|detail| EvalError::Unsupported { primitive, detail })?;
+        return eval_dot(inputs);
+    }
     let inputs = promote_bool_dot_inputs(inputs)?;
     let (lhs, rhs) = match (&inputs[0], &inputs[1]) {
         (Value::Tensor(l), Value::Tensor(r)) => (l, r),
@@ -30267,6 +30273,51 @@ mod tests {
             extract_f64_bits_vec(&result),
             reference_matmul_bits(&lhs, 3, 4, &rhs, 2)
         );
+    }
+
+    #[test]
+    fn scalar_dot_general_checks_axes_and_uses_typed_multiplication() {
+        let params = BTreeMap::new();
+        let big = (1_u64 << 60) + 3;
+        let scalar = Value::scalar_u64(big);
+        let two = Value::scalar_u64(2);
+        assert_eq!(
+            eval_dot_general(&[scalar.clone(), two], &params).unwrap(),
+            Value::scalar_u64(2 * big)
+        );
+        let vector = u64_dense_sh(&[2], &[1, 2]);
+        let expected = u64_dense_sh(&[2], &[big, 2 * big]);
+        let rank_zero = u64_dense_sh(&[], &[big]);
+        assert_eq!(
+            eval_dot_general(&[rank_zero.clone(), u64_dense_sh(&[], &[2])], &params).unwrap(),
+            Value::scalar_u64(2 * big)
+        );
+        for x in [scalar, rank_zero] {
+            for args in [[x.clone(), vector.clone()], [vector.clone(), x.clone()]] {
+                assert_eq!(eval_dot_general(&args, &params).unwrap(), expected);
+                assert_eq!(eval_dot(&args).unwrap(), expected);
+            }
+        }
+        let ints = |values: [i64; 2]| {
+            Value::Tensor(TensorValue::new(
+                DType::I32,
+                Shape { dims: vec![2] },
+                values.map(Literal::I64).to_vec(),
+            ).unwrap())
+        };
+        assert_eq!(
+            eval_dot(&[ints([i64::from(i32::MAX), 2]), ints([2, 1])]).unwrap(),
+            Value::scalar_i32(0)
+        );
+        let args = [Value::scalar_bool(true), bool_tensor(&[2], &[false, true])];
+        assert_eq!(eval_dot_general(&args, &params).unwrap(), args[1]);
+        for pair in [
+            ["lhs_batch_dims", "rhs_batch_dims"],
+            ["lhs_contracting_dims", "rhs_contracting_dims"],
+        ] {
+            let invalid = pair.map(|key| (key.to_owned(), "0".to_owned())).into();
+            assert!(eval_dot_general(&args, &invalid).is_err());
+        }
     }
 
     #[test]
