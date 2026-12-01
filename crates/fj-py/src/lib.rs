@@ -2141,8 +2141,137 @@ impl PyValue {
         100
     }
 
+    fn __add__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
+            a.binary_op(fj_core::Primitive::Add, b)
+        })
+    }
+
+    fn __radd__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Add, b)
+        })
+    }
+
+    fn __sub__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
+            a.binary_op(fj_core::Primitive::Sub, b)
+        })
+    }
+
+    fn __rsub__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Sub, b)
+        })
+    }
+
+    fn __mul__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
+            a.binary_op(fj_core::Primitive::Mul, b)
+        })
+    }
+
+    fn __rmul__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Mul, b)
+        })
+    }
+
+    fn __truediv__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
+            a.binary_op(fj_core::Primitive::Div, b)
+        })
+    }
+
+    fn __rtruediv__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Div, b)
+        })
+    }
+
+    fn __mod__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), slf.as_any(), rhs, |a, b| {
+            a.binary_op(fj_core::Primitive::Rem, b)
+        })
+    }
+
+    fn __rmod__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        dispatch_binary_op(slf.py(), lhs, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Rem, b)
+        })
+    }
+
+    fn __neg__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        dispatch_unary_op(slf.py(), slf.as_any(), |a| {
+            a.unary_op(fj_core::Primitive::Neg)
+        })
+    }
+
+    fn __pos__(&self) -> PyResult<Self> {
+        self.ensure_not_deleted()?;
+        Ok(self.clone())
+    }
+
+    fn __abs__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        dispatch_unary_op(slf.py(), slf.as_any(), |a| {
+            a.unary_op(fj_core::Primitive::Abs)
+        })
+    }
+
+    fn __pow__(
+        slf: &Bound<'_, Self>,
+        exponent: &Bound<'_, PyAny>,
+        modulo: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        if !modulo.is_none() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "three-argument pow() is not supported on Array",
+            ));
+        }
+        dispatch_binary_op(slf.py(), slf.as_any(), exponent, |a, b| {
+            a.binary_op(fj_core::Primitive::Pow, b)
+        })
+    }
+
+    fn __rpow__(
+        slf: &Bound<'_, Self>,
+        base: &Bound<'_, PyAny>,
+        modulo: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        if !modulo.is_none() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "three-argument pow() is not supported on Array",
+            ));
+        }
+        dispatch_binary_op(slf.py(), base, slf.as_any(), |a, b| {
+            a.binary_op(fj_core::Primitive::Pow, b)
+        })
+    }
+
+    fn __richcmp__(
+        slf: &Bound<'_, Self>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        let primitive = match op {
+            CompareOp::Eq => fj_core::Primitive::Eq,
+            CompareOp::Ne => fj_core::Primitive::Ne,
+            CompareOp::Lt => fj_core::Primitive::Lt,
+            CompareOp::Le => fj_core::Primitive::Le,
+            CompareOp::Gt => fj_core::Primitive::Gt,
+            CompareOp::Ge => fj_core::Primitive::Ge,
+        };
+        dispatch_binary_op(slf.py(), slf.as_any(), other, |a, b| {
+            a.binary_op(primitive, b)
+        })
+    }
+
     fn __matmul__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         py_linalg_matmul(slf.py(), slf.as_any(), rhs)
+    }
+
+    fn __rmatmul__(slf: &Bound<'_, Self>, lhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        py_linalg_matmul(slf.py(), lhs, slf.as_any())
     }
 
     fn matmul(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -7349,15 +7478,19 @@ fn dispatch_binary_op(
         let out = f(&tr_a, &tr_b.inner).map_err(trace_error_to_py_err)?;
         return Ok(Py::new(py, PyTracer::from_tracer(out))?.into_any());
     }
-    if let (Ok(val_a), Ok(val_b)) = (
-        a.extract::<PyRef<'_, PyValue>>(),
-        b.extract::<PyRef<'_, PyValue>>(),
-    ) {
-        val_a.ensure_not_deleted()?;
-        val_b.ensure_not_deleted()?;
-        let out = eval_traced_single(&[val_a.inner.clone(), val_b.inner.clone()], |inputs| {
-            f(&inputs[0], &inputs[1])
-        })?;
+    if let Some(dtype) = a
+        .extract::<PyRef<'_, PyValue>>()
+        .or_else(|_| b.extract::<PyRef<'_, PyValue>>())
+        .ok()
+        .map(|value| value.inner.dtype())
+    {
+        // Match tracer arithmetic: Python numbers are weak scalars, whereas
+        // arrays retain their explicitly declared dtype, including rank zero.
+        let values = [
+            py_constant_value(a, Some(dtype))?,
+            py_constant_value(b, Some(dtype))?,
+        ];
+        let out = eval_traced_single(&values, |inputs| f(&inputs[0], &inputs[1]))?;
         return Ok(Py::new(py, out)?.into_any());
     }
     Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
@@ -9633,6 +9766,82 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_eager_array_arithmetic_matches_tracing_and_preserves_captures() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            globals
+                .set_item(
+                    "f32",
+                    Py::new(py, PyValue::from_value(Value::scalar_f32(3.0))).unwrap(),
+                )
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.Array.vector_f64([2, 4])
+functions = [
+    lambda x: x + x,
+    lambda x: x + 0.5,
+    lambda x: 0.5 + x,
+    lambda x: x - 0.5,
+    lambda x: 0.5 - x,
+    lambda x: x * 2,
+    lambda x: 2 * x,
+    lambda x: x / 2,
+    lambda x: 8 / x,
+    lambda x: x % 3,
+    lambda x: 7 % x,
+    lambda x: x ** 2,
+    lambda x: 2 ** x,
+    lambda x: -x,
+    lambda x: +x,
+    lambda x: abs(-x),
+    lambda x: x == 2,
+    lambda x: x != 2,
+    lambda x: x < 3,
+    lambda x: x <= 2,
+    lambda x: x > 3,
+    lambda x: x >= 4,
+]
+for function in functions:
+    eager = function(x)
+    compiled = fj.jit(function)(x)
+    assert eager.tolist() == compiled.tolist(), function
+    assert eager.dtype == compiled.dtype
+assert (fj.Array.vector_i64([1, 2]) + 0.5).tolist() == [1.5, 2.5]
+assert (f32 + 0.5).dtype == 'F32' and (0.5 + f32).item() == 3.5
+assert (f32 + fj.Array.scalar_f64(0.5)).dtype == 'F64'
+assert (x + fj.Array.scalar_f64(1)).tolist() == [3, 5]
+
+# Concrete arrays must cooperate with a traced operand in either position.
+captured = fj.Array.vector_f64([2, 3])
+loss = lambda p: (captured * p + p * captured).sum()
+assert fj.jit(loss)(x).item() == 32
+assert fj.jit(fj.grad(loss))(x).tolist() == [4, 6]
+
+deleted = fj.Array.scalar_f64(1)
+deleted.delete()
+for operation in [lambda: deleted + 1, lambda: 1 + deleted, lambda: -deleted]:
+    try:
+        operation()
+    except RuntimeError as error:
+        assert 'deleted' in str(error)
+    else:
+        raise AssertionError('arithmetic accepted a deleted array')
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
