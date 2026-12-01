@@ -746,12 +746,12 @@ impl SimpleTraceContext {
         mut params: BTreeMap<String, String>,
         sub_jaxprs: Vec<Jaxpr>,
     ) -> Result<Vec<TracerId>, TraceError> {
-        for tracer_id in input_ids {
-            let _ = self.tracer_aval(*tracer_id)?;
-        }
-
         if self.frame_stack.is_empty() {
             return Err(TraceError::CompositionViolation);
+        }
+
+        for tracer_id in input_ids {
+            let _ = self.tracer_aval(*tracer_id)?;
         }
 
         if primitive == Primitive::Switch && !params.contains_key("num_branches") {
@@ -3204,14 +3204,14 @@ impl TraceContext for SimpleTraceContext {
         input_ids: &[TracerId],
         params: BTreeMap<String, String>,
     ) -> Result<Vec<TracerId>, TraceError> {
+        if self.frame_stack.is_empty() {
+            return Err(TraceError::CompositionViolation);
+        }
+
         let input_avals = input_ids
             .iter()
             .map(|tracer_id| self.tracer_aval(*tracer_id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
-
-        if self.frame_stack.is_empty() {
-            return Err(TraceError::CompositionViolation);
-        }
 
         let output_avals = Self::infer_primitive_output_avals(primitive, &input_avals, &params)?;
         let output_ids = output_avals

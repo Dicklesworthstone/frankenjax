@@ -5654,7 +5654,8 @@ fn _jit_cached(
                 trees,
             },
         )?;
-        cache.set_item(&key, entry.bind(py))?;
+        // OrderedDict maintains ordering nodes through its Python setter.
+        cache.call_method1("__setitem__", (&key, entry.bind(py)))?;
         if cache.len() > 128 {
             cache.call_method1("popitem", (false,))?;
         }
