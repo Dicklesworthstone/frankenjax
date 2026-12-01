@@ -15166,6 +15166,7 @@ fn dot_result_is_integral(lhs: &TensorValue, rhs: &TensorValue) -> bool {
 
 #[derive(Clone, Copy)]
 enum DotOutputKind {
+    Bool,
     Integral(DType),
     /// Real dot product; payload is the JAX-promoted real dtype to emit
     /// (BF16 / F16 / F32 / F64) so F32×F32 doesn't silently widen to F64
@@ -15177,6 +15178,7 @@ enum DotOutputKind {
 impl DotOutputKind {
     fn tensor_dtype(self) -> DType {
         match self {
+            Self::Bool => DType::Bool,
             Self::Integral(dtype) => dtype,
             Self::Real(dtype) => dtype,
             Self::Complex(dtype) => dtype,
@@ -15185,6 +15187,9 @@ impl DotOutputKind {
 }
 
 fn dot_output_kind(lhs: &TensorValue, rhs: &TensorValue) -> DotOutputKind {
+    if lhs.dtype == DType::Bool && rhs.dtype == DType::Bool {
+        return DotOutputKind::Bool;
+    }
     if matches!(lhs.dtype, DType::Complex64 | DType::Complex128)
         || matches!(rhs.dtype, DType::Complex64 | DType::Complex128)
     {
@@ -15235,6 +15240,22 @@ fn dot_accumulate(
     mut pair_at: impl FnMut(usize) -> (Literal, Literal),
 ) -> Result<Literal, EvalError> {
     match output_kind {
+        DotOutputKind::Bool => {
+            // Boolean dot reduces pairwise AND with OR (including false for
+            // an empty contraction), so the first true pair settles the sum.
+            for index in 0..len {
+                let (Literal::Bool(left), Literal::Bool(right)) = pair_at(index) else {
+                    return Err(EvalError::TypeMismatch {
+                        primitive,
+                        detail: "expected boolean dot operands",
+                    });
+                };
+                if left && right {
+                    return Ok(Literal::Bool(true));
+                }
+            }
+            Ok(Literal::Bool(false))
+        }
         DotOutputKind::Integral(dtype) => {
             if matches!(dtype, DType::U32 | DType::U64) {
                 let mut sum = 0_u64;
@@ -15307,6 +15328,9 @@ fn dot_accumulate_contiguous(
     rhs: &[Literal],
 ) -> Result<Literal, EvalError> {
     match output_kind {
+        DotOutputKind::Bool => dot_accumulate(primitive, output_kind, lhs.len(), |i| {
+            (lhs[i], rhs[i])
+        }),
         DotOutputKind::Integral(dtype) => {
             if matches!(dtype, DType::U32 | DType::U64) {
                 let mut sum = 0_u64;
@@ -16945,6 +16969,24 @@ fn eval_tensor_dot(
     dot_output_value(dtype, output_dims, elements)
 }
 
+/// For a mixed boolean/numeric dot, convert the mask to the numeric dtype
+/// once so every contraction kernel sees the same promoted operands.
+fn promote_bool_dot_inputs(inputs: &[Value]) -> Result<Cow<'_, [Value]>, EvalError> {
+    let lhs = inputs[0].dtype();
+    let rhs = inputs[1].dtype();
+    let (mask, target) = match (lhs, rhs) {
+        (DType::Bool, other) if other != DType::Bool => (0, other),
+        (other, DType::Bool) if other != DType::Bool => (1, other),
+        _ => return Ok(Cow::Borrowed(inputs)),
+    };
+    let params = BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]);
+    let converted =
+        crate::eval_convert_element_type(std::slice::from_ref(&inputs[mask]), &params)?;
+    let mut promoted = inputs.to_vec();
+    promoted[mask] = converted;
+    Ok(Cow::Owned(promoted))
+}
+
 /// Dot product: scalar multiply plus tensor dot contraction.
 pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
     let primitive = Primitive::Dot;
@@ -16956,7 +16998,13 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
         });
     }
 
+    let inputs = promote_bool_dot_inputs(inputs)?;
     match (&inputs[0], &inputs[1]) {
+        (Value::Scalar(_), _) | (_, Value::Scalar(_))
+            if inputs[0].dtype() == DType::Bool && inputs[1].dtype() == DType::Bool =>
+        {
+            crate::eval_bitwise_binary(Primitive::BitwiseAnd, &inputs)
+        }
         (Value::Scalar(lhs), Value::Scalar(rhs)) if lhs.is_complex() || rhs.is_complex() => {
             let output_kind = DotOutputKind::Complex(complex_binary_output_dtype(
                 literal_dtype(*lhs),
@@ -16977,7 +17025,7 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
             &|a, b| a * b,
         )?)),
         (Value::Scalar(_), Value::Tensor(_)) | (Value::Tensor(_), Value::Scalar(_)) => {
-            eval_binary_elementwise(Primitive::Mul, inputs, |a, b| a * b, |a, b| a * b)
+            eval_binary_elementwise(Primitive::Mul, &inputs, |a, b| a * b, |a, b| a * b)
         }
         (Value::Tensor(lhs), Value::Tensor(rhs)) => eval_tensor_dot(primitive, lhs, rhs),
     }
@@ -16996,6 +17044,7 @@ pub(crate) fn eval_dot_general(
         });
     }
 
+    let inputs = promote_bool_dot_inputs(inputs)?;
     let (lhs, rhs) = match (&inputs[0], &inputs[1]) {
         (Value::Tensor(l), Value::Tensor(r)) => (l, r),
         _ => {
@@ -17035,6 +17084,7 @@ pub(crate) fn eval_dot_general(
         })?;
     if lhs_contracting.iter().any(|&d| lhs.shape.dims[d] == 0) {
         let zero = match output_kind {
+            DotOutputKind::Bool => Literal::Bool(false),
             DotOutputKind::Real(dt) => real_literal_from_f64(dt, 0.0),
             DotOutputKind::Complex(dt) => match dt {
                 DType::Complex64 => Literal::from_complex64(0.0, 0.0),
@@ -35796,6 +35846,55 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn boolean_contractions_reduce_pairwise_and_with_or() {
+        let lhs = bool_tensor(&[2, 3], &[true, true, false, false, false, true]);
+        let rhs = bool_tensor(&[3, 2], &[true, false, true, false, false, true]);
+        let expected = bool_tensor(&[2, 2], &[true, false, false, true]);
+        let params = BTreeMap::from([
+            ("lhs_contracting_dims".into(), "1".into()),
+            ("rhs_contracting_dims".into(), "0".into()),
+        ]);
+        let inputs = [lhs, rhs];
+        assert_eq!(eval_dot(&inputs).unwrap(), expected);
+        assert_eq!(eval_dot_general(&inputs, &params).unwrap(), expected);
+
+        let empty = [bool_tensor(&[2, 0], &[]), bool_tensor(&[0, 3], &[])];
+        let zeros = bool_tensor(&[2, 3], &[false; 6]);
+        assert_eq!(eval_dot(&empty).unwrap(), zeros);
+        assert_eq!(eval_dot_general(&empty, &params).unwrap(), zeros);
+
+        let vector = bool_tensor(&[3], &[true, true, false]);
+        assert_eq!(
+            eval_dot(&[vector.clone(), vector.clone()]).unwrap(),
+            Value::scalar_bool(true)
+        );
+        assert_eq!(
+            eval_dot(&[Value::scalar_bool(false), vector]).unwrap(),
+            bool_tensor(&[3], &[false; 3])
+        );
+    }
+
+    #[test]
+    fn mixed_boolean_dot_promotes_to_the_numeric_operand() {
+        // Above the exact range of f64, an accidental real accumulation
+        // changes the integer result even if cast back to i64 afterwards.
+        let mask = bool_tensor(&[2], &[true, false]);
+        let selected = (1_i64 << 53) + 3;
+        let values = Value::vector_i64(&[selected, -12]).unwrap();
+        let params = BTreeMap::from([
+            ("lhs_contracting_dims".into(), "0".into()),
+            ("rhs_contracting_dims".into(), "0".into()),
+        ]);
+        for inputs in [[mask.clone(), values.clone()], [values, mask]] {
+            assert_eq!(eval_dot(&inputs).unwrap(), Value::scalar_i64(selected));
+            assert_eq!(
+                eval_dot_general(&inputs, &params).unwrap(),
+                Value::scalar_i64(selected)
+            );
+        }
     }
 
     #[test]
