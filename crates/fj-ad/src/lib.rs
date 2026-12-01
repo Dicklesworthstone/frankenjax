@@ -35195,7 +35195,7 @@ mod tests {
             .unwrap()
             .to_f64_vec()
             .unwrap();
-        for r in 0..n {
+        for (r, &input) in xv.iter().enumerate() {
             for c in 0..n {
                 let idx = r * n + c;
                 if r == c {
@@ -35204,7 +35204,7 @@ mod tests {
                         want[idx].to_bits(),
                         "diagonal {r} != per-basis reference"
                     );
-                    assert!((got[idx] + xv[r].sin()).abs() < 1e-14);
+                    assert!((got[idx] + input.sin()).abs() < 1e-14);
                 } else {
                     assert_eq!(got[idx], 0.0, "fast off-diagonal ({r},{c}) not zero");
                     assert_eq!(want[idx], 0.0, "ref off-diagonal ({r},{c}) not zero");

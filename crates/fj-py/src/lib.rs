@@ -3,8 +3,8 @@
 use pyo3::class::basic::CompareOp;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFrozenSet, PyInt, PyList, PySet, PySlice,
-    PySliceMethods, PyTuple,
+    PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyFrozenSet, PyInt, PyList, PySet,
+    PySlice, PySliceMethods, PyTuple,
 };
 use std::sync::Arc;
 
@@ -796,6 +796,83 @@ impl PyTracer {
         ))
     }
 
+    fn scalar_index(&self, index: &Self) -> PyResult<Self> {
+        let index_aval = index.inner.aval();
+        if index_aval.shape.rank() != 0
+            || !matches!(
+                index_aval.dtype,
+                DType::I32 | DType::I64 | DType::U32 | DType::U64
+            )
+        {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "traced indexing requires a scalar integer index; got dtype={:?}, shape={:?}",
+                index_aval.dtype, index_aval.shape.dims,
+            )));
+        }
+        let dims = &self.inner.aval().shape.dims;
+        let Some(&axis_size) = dims.first() else {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "Too many indices: array is 0-dimensional, but 1 was indexed",
+            ));
+        };
+        if axis_size == 0 {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "index is out of bounds for axis 0 with size 0",
+            ));
+        }
+
+        // JAX scalar indexing wraps negative indices once, then clips to the
+        // first/last row. Normalize in traced integer IR without reading an
+        // example value, so one captured program accepts changing indices.
+        let normalized = match index_aval.dtype {
+            DType::U32 | DType::U64 => {
+                let upper = if index_aval.dtype == DType::U32 {
+                    Literal::U32(axis_size - 1)
+                } else {
+                    Literal::U64(u64::from(axis_size - 1))
+                };
+                // Clamp before conversion: raw U64 indices may exceed I64.
+                index
+                    .inner
+                    .binary_op_with_literal(fj_core::Primitive::Min, upper)
+                    .and_then(|clipped| clipped.convert_element_type(DType::I64))
+            }
+            _ => {
+                let signed = index
+                    .inner
+                    .convert_element_type(DType::I64)
+                    .map_err(trace_error_to_py_err)?;
+                let zero = signed
+                    .bind_literal(Literal::I64(0))
+                    .map_err(trace_error_to_py_err)?;
+                let length = signed
+                    .bind_literal(Literal::I64(i64::from(axis_size)))
+                    .map_err(trace_error_to_py_err)?;
+                let upper = signed
+                    .bind_literal(Literal::I64(i64::from(axis_size - 1)))
+                    .map_err(trace_error_to_py_err)?;
+                let negative = signed
+                    .binary_op(fj_core::Primitive::Lt, &zero)
+                    .map_err(trace_error_to_py_err)?;
+                // Select evaluates both branches. Selecting the increment
+                // before adding avoids overflowing I64::MAX + axis_size.
+                let increment = negative
+                    .select(&length, &zero)
+                    .map_err(trace_error_to_py_err)?;
+                signed
+                    .binary_op(fj_core::Primitive::Add, &increment)
+                    .and_then(|wrapped| wrapped.clamp(&zero, &upper))
+            }
+        }
+        .map_err(trace_error_to_py_err)?;
+        let mut slice_sizes = dims.clone();
+        slice_sizes[0] = 1;
+        self.inner
+            .gather(&normalized, &slice_sizes)
+            .map(Self::from_tracer)
+            .map_err(trace_error_to_py_err)
+    }
+
     fn unary_primitive(&self, primitive: fj_core::Primitive) -> PyResult<Self> {
         self.inner
             .unary_op(primitive)
@@ -902,6 +979,9 @@ impl PyTracer {
     }
 
     fn __getitem__(&self, index: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(index) = index.extract::<PyRef<'_, Self>>() {
+            return self.scalar_index(&index);
+        }
         let operations = basic_index_operations(&self.inner.aval().shape.dims, index)?;
         let mut output = self.inner.clone();
         for operation in operations {
@@ -5077,13 +5157,21 @@ impl PythonCallArgs {
         for arg in positional {
             let start = leaves.len();
             trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
-                let value = leaf.extract::<PyRef<'_, PyValue>>().map_err(|_| {
-                    pyo3::exceptions::PyTypeError::new_err(
-                        "Python argument tree leaves must be FrankenJAX arrays (PyValue); supported containers are dict, list, tuple, and None",
-                    )
-                })?;
-                value.ensure_not_deleted()?;
-                leaves.push(value.clone());
+                let value = if let Ok(value) = leaf.extract::<PyRef<'_, PyValue>>() {
+                    value.ensure_not_deleted()?;
+                    value.clone()
+                } else if leaf.is_instance_of::<PyBool>()
+                    || leaf.is_instance_of::<PyInt>()
+                    || leaf.is_instance_of::<PyFloat>()
+                    || leaf.is_instance_of::<PyComplex>()
+                {
+                    PyValue::from_value(py_constant_value(leaf, None)?)
+                } else {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "Python argument tree leaves must be FrankenJAX arrays (PyValue) or Python bool/int/float/complex scalars; supported containers are dict, list, tuple, and None",
+                    ));
+                };
+                leaves.push(value);
                 Ok(())
             })?);
             leaf_ranges.push(start..leaves.len());
@@ -5318,7 +5406,7 @@ fn make_jaxpr(name: &str) -> PyResult<PyJaxpr> {
     Ok(PyJaxpr::from_jaxpr(build_program(spec)))
 }
 
-/// Capture a callable using positional argument trees with PyValue leaves.
+/// Capture a callable using argument trees with array or native scalar leaves.
 /// Dict keys are sorted; list/tuple structure, None and empty containers are
 /// retained on the PyJaxpr for validation and reconstruction when it is reused.
 #[pyfunction(name = "make_jaxpr", signature = (target, example_args=None))]
@@ -9089,7 +9177,144 @@ assert mapped.as_f64_list() == [3, 1, 7, 5, 11, 9, 15, 13, 19, 17, 23, 21]
     }
 
     #[test]
-    fn python_basic_indexing_rejects_invalid_and_dynamic_indices() {
+    fn python_runtime_scalar_indexing_reuses_jit_and_matches_jax_bounds() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            globals
+                .set_item(
+                    "u64_max",
+                    PyValue::from_value(Value::Scalar(Literal::U64(u64::MAX))),
+                )
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+# JAX 0.9.2 CPU: wrap a negative scalar index once, then clip both bounds.
+cases = [(-(1 << 63), 0), (-9, 0), (-3, 0), (-2, 1), (-1, 2),
+         (0, 0), (1, 1), (2, 2), (3, 2), (9, 2), ((1 << 63) - 1, 2)]
+for dtype in ['float32', 'float64', 'int64', 'complex64']:
+    x = fj.Array.vector_f64([2, 3, 5]).astype(dtype)
+    shifted = fj.Array.vector_f64([12, 13, 15]).astype(dtype)
+    calls = []
+    def read(a, i):
+        calls.append(True)
+        return a[i]
+    program = fj.make_jaxpr(read, [x, 1])
+    assert program.num_inputs == 2 and len(calls) == 1
+    for index, row in cases:
+        (actual,) = fj.jit(program, [x, index])
+        assert actual.shape == () and actual.dtype == x.dtype
+        assert actual.item() == [2, 3, 5][row], (index, actual.item())
+        assert fj.jit(program, [shifted, index])[0].item() == [12, 13, 15][row]
+    assert len(calls) == 1, 'runtime index values must not retrace or specialize the program'
+
+table = fj.Array.vector_f64([2, 3, 5, 7, 11, 13]).reshape(3, 2)
+for index_dtype, typed_cases in [
+    ('int32', [(-(1 << 31), 0), (-1, 2), (1, 1), ((1 << 31) - 1, 2)]),
+    ('int64', cases),
+    ('uint32', [(0, 0), (1, 1), (3, 2), ((1 << 32) - 1, 2)]),
+    ('uint64', [(0, 0), (1, 1), (3, 2), ((1 << 63) - 1, 2)]),
+]:
+    example = fj.Array.scalar_i64(0).astype(index_dtype)
+    program = fj.make_jaxpr(lambda a, i: a[i], [table, example])
+    for index, row in typed_cases:
+        runtime_index = fj.Array.scalar_i64(index).astype(index_dtype)
+        (actual,) = fj.jit(program, [table, runtime_index])
+        assert actual.shape == (2,) and actual.dtype == table.dtype
+        assert actual.tolist() == [[2, 3], [5, 7], [11, 13]][row]
+    if index_dtype == 'uint64':
+        assert fj.jit(program, [table, u64_max])[0].tolist() == [11, 13]
+
+# A rank-zero tensor index has the same semantics as a scalar Value.
+rank_zero_index = fj.Array.vector_i64([-1]).reshape(())
+assert fj.jit(lambda a, i: a[i], [table, rank_zero_index])[0].tolist() == [11, 13]
+bits = fj.Array.vector_i64([0, 1, 0]).astype('bool')
+selected = fj.jit(lambda a, i: a[i], [bits, -2])[0]
+assert selected.dtype == 'Bool' and selected.item() is True
+
+# Empty rows are valid when the indexed axis itself has destinations.
+empty_rows = fj.Array.vector_f64([]).reshape(3, 0)
+program = fj.make_jaxpr(lambda a, i: a[i], [empty_rows, 0])
+for index in [-(1 << 63), -1, 0, (1 << 63) - 1]:
+    selected = fj.jit(program, [empty_rows, index])[0]
+    assert selected.shape == (0,) and selected.dtype == empty_rows.dtype
+    assert selected.tolist() == []
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_runtime_scalar_indexing_composes_with_grad_jit_and_vmap() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def loss(a, i):
+    return a[i].square().sum()
+
+values = [2, 3, 5, 7, 11, 13]
+cases = [(-(1 << 63), 0), (-9, 0), (-1, 2), (0, 0), (1, 1), (9, 2),
+         ((1 << 63) - 1, 2)]
+for dtype in ['float32', 'float64']:
+    table = fj.Array.vector_f64(values).reshape(3, 2).astype(dtype)
+    program = fj.make_jaxpr(loss, [table, 0])
+    lowered = fj.grad_to_jaxpr(program, [table, fj.Array.scalar_i64(0)])
+    for index, row in cases:
+        expected = [2 * value if position // 2 == row else 0
+                    for position, value in enumerate(values)]
+        (gradient,) = fj.grad(program, [table, index], argnums=0)
+        assert gradient.dtype == table.dtype and gradient.shape == table.shape
+        assert gradient.as_f64_list() == expected, (index, gradient.as_f64_list())
+        compiled = fj.jit(lowered, [table, fj.Array.scalar_i64(index)])
+        assert compiled[0].dtype == table.dtype and compiled[0].shape == table.shape
+        assert compiled[0].as_f64_list() == expected
+
+    indices = fj.Array.vector_i64([-9, -1, 0, 1, 9])
+    selector = fj.make_jaxpr(lambda a, i: a[i], [table, 0])
+    (selected,) = fj.vmap(selector, [table, indices], in_axes=(None, 0))
+    assert selected.shape == (5, 2) and selected.dtype == table.dtype
+    assert selected.as_f64_list() == [2, 3, 11, 13, 2, 3, 5, 7, 11, 13]
+
+    # Batch an already-lowered derivative; this cannot silently fall back to
+    # evaluating an outer Grad transform separately for each example.
+    gradients = fj.vmap(lowered, [table, indices], in_axes=(None, 0))
+    expected = [2 * value if position // 2 == row else 0
+                for row in [0, 2, 0, 1, 2]
+                for position, value in enumerate(values)]
+    assert gradients[0].shape == (5, 3, 2) and gradients[0].dtype == table.dtype
+    assert gradients[0].as_f64_list() == expected
+
+    batch = fj.Array.vector_f64(values + [2 * value for value in values]).reshape(2, 3, 2).astype(dtype)
+    (selected,) = fj.vmap(selector, [batch, fj.Array.vector_i64([-1, -9])])
+    assert selected.shape == (2, 2) and selected.dtype == table.dtype
+    assert selected.as_f64_list() == [11, 13, 4, 6]
+    (selected,) = fj.vmap(selector, [batch, fj.Array.scalar_i64(-1)], in_axes=(0, None))
+    assert selected.as_f64_list() == [11, 13, 22, 26]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_basic_indexing_rejects_invalid_and_advanced_indices() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let module = PyModule::new(py, "frankenjax").unwrap();
@@ -9111,11 +9336,29 @@ for function in [lambda a: a[..., ...], lambda a: a[0, 0, 0],
         else:
             raise AssertionError('invalid indexing was accepted')
 try:
-    fj.jit(lambda a, i: a[i], [x, fj.Array.scalar_i64(1)])
+    fj.jit(lambda a, i: a[:, i], [x, fj.Array.scalar_i64(1)])
 except IndexError as error:
     assert 'dynamic_slice or gather' in str(error)
 else:
-    raise AssertionError('a traced index was specialized to an example value')
+    raise AssertionError('advanced traced indexing was accepted')
+for bad in [1.5, True, 1 + 0j, fj.Array.scalar_f64(1),
+            fj.Array.vector_i64([0]), fj.Array.vector_i64([0, 1]),
+            fj.Array.vector_i64([0]).reshape(1, 1)]:
+    try:
+        fj.jit(lambda a, i: a[i], [x, bad])
+    except IndexError as error:
+        assert 'scalar integer index' in str(error), str(error)
+    else:
+        raise AssertionError('a noninteger or nonscalar traced index was accepted')
+for array, message in [(fj.Array.scalar_f64(1), '0-dimensional'),
+                       (fj.Array.vector_f64([]), 'size 0'),
+                       (fj.Array.vector_f64([]).reshape(0, 3), 'size 0')]:
+    try:
+        fj.jit(lambda a, i: a[i], [array, 0])
+    except IndexError as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError('indexing an absent axis destination was accepted')
 assert fj.jit(lambda a: a[-1, -1], [x])[0].item() == 6
 "#
                 ),
@@ -9228,6 +9471,61 @@ float32 = {"weights": params["weights"].astype("float32"),
 (gradient32,) = fj.grad(loss, [float32, batch.astype("float32"), target.astype("float32")])
 assert gradient32["weights"].dtype == "F32" and gradient32["bias"][0].dtype == "F32"
 assert gradient32["weights"].shape == (2,)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_argument_trees_accept_native_scalar_leaves_without_rounding_integers() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+typed = fj.Array.scalar_f64(1.5).astype('float32')
+tree = {'native': (True, [(1 << 63) - 1, -(1 << 63), 2.5, -3 + 4j]),
+        'typed': typed, 'none': None, 'empty': []}
+program = fj.make_jaxpr(lambda p: p, [tree])
+result = fj.jit(program, [tree])
+assert isinstance(result['native'], tuple) and isinstance(result['native'][1], list)
+assert result['native'][0].dtype == 'Bool' and result['native'][0].item() is True
+expected = [('I64', (1 << 63) - 1), ('I64', -(1 << 63)),
+            ('F64', 2.5), ('Complex128', -3 + 4j)]
+for value, (dtype, number) in zip(result['native'][1], expected):
+    assert value.dtype == dtype and value.shape == () and value.item() == number
+assert result['typed'].dtype == 'F32' and result['typed'].item() == 1.5
+assert result['none'] is None and result['empty'] == []
+gradient = fj.grad(lambda p: p['weight'].square(), [{'weight': 2.5}])[0]
+assert gradient['weight'].dtype == 'F64' and gradient['weight'].item() == 5
+
+calls = []
+def should_not_trace(p):
+    calls.append(True)
+    return p['value']
+for value in [(1 << 63), -(1 << 63) - 1, 1 << 100]:
+    try:
+        fj.jit(should_not_trace, [{'value': value}])
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError('an out-of-range native integer was rounded or wrapped')
+for value in ['1', object()]:
+    try:
+        fj.make_jaxpr(should_not_trace, [{'value': value}])
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('an unsupported argument-tree leaf was accepted')
+assert calls == [], 'invalid scalar leaves must be rejected before tracing'
 "#
                 ),
                 Some(&globals),
