@@ -7452,10 +7452,23 @@ pub fn batch_jaxpr_with_avals(
     out_axes: &[Option<usize>],
     axis_size: usize,
 ) -> Result<Jaxpr, BatchError> {
+    batch_jaxpr_with_avals_internal(jaxpr, input_avals, in_axes, Some(out_axes), axis_size)
+        .map(|(program, _)| program)
+}
+
+/// With no output specification, retain each result's natural mapped status.
+/// Conditional branches use this to join layouts independently for every output.
+fn batch_jaxpr_with_avals_internal(
+    jaxpr: &Jaxpr,
+    input_avals: &[fj_core::AbstractValue],
+    in_axes: &[Option<usize>],
+    out_axes: Option<&[Option<usize>]>,
+    axis_size: usize,
+) -> Result<(Jaxpr, Vec<bool>), BatchError> {
     if !jaxpr.constvars.is_empty()
         || jaxpr.invars.len() != input_avals.len()
         || in_axes.len() != input_avals.len()
-        || out_axes.len() != jaxpr.outvars.len()
+        || out_axes.is_some_and(|axes| axes.len() != jaxpr.outvars.len())
     {
         return Err(symbolic_batch_error(
             "input/output axes must match a self-contained Jaxpr's bindings",
@@ -7561,8 +7574,20 @@ pub fn batch_jaxpr_with_avals(
         }
     }
 
+    let mapped_outputs = jaxpr
+        .outvars
+        .iter()
+        .map(|var| {
+            env.get(var).map(|value| value.mapped).ok_or_else(|| {
+                symbolic_batch_error(format!("unbound output variable v{}", var.0))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let output_axes = out_axes.map(<[_]>::to_vec).unwrap_or_else(|| {
+        mapped_outputs.iter().map(|&mapped| mapped.then_some(0)).collect()
+    });
     let mut outputs = Vec::with_capacity(jaxpr.outvars.len());
-    for (index, (var, axis)) in jaxpr.outvars.iter().zip(out_axes).enumerate() {
+    for (index, (var, axis)) in jaxpr.outvars.iter().zip(&output_axes).enumerate() {
         let value = env
             .get(var)
             .ok_or_else(|| symbolic_batch_error(format!("unbound output variable v{}", var.0)))?;
@@ -7652,7 +7677,7 @@ pub fn batch_jaxpr_with_avals(
         })
         .collect();
     fj_trace::infer_jaxpr_var_avals(&result, &physical_inputs).map_err(symbolic_batch_error)?;
-    Ok(result)
+    Ok((result, mapped_outputs))
 }
 
 fn symbolic_batch_error(detail: impl std::fmt::Display) -> BatchError {
@@ -7969,6 +7994,281 @@ impl SymbolicBatchBuilder {
         Ok(vec![self.transpose(&value, &permutation)?])
     }
 
+    fn inline_program(
+        &mut self,
+        program: &Jaxpr,
+        inputs: &[SymbolicBatchValue],
+        mapped_outputs: &[bool],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        if !program.constvars.is_empty()
+            || program.invars.len() != inputs.len()
+            || program.outvars.len() != mapped_outputs.len()
+        {
+            return Err(symbolic_batch_error("branch inline binding arity mismatch"));
+        }
+        let mut bindings: BTreeMap<_, _> = program
+            .invars
+            .iter()
+            .copied()
+            .zip(inputs.iter().cloned())
+            .collect();
+        for equation in &program.equations {
+            let arguments = equation
+                .inputs
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Var(var) => bindings.get(var).cloned().ok_or_else(|| {
+                        symbolic_batch_error(format!("branch references unbound v{}", var.0))
+                    }),
+                    Atom::Lit(literal) => Ok(SymbolicBatchValue::literal(*literal)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // This program is already batched. Copy its equations using their
+            // physical types, retaining independent nested subprogram scopes.
+            let results = self.emit_equation(equation, &arguments, false)?;
+            bindings.extend(equation.outputs.iter().copied().zip(results));
+        }
+        program
+            .outvars
+            .iter()
+            .zip(mapped_outputs)
+            .map(|(var, &mapped)| {
+                let mut result = bindings.get(var).cloned().ok_or_else(|| {
+                    symbolic_batch_error(format!("branch output v{} is unbound", var.0))
+                })?;
+                result.mapped = mapped;
+                Ok(result)
+            })
+            .collect()
+    }
+
+    fn mapped_branch_predicates(
+        &mut self,
+        primitive: Primitive,
+        selector: &SymbolicBatchValue,
+        branch_count: usize,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        if primitive == Primitive::Cond {
+            let predicate = if selector.aval.dtype == DType::Bool {
+                selector.clone()
+            } else {
+                self.emit_one(
+                    Primitive::Ne,
+                    &[
+                        selector.clone(),
+                        SymbolicBatchValue::literal(symbolic_batch_zero(selector.aval.dtype)),
+                    ],
+                    BTreeMap::new(),
+                    true,
+                )?
+            };
+            let inverse = self.emit_one(
+                Primitive::BitwiseNot,
+                std::slice::from_ref(&predicate),
+                BTreeMap::new(),
+                true,
+            )?;
+            return Ok(vec![predicate, inverse]);
+        }
+        if !matches!(
+            selector.aval.dtype,
+            DType::Bool | DType::I32 | DType::I64 | DType::U32 | DType::U64
+        ) {
+            return Err(symbolic_batch_error("switch requires an integer selector"));
+        }
+        (0..branch_count)
+            .map(|index| {
+                if branch_count == 1 {
+                    return self.broadcast(
+                        &SymbolicBatchValue::literal(Literal::Bool(true)),
+                        &[self.axis_size],
+                        &[],
+                        true,
+                    );
+                }
+                let Some(literal) = symbolic_batch_index(selector.aval.dtype, index) else {
+                    // For example, a Bool selector cannot select branch 2. Keeping
+                    // the predicate false avoids narrowing a large branch index.
+                    return self.broadcast(
+                        &SymbolicBatchValue::literal(Literal::Bool(false)),
+                        &[self.axis_size],
+                        &[],
+                        true,
+                    );
+                };
+                let comparison = if index == 0 {
+                    Primitive::Le
+                } else if index + 1 == branch_count {
+                    Primitive::Ge
+                } else {
+                    Primitive::Eq
+                };
+                self.emit_one(
+                    comparison,
+                    &[selector.clone(), SymbolicBatchValue::literal(literal)],
+                    BTreeMap::new(),
+                    true,
+                )
+            })
+            .collect()
+    }
+
+    fn conditional(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        outputs: &[fj_trace::ShapedArray],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let Some((selector, bindings)) = inputs.split_first() else {
+            return Err(symbolic_batch_error("conditional requires a selector"));
+        };
+        let branch_count = equation.sub_jaxprs.len();
+        if branch_count == 0 || (equation.primitive == Primitive::Cond && branch_count != 2) {
+            return Err(symbolic_batch_error("conditional branch count is invalid"));
+        }
+        if equation.primitive == Primitive::Switch
+            && let Some(raw) = equation.params.get("num_branches")
+        {
+            let declared = raw.trim().parse::<usize>().map_err(symbolic_batch_error)?;
+            if declared != branch_count {
+                return Err(symbolic_batch_error(
+                    "switch num_branches does not match its programs",
+                ));
+            }
+        }
+        if matches!(selector.aval.dtype, DType::Complex64 | DType::Complex128) {
+            return Err(symbolic_batch_error("conditional selector cannot be complex"));
+        }
+        let programs: Vec<_> = equation
+            .sub_jaxprs
+            .iter()
+            .map(|branch| {
+                let mut program = Jaxpr::new(
+                    branch.constvars.iter().chain(&branch.invars).copied().collect(),
+                    Vec::new(),
+                    branch.outvars.clone(),
+                    branch.equations.clone(),
+                );
+                program.effects = branch.effects.clone();
+                program
+            })
+            .collect();
+        if !selector.mapped {
+            let input_avals = symbolic_batch_abstract_values(bindings);
+            let axes: Vec<_> = bindings
+                .iter()
+                .map(|value| value.mapped.then_some(0))
+                .collect();
+            let mut branches = Vec::with_capacity(branch_count);
+            let mut joined = vec![false; outputs.len()];
+            for program in &programs {
+                let (batched, flags) = batch_jaxpr_with_avals_internal(
+                    program,
+                    &input_avals,
+                    &axes,
+                    None,
+                    self.axis_size as usize,
+                )?;
+                for (join, &flag) in joined.iter_mut().zip(&flags) {
+                    *join |= flag;
+                }
+                branches.push((batched, flags));
+            }
+            let mut adjusted = equation.clone();
+            adjusted.sub_jaxprs = branches
+                .into_iter()
+                .map(|(program, flags)| {
+                    // The program is already vectorized. Treat its physical inputs
+                    // as shared and add a batch axis only to outputs whose sibling
+                    // branches require one; keep genuinely shared outputs shared.
+                    let out_axes: Vec<_> = joined
+                        .iter()
+                        .zip(flags)
+                        .map(|(&needed, present)| (needed && !present).then_some(0))
+                        .collect();
+                    batch_jaxpr_with_avals(
+                        &program,
+                        &input_avals,
+                        &vec![None; bindings.len()],
+                        &out_axes,
+                        self.axis_size as usize,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut results = self.emit_equation(&adjusted, inputs, false)?;
+            for (result, mapped) in results.iter_mut().zip(joined) {
+                result.mapped = mapped;
+            }
+            return Ok(results);
+        }
+
+        let predicates =
+            self.mapped_branch_predicates(equation.primitive, selector, branch_count)?;
+        let mut branch_results = Vec::with_capacity(branch_count);
+        for (program, predicate) in programs.iter().zip(&predicates) {
+            let mut masked = Vec::with_capacity(bindings.len());
+            for value in bindings {
+                let logical = fj_trace::ShapedArray {
+                    dtype: value.aval.dtype,
+                    shape: value.logical_shape()?,
+                };
+                let mut shape = logical.shape.dims.clone();
+                shape.insert(0, self.axis_size);
+                let dimensions: Vec<_> = if value.mapped {
+                    (0..shape.len()).collect()
+                } else {
+                    (1..shape.len()).collect()
+                };
+                let value = self.broadcast(value, &shape, &dimensions, true)?;
+                let stopped = self.emit_one(
+                    Primitive::StopGradient,
+                    std::slice::from_ref(&value),
+                    BTreeMap::new(),
+                    true,
+                )?;
+                // Select on branch inputs as well as results. Its pullback
+                // discards inactive NaN cotangents before shared captures are
+                // reduced, e.g. sqrt(x) versus sqrt(-x) on mixed-sign lanes.
+                let select = symbolic_batch_select_template();
+                let input = self
+                    .pointwise(&select, &[predicate.clone(), value, stopped], &logical)?
+                    .pop()
+                    .ok_or_else(|| symbolic_batch_error("branch input mask is missing"))?;
+                masked.push(input);
+            }
+            let batched = batch_jaxpr_with_avals(
+                program,
+                &symbolic_batch_abstract_values(&masked),
+                &vec![Some(0); masked.len()],
+                &vec![Some(0); outputs.len()],
+                self.axis_size as usize,
+            )?;
+            branch_results.push(self.inline_program(
+                &batched,
+                &masked,
+                &vec![true; outputs.len()],
+            )?);
+        }
+        let mut selected = branch_results
+            .last()
+            .cloned()
+            .ok_or_else(|| symbolic_batch_error("conditional has no branch results"))?;
+        let select = symbolic_batch_select_template();
+        for (branch, predicate) in branch_results.iter().zip(&predicates).rev().skip(1) {
+            for ((result, candidate), output) in selected.iter_mut().zip(branch).zip(outputs) {
+                *result = self
+                    .pointwise(
+                        &select,
+                        &[predicate.clone(), candidate.clone(), result.clone()],
+                        output,
+                    )?
+                    .pop()
+                    .ok_or_else(|| symbolic_batch_error("conditional result is missing"))?;
+            }
+        }
+        Ok(selected)
+    }
+
     fn batch_equation(
         &mut self,
         equation: &Equation,
@@ -7999,6 +8299,9 @@ impl SymbolicBatchBuilder {
             return self.emit_equation(equation, inputs, false);
         }
         if !equation.sub_jaxprs.is_empty() {
+            if matches!(equation.primitive, Primitive::Cond | Primitive::Switch) {
+                return self.conditional(equation, inputs, outputs);
+            }
             return Err(BatchError::NoBatchRule(equation.primitive));
         }
         let Some(output) = outputs.first() else {
@@ -8108,6 +8411,38 @@ impl SymbolicBatchBuilder {
             }
             _ => Err(BatchError::NoBatchRule(equation.primitive)),
         }
+    }
+}
+
+fn symbolic_batch_abstract_values(values: &[SymbolicBatchValue]) -> Vec<fj_core::AbstractValue> {
+    values
+        .iter()
+        .map(|value| fj_core::AbstractValue {
+            dtype: value.aval.dtype,
+            shape: value.aval.shape.clone(),
+        })
+        .collect()
+}
+
+fn symbolic_batch_select_template() -> Equation {
+    Equation {
+        primitive: Primitive::Select,
+        inputs: Default::default(),
+        outputs: [VarId(0)].into_iter().collect(),
+        params: BTreeMap::new(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    }
+}
+
+fn symbolic_batch_index(dtype: DType, index: usize) -> Option<Literal> {
+    match dtype {
+        DType::Bool if index <= 1 => Some(Literal::Bool(index == 1)),
+        DType::I32 => i32::try_from(index).ok().map(Literal::I32),
+        DType::I64 => i64::try_from(index).ok().map(Literal::I64),
+        DType::U32 => u32::try_from(index).ok().map(Literal::U32),
+        DType::U64 => u64::try_from(index).ok().map(Literal::U64),
+        _ => None,
     }
 }
 
@@ -9159,6 +9494,268 @@ mod tests {
             batch_jaxpr_with_avals(&decomposition, &matrix_avals, &[Some(0)], &[Some(0)], 2,),
             Err(BatchError::NoBatchRule(Primitive::Cholesky))
         ));
+    }
+
+    #[test]
+    fn symbolic_batch_conditional_shared_selector_joins_each_output_separately() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible, trace_cond};
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = make_jaxpr_fallible(
+            |x| {
+                trace_cond(
+                    &x[0],
+                    &[],
+                    |_| Ok(vec![&x[1] * &x[1], x[2].clone()]),
+                    |_| Ok(vec![x[2].clone(), &x[2] + 1.0]),
+                )
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::Bool,
+                    shape: Shape::scalar(),
+                },
+                scalar.clone(),
+                scalar,
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            Value::Scalar(Literal::Bool(true)),
+            make_f64_tensor(&[2], &[2.0, 3.0]),
+            Value::scalar_f64(5.0),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[None, Some(0), None],
+            &[Some(0), None],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            batched.equations.iter().filter(|eq| eq.primitive == Primitive::Cond).count(),
+            1,
+        );
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(&[2], &[4.0, 9.0]), Value::scalar_f64(5.0)],
+        );
+        let mut otherwise = args.clone();
+        otherwise[0] = Value::Scalar(Literal::Bool(false));
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &otherwise).unwrap(),
+            vec![make_f64_tensor(&[2], &[5.0, 5.0]), Value::scalar_f64(6.0)],
+        );
+        assert!(
+            batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &[None, Some(0), None],
+                &[None, None],
+                2,
+            )
+            .is_err()
+        );
+        let mut empty_args = otherwise;
+        empty_args[1] = make_f64_tensor(&[0], &[]);
+        let empty = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&empty_args),
+            &[None, Some(0), None],
+            &[Some(0), None],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&empty, &empty_args).unwrap(),
+            vec![make_f64_tensor(&[0], &[]), Value::scalar_f64(6.0)],
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_switch_retains_shared_selector_and_batches_nested_captures() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible, trace_cond, trace_switch};
+        type Branch<'a> = Box<
+            dyn FnOnce(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>
+                + 'a,
+        >;
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = make_jaxpr_fallible(
+            |x| {
+                let branches: Vec<Branch<'_>> = vec![
+                    Box::new(|_| {
+                        trace_cond(
+                            &x[1],
+                            &[],
+                            |_| Ok(vec![&x[2] + &x[3]]),
+                            |_| Ok(vec![&x[2] - &x[3]]),
+                        )
+                    }),
+                    Box::new(|_| Ok(vec![-(&x[2] * &x[3])])),
+                ];
+                trace_switch(&x[0], &[], branches)
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::I64,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::Bool,
+                    shape: Shape::scalar(),
+                },
+                scalar.clone(),
+                scalar,
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let mut args = vec![
+            Value::scalar_i64(i64::MIN),
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Bool,
+                    Shape::vector(2),
+                    vec![Literal::Bool(true), Literal::Bool(false)],
+                )
+                .unwrap(),
+            ),
+            make_f64_tensor(&[2], &[2.0, 3.0]),
+            Value::scalar_f64(5.0),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[None, Some(0), Some(0), None],
+            &[Some(0)],
+            2,
+        )
+        .unwrap();
+        assert!(batched.equations.iter().any(|eq| eq.primitive == Primitive::Switch));
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(&[2], &[7.0, -2.0])],
+        );
+        args[0] = Value::scalar_i64(i64::MAX);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(&[2], &[-10.0, -15.0])],
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_switch_preserves_unsigned_and_boolean_selector_ranges() {
+        let branches: Vec<_> = [1.0, 2.0, 3.0]
+            .into_iter()
+            .map(|value| {
+                Jaxpr::new(
+                    vec![],
+                    vec![],
+                    vec![VarId(1)],
+                    vec![Equation {
+                        primitive: Primitive::Copy,
+                        inputs: smallvec![Atom::Lit(Literal::from_f64(value))],
+                        outputs: smallvec![VarId(1)],
+                        params: BTreeMap::new(),
+                        sub_jaxprs: vec![],
+                        effects: vec![],
+                    }],
+                )
+            })
+            .collect();
+        let graph = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Switch,
+                inputs: smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec![VarId(2)],
+                params: BTreeMap::from([("num_branches".to_owned(), "3".to_owned())]),
+                sub_jaxprs: branches,
+                effects: vec![],
+            }],
+        );
+        for (dtype, literals, expected) in [
+            (
+                DType::U64,
+                vec![Literal::U64(0), Literal::U64(1), Literal::U64(u64::MAX)],
+                vec![1.0, 2.0, 3.0],
+            ),
+            (
+                DType::Bool,
+                vec![Literal::Bool(false), Literal::Bool(true)],
+                vec![1.0, 2.0],
+            ),
+        ] {
+            let size = literals.len();
+            let args = vec![Value::Tensor(
+                TensorValue::new(dtype, Shape::vector(size as u32), literals).unwrap(),
+            )];
+            let batched = batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &[Some(0)],
+                &[Some(0)],
+                size,
+            )
+            .unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+                vec![make_f64_tensor(&[size as u32], &expected)],
+            );
+            assert!(
+                batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &[Some(0)],
+                    &[None],
+                    size,
+                )
+                .is_err()
+            );
+        }
+        let empty_branches = vec![Jaxpr::new(vec![], vec![], vec![], vec![]); 3];
+        let empty_graph = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![],
+            vec![Equation {
+                primitive: Primitive::Switch,
+                inputs: smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec![],
+                params: BTreeMap::from([("num_branches".to_owned(), "3".to_owned())]),
+                sub_jaxprs: empty_branches,
+                effects: vec![],
+            }],
+        );
+        let empty = batch_jaxpr_with_avals(
+            &empty_graph,
+            &[fj_core::AbstractValue {
+                dtype: DType::I64,
+                shape: Shape::vector(2),
+            }],
+            &[Some(0)],
+            &[],
+            2,
+        )
+        .unwrap();
+        let indices = Value::Tensor(
+            TensorValue::new(
+                DType::I64,
+                Shape::vector(2),
+                vec![Literal::I64(0), Literal::I64(1)],
+            )
+            .unwrap(),
+        );
+        assert!(fj_interpreters::eval_jaxpr(&empty, &[indices]).unwrap().is_empty());
     }
 
     fn make_switch_branch_identity_jaxpr() -> Jaxpr {

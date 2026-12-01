@@ -524,6 +524,117 @@ fn api_symbolic_vmap_nests_and_keeps_graph_size_independent_of_batch_length() {
     );
 }
 
+#[test]
+fn api_symbolic_vmap_conditionals_mask_inactive_nan_gradients() {
+    let scalar_args = vec![Value::scalar_f64(4.0), Value::scalar_f64(3.0)];
+    let scalar = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            let zero = outer[0].bind_literal(fj_core::Literal::from_f64(0.0))?;
+            let predicate = outer[0].gt(&zero)?;
+            fj_trace::trace_cond(
+                &predicate,
+                &[],
+                |_| Ok(vec![&outer[0].sqrt()? * &outer[1]]),
+                |_| Ok(vec![&(-&outer[0]).sqrt()? * &outer[1]]),
+            )
+        },
+        &scalar_args,
+    )
+    .unwrap();
+    let args = vec![
+        Value::vector_f64(&[-4.0, 9.0]).unwrap(),
+        Value::scalar_f64(3.0),
+    ];
+    let mapped = fj_api::batch_jaxpr_with_avals(
+        &scalar,
+        &input_abstract_values(&args),
+        &[Some(0), None],
+        &[Some(0)],
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(mapped.clone()).call(args.clone()).unwrap(),
+        vec![Value::vector_f64(&[6.0, 9.0]).unwrap()]
+    );
+    let objective = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let outputs = fj_trace::inline_jaxpr(&mapped, inputs)?;
+            Ok(vec![outputs[0].reduce_sum(None)?])
+        },
+        &args,
+    )
+    .unwrap();
+    // Both mapped branches are evaluated, but their invalid square roots must
+    // not leak NaN cotangents into x or the shared scale parameter.
+    assert_eq!(
+        grad(objective).with_argnums(&[0, 1]).call(args).unwrap(),
+        vec![
+            Value::vector_f64(&[-0.75, 0.5]).unwrap(),
+            Value::scalar_f64(5.0)
+        ]
+    );
+}
+
+#[test]
+fn api_symbolic_vmap_switch_clamps_extreme_indices_and_differentiates_captures() {
+    let scalar_args = vec![
+        Value::scalar_i64(0),
+        Value::scalar_f64(2.0),
+        Value::scalar_f64(3.0),
+    ];
+    let scalar = fj_api::trace_jaxpr_for_values(
+        |outer| {
+            let branches = (0..3).map(|branch| {
+                let x = outer[1].clone();
+                let scale = outer[2].clone();
+                move |_: &[fj_trace::TracerRef]| {
+                    Ok(vec![match branch {
+                        0 => &x * &scale,
+                        1 => &x.square()? * &scale,
+                        _ => -(&x * &scale),
+                    }])
+                }
+            });
+            fj_trace::trace_switch(&outer[0], &[], branches)
+        },
+        &scalar_args,
+    )
+    .unwrap();
+    let args = vec![
+        Value::vector_i64(&[i64::MIN, 0, 1, 2, i64::MAX]).unwrap(),
+        Value::vector_f64(&[2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(),
+        Value::scalar_f64(3.0),
+    ];
+    let mapped = fj_api::batch_jaxpr_with_avals(
+        &scalar,
+        &input_abstract_values(&args),
+        &[Some(0), Some(0), None],
+        &[Some(0)],
+        5,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(mapped.clone()).call(args.clone()).unwrap(),
+        vec![Value::vector_f64(&[6.0, 9.0, 48.0, -15.0, -18.0]).unwrap()]
+    );
+    let objective = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let outputs = fj_trace::inline_jaxpr(&mapped, inputs)?;
+            Ok(vec![outputs[0].reduce_sum(None)?])
+        },
+        &args,
+    )
+    .unwrap();
+    assert_eq!(
+        grad(objective).with_argnums(&[1, 2]).call(args).unwrap(),
+        vec![
+            Value::vector_f64(&[3.0, 3.0, 24.0, -3.0, -3.0]).unwrap(),
+            Value::scalar_f64(10.0),
+        ]
+    );
+}
+
 fn chained_unary_jaxpr(first: Primitive, second: Primitive) -> Jaxpr {
     Jaxpr::new(
         vec![VarId(1)],
