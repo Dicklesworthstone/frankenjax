@@ -1168,16 +1168,18 @@ fn invalid_empty_args_grad() {
 }
 
 #[test]
-fn invalid_empty_args_vmap() {
+fn invalid_empty_args_vmap_requires_axis_size() {
     let err = dispatch(make_request(
         ProgramSpec::AddOne,
         &[Transform::Vmap],
         vec![],
     ))
     .unwrap_err();
+    // Nullary vmap is supported with an explicit axis_size. Without mapped
+    // arguments or that option, the missing batch-size contract is the error.
     assert!(matches!(
         err,
-        DispatchError::TransformExecution(TransformExecutionError::EmptyArgumentList { .. })
+        DispatchError::TransformExecution(TransformExecutionError::VmapAxisSizeRequired)
     ));
 }
 
@@ -1871,11 +1873,12 @@ fn empty_scan_jvp_and_pullback_preserve_each_output_aval() {
     for reverse in [false, true] {
         let program = empty_scan_program(reverse);
         let mut args = empty_scan_args();
-        args[2] = Value::vector_f32(&[3.0, 4.0]).unwrap();
+        args[2] =
+            Value::Tensor(TensorValue::new_f32_values(Shape::vector(2), vec![3.0, 4.0]).unwrap());
         let tangents = vec![
             args[0].clone(),
             Value::scalar_f64(-2.5),
-            Value::vector_f32(&[8.0, -3.0]).unwrap(),
+            Value::Tensor(TensorValue::new_f32_values(Shape::vector(2), vec![8.0, -3.0]).unwrap()),
             args[3].clone(),
         ];
 
@@ -1889,7 +1892,7 @@ fn empty_scan_jvp_and_pullback_preserve_each_output_aval() {
         assert_eq!(outputs, result.primals);
         let cotangents = vec![
             Value::scalar_f64(1.75),
-            Value::vector_f32(&[2.0, -1.0]).unwrap(),
+            Value::Tensor(TensorValue::new_f32_values(Shape::vector(2), vec![2.0, -1.0]).unwrap()),
             outputs[2].clone(),
             outputs[3].clone(),
         ];
@@ -1932,5 +1935,428 @@ fn empty_scan_ad_validates_carry_avals_without_running_body() {
             error.to_string().contains("carry shapes and dtypes"),
             "{error}"
         );
+    }
+}
+
+mod batched_gather_index_policy {
+
+    use std::collections::BTreeMap;
+
+    use fj_core::{
+        AbstractValue, Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Value,
+        VarId,
+    };
+    use fj_dispatch::batching::{BatchTracer, apply_batch_rule, batch_eval_jaxpr};
+    use smallvec::smallvec;
+
+    fn tensor(dtype: DType, dims: &[u32], values: &[f64]) -> Value {
+        let elements = values
+            .iter()
+            .map(|&value| match dtype {
+                DType::I64 => Literal::I64(value as i64),
+                DType::F32 => Literal::from_f32(value as f32),
+                DType::F64 => Literal::from_f64(value),
+                _ => panic!("unsupported test dtype"),
+            })
+            .collect();
+        Value::Tensor(
+            TensorValue::new(
+                dtype,
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                elements,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn indices(dims: &[u32], values: &[i64]) -> Value {
+        Value::Tensor(
+            TensorValue::new_i64_values(
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                values.to_vec(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn gather_params(mode: Option<&str>, slice_sizes: &str) -> BTreeMap<String, String> {
+        let mut params = BTreeMap::from([("slice_sizes".to_owned(), slice_sizes.to_owned())]);
+        if let Some(mode) = mode {
+            params.insert("index_mode".to_owned(), mode.to_owned());
+        }
+        params
+    }
+
+    fn drops(mode: Option<&str>) -> bool {
+        matches!(mode, Some("fill" | "drop" | "fill_or_drop"))
+    }
+
+    fn fill(dtype: DType) -> f64 {
+        if dtype == DType::I64 {
+            i64::MIN as f64
+        } else {
+            f64::NAN
+        }
+    }
+
+    #[test]
+    fn batched_gather_signed_bounds_follow_each_index_policy() {
+        for dtype in [DType::I64, DType::F32, DType::F64] {
+            for mode in [
+                None,
+                Some("clip"),
+                Some("promise"),
+                Some("promise_in_bounds"),
+                Some("fill"),
+                Some("drop"),
+                Some("fill_or_drop"),
+            ] {
+                let params = gather_params(mode, "1");
+                let missing = fill(dtype);
+                let per_lane_indices = indices(&[2, 4], &[-1, 0, 2, 3, i64::MIN, 1, i64::MAX, 0]);
+                let cases = [
+                    (
+                        BatchTracer::unbatched(tensor(dtype, &[3], &[10., 20., 30.])),
+                        BatchTracer::batched(per_lane_indices.clone(), 0),
+                        if drops(mode) {
+                            vec![missing, 10., 30., missing, missing, 20., missing, 10.]
+                        } else {
+                            vec![10., 10., 30., 30., 10., 20., 30., 10.]
+                        },
+                    ),
+                    (
+                        BatchTracer::batched(
+                            tensor(dtype, &[2, 3], &[10., 20., 30., 100., 200., 300.]),
+                            0,
+                        ),
+                        BatchTracer::unbatched(indices(&[4], &[-1, 0, 2, 3])),
+                        if drops(mode) {
+                            vec![missing, 10., 30., missing, missing, 100., 300., missing]
+                        } else {
+                            vec![10., 10., 30., 30., 100., 100., 300., 300.]
+                        },
+                    ),
+                    (
+                        BatchTracer::batched(
+                            tensor(dtype, &[2, 3], &[10., 20., 30., 100., 200., 300.]),
+                            0,
+                        ),
+                        BatchTracer::batched(per_lane_indices, 0),
+                        if drops(mode) {
+                            vec![missing, 10., 30., missing, missing, 200., missing, 100.]
+                        } else {
+                            vec![10., 10., 30., 30., 100., 200., 300., 100.]
+                        },
+                    ),
+                ];
+                for (operand, indices, expected) in cases {
+                    let actual =
+                        apply_batch_rule(Primitive::Gather, &[operand, indices], &params).unwrap();
+                    assert_eq!(actual.batch_dim, Some(0));
+                    assert_eq!(
+                        actual.value,
+                        tensor(dtype, &[2, 4], &expected),
+                        "{dtype:?}, {mode:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_gather_signed_bounds_preserve_partial_row_slices() {
+        for dtype in [DType::I64, DType::F32, DType::F64] {
+            let operand = tensor(
+                dtype,
+                &[2, 3, 3],
+                &[
+                    0., 1., 2., 10., 11., 12., 20., 21., 22., 100., 101., 102., 110., 111., 112.,
+                    120., 121., 122.,
+                ],
+            );
+            for mode in [
+                "clip",
+                "promise",
+                "promise_in_bounds",
+                "fill",
+                "drop",
+                "fill_or_drop",
+            ] {
+                for shared in [true, false] {
+                    let indices = if shared {
+                        BatchTracer::unbatched(indices(&[3], &[-1, 1, 3]))
+                    } else {
+                        BatchTracer::batched(indices(&[2, 3], &[-1, 1, 3, 2, -1, 0]), 0)
+                    };
+                    let missing = fill(dtype);
+                    let mut expected = if drops(Some(mode)) {
+                        vec![missing, missing, 10., 11., missing, missing]
+                    } else {
+                        vec![0., 1., 10., 11., 20., 21.]
+                    };
+                    expected.extend(match (shared, drops(Some(mode))) {
+                        (true, true) => vec![missing, missing, 110., 111., missing, missing],
+                        (true, false) => vec![100., 101., 110., 111., 120., 121.],
+                        (false, true) => vec![120., 121., missing, missing, 100., 101.],
+                        (false, false) => vec![120., 121., 100., 101., 100., 101.],
+                    });
+                    let actual = apply_batch_rule(
+                        Primitive::Gather,
+                        &[BatchTracer::batched(operand.clone(), 0), indices],
+                        &gather_params(Some(mode), "1,2"),
+                    )
+                    .unwrap();
+                    assert_eq!(actual.batch_dim, Some(0));
+                    assert_eq!(
+                        actual.value,
+                        tensor(dtype, &[2, 3, 2], &expected),
+                        "{dtype:?}, {mode}, shared={shared}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_gather_accepts_signed_i32_scalar_indices() {
+        for (index, mode, expected) in [
+            (-1, "clip", [10., 100.]),
+            (-1, "promise_in_bounds", [10., 100.]),
+            (-1, "fill_or_drop", [f64::NAN, f64::NAN]),
+            (1, "clip", [20., 200.]),
+        ] {
+            let actual = apply_batch_rule(
+                Primitive::Gather,
+                &[
+                    BatchTracer::batched(
+                        tensor(DType::F64, &[2, 3], &[10., 20., 30., 100., 200., 300.]),
+                        0,
+                    ),
+                    BatchTracer::unbatched(Value::Scalar(Literal::I32(index))),
+                ],
+                &gather_params(Some(mode), "1"),
+            )
+            .unwrap();
+            assert_eq!(actual.batch_dim, Some(0));
+            assert_eq!(actual.value, tensor(DType::F64, &[2], &expected));
+        }
+    }
+
+    #[test]
+    fn batched_gather_rejects_u64_indices_outside_primal_i64_range() {
+        let huge = Literal::U64(i64::MAX as u64 + 1);
+        for mode in ["clip", "fill_or_drop", "promise_in_bounds"] {
+            let shared_operand = BatchTracer::unbatched(tensor(DType::F64, &[2], &[10., 20.]));
+            let batched_indices = BatchTracer::batched(
+                Value::Tensor(
+                    TensorValue::new(DType::U64, Shape::vector(2), vec![huge; 2]).unwrap(),
+                ),
+                0,
+            );
+            let batched_operand =
+                BatchTracer::batched(tensor(DType::F64, &[2, 2], &[10., 20., 100., 200.]), 0);
+            let shared_index = BatchTracer::unbatched(Value::Scalar(huge));
+            for inputs in [
+                vec![shared_operand, batched_indices],
+                vec![batched_operand, shared_index],
+            ] {
+                let error =
+                    apply_batch_rule(Primitive::Gather, &inputs, &gather_params(Some(mode), "1"))
+                        .unwrap_err();
+                assert!(error.to_string().contains("exceeds i64 range"), "{error}");
+            }
+        }
+    }
+
+    fn scatter_loss(mode: &str, index_mode: &str) -> Jaxpr {
+        Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                Equation {
+                    primitive: Primitive::Scatter,
+                    inputs: smallvec![
+                        Atom::Var(VarId(0)),
+                        Atom::Var(VarId(1)),
+                        Atom::Var(VarId(2)),
+                    ],
+                    outputs: smallvec![VarId(3)],
+                    params: BTreeMap::from([
+                        ("mode".to_owned(), mode.to_owned()),
+                        ("index_mode".to_owned(), index_mode.to_owned()),
+                    ]),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+                Equation {
+                    primitive: Primitive::ReduceSum,
+                    inputs: smallvec![Atom::Var(VarId(3))],
+                    outputs: smallvec![VarId(4)],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+            ],
+        )
+    }
+
+    fn assert_gradient(value: &Value, dtype: DType, dims: &[u32], expected: &[f64]) {
+        assert_eq!(value.dtype(), dtype);
+        let value = value.as_tensor().unwrap();
+        assert_eq!(value.shape.dims, dims);
+        let actual = value.to_f64_vec().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            let tolerance = if dtype == DType::F32 { 1.0e-6 } else { 1.0e-13 };
+            assert!(
+                (actual - expected).abs() <= tolerance * expected.abs().max(1.),
+                "actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowered_scatter_grad_batches_signed_duplicate_indices_and_tensor_rows() {
+        // Evaluate the already-lowered gradient directly in BatchTrace. There is
+        // no outer Grad transform that could swallow a batching error and retry
+        // the whole computation in a per-example interpreter.
+        for dtype in [DType::F32, DType::F64] {
+            let avals = [
+                AbstractValue {
+                    dtype,
+                    shape: Shape { dims: vec![2, 2] },
+                },
+                AbstractValue {
+                    dtype: DType::I64,
+                    shape: Shape::vector(4),
+                },
+                AbstractValue {
+                    dtype,
+                    shape: Shape { dims: vec![4, 2] },
+                },
+            ];
+            for mode in ["overwrite", "mul", "min", "max"] {
+                for index_mode in ["clip", "promise_in_bounds", "fill_or_drop"] {
+                    let lowered = fj_ad::build_grad_jaxpr_with_avals(
+                        &scatter_loss(mode, index_mode),
+                        &[0, 2],
+                        &avals,
+                    )
+                    .unwrap();
+                    let third = 1. / 3.;
+                    let (first_x, first_u, shared_x, shared_u, per_lane_x, per_lane_u) =
+                        match (mode, drops(Some(index_mode))) {
+                            ("overwrite", false) => (
+                                [0., 0., 0., 0.],
+                                [0., 0., 0., 0., 1., 1., 1., 1.],
+                                [0., 0., 0., 0.],
+                                [0., 0., 0., 0., 1., 1., 1., 1.],
+                                [0., 0., 0., 0.],
+                                [0., 0., 1., 1., 0., 0., 1., 1.],
+                            ),
+                            ("overwrite", true) => (
+                                [0., 0., 1., 1.],
+                                [0., 0., 0., 0., 1., 1., 0., 0.],
+                                [0., 0., 1., 1.],
+                                [0., 0., 0., 0., 1., 1., 0., 0.],
+                                [1., 1., 0., 0.],
+                                [0., 0., 0., 0., 1., 1., 0., 0.],
+                            ),
+                            ("mul", false) => (
+                                [8., 27., 2., 3.],
+                                [8., 27., 8., 27., 8., 27., 2., 3.],
+                                [125., 343., 5., 7.],
+                                [125., 343., 125., 343., 125., 343., 5., 7.],
+                                [5., 7., 125., 343.],
+                                [125., 343., 5., 7., 125., 343., 125., 343.],
+                            ),
+                            ("mul", true) => (
+                                [4., 9., 1., 1.],
+                                [0., 0., 4., 9., 4., 9., 0., 0.],
+                                [25., 49., 1., 1.],
+                                [0., 0., 25., 49., 25., 49., 0., 0.],
+                                [1., 1., 25., 49.],
+                                [25., 49., 0., 0., 25., 49., 0., 0.],
+                            ),
+                            ("min" | "max", false) => (
+                                [0.25, 0.25, 0.5, 0.5],
+                                [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.5, 0.5],
+                                [0.25, 0.25, 0.5, 0.5],
+                                [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.5, 0.5],
+                                [0.5, 0.5, 0.25, 0.25],
+                                [0.25, 0.25, 0.5, 0.5, 0.25, 0.25, 0.25, 0.25],
+                            ),
+                            ("min" | "max", true) => (
+                                [third, third, 1., 1.],
+                                [0., 0., third, third, third, third, 0., 0.],
+                                [third, third, 1., 1.],
+                                [0., 0., third, third, third, third, 0., 0.],
+                                [1., 1., third, third],
+                                [third, third, 0., 0., third, third, 0., 0.],
+                            ),
+                            _ => unreachable!(),
+                        };
+                    for shared in [true, false] {
+                        let batch_indices = if shared {
+                            BatchTracer::unbatched(indices(&[4], &[-1, 0, 0, 4]))
+                        } else {
+                            BatchTracer::batched(indices(&[2, 4], &[-1, 0, 0, 4, 1, -2, 1, 4]), 0)
+                        };
+                        let outputs = batch_eval_jaxpr(
+                            &lowered,
+                            &[
+                                BatchTracer::batched(
+                                    tensor(dtype, &[2, 2, 2], &[2., 3., 2., 3., 5., 7., 5., 7.]),
+                                    0,
+                                ),
+                                batch_indices,
+                                BatchTracer::batched(
+                                    tensor(
+                                        dtype,
+                                        &[2, 4, 2],
+                                        &[
+                                            2., 3., 2., 3., 2., 3., 2., 3., 5., 7., 5., 7., 5., 7.,
+                                            5., 7.,
+                                        ],
+                                    ),
+                                    0,
+                                ),
+                            ],
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{dtype:?}, {mode}, {index_mode}, shared={shared}: {error}")
+                        });
+                        assert_eq!(outputs.len(), 2);
+                        // A derivative depending only on shared indices may be
+                        // unmapped. Materialize the requested leading output axis.
+                        let outputs: Vec<Value> = outputs
+                            .into_iter()
+                            .map(|output| match output.batch_dim {
+                                Some(0) => output.value,
+                                None => Value::Tensor(
+                                    TensorValue::stack_axis0(&[output.value.clone(), output.value])
+                                        .unwrap(),
+                                ),
+                                other => panic!("unexpected batch dimension {other:?}"),
+                            })
+                            .collect();
+                        let (second_x, second_u) = if shared {
+                            (shared_x, shared_u)
+                        } else {
+                            (per_lane_x, per_lane_u)
+                        };
+                        let expected_x: Vec<_> = first_x.into_iter().chain(second_x).collect();
+                        let expected_u: Vec<_> = first_u.into_iter().chain(second_u).collect();
+                        assert_gradient(&outputs[0], dtype, &[2, 2, 2], &expected_x);
+                        assert_gradient(&outputs[1], dtype, &[2, 4, 2], &expected_u);
+                    }
+                }
+            }
+        }
     }
 }

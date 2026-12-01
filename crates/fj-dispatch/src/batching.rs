@@ -2611,7 +2611,7 @@ fn batch_gather_unbatched_operand_rank1_indices_direct(
     let operand_elements = operand_tensor.elements.as_slice();
     let mut elements = Vec::with_capacity(output_elems);
     for literal in indices_tensor.elements.iter() {
-        let raw_index = gather_index_literal_to_usize(literal)?;
+        let raw_index = gather_index_literal_to_i64(literal)?;
         match resolve_gather_index(raw_index, gather_dim, mode) {
             Some(resolved_index) => elements.push(operand_elements[resolved_index]),
             None => elements.push(fill_lit),
@@ -2728,7 +2728,7 @@ fn batch_gather_batched_operand_direct(
             .checked_mul(operand_strides[0])
             .ok_or_else(|| BatchError::EvalError("gather batch offset overflow".to_owned()))?;
         for literal in prepared_indices.literals_for_batch(batch_index) {
-            let raw_index = gather_index_literal_to_usize(literal)?;
+            let raw_index = gather_index_literal_to_i64(literal)?;
             let Some(resolved_index) = resolve_gather_index(raw_index, gather_dim, mode) else {
                 elements.extend(std::iter::repeat_n(fill_lit, slice_elems));
                 continue;
@@ -2849,10 +2849,7 @@ fn batch_gather_batched_operand_rank2_i64_direct(
             &index_values[start..end]
         };
         for &index in batch_indices {
-            if index < 0 {
-                return Err(BatchError::EvalError(format!("negative index {index}")));
-            }
-            match resolve_gather_index(index as usize, gather_dim, mode) {
+            match resolve_gather_index(index, gather_dim, mode) {
                 Some(resolved_index) => elements.push(row[resolved_index]),
                 None => elements.push(i64::MIN),
             }
@@ -2933,25 +2930,34 @@ fn parse_gather_index_mode(params: &BTreeMap<String, String>) -> Option<GatherIn
     }
 }
 
-fn resolve_gather_index(index: usize, dim: usize, mode: GatherIndexMode) -> Option<usize> {
-    if index < dim {
-        Some(index)
-    } else {
-        match mode {
-            GatherIndexMode::FillOrDrop => None,
-            GatherIndexMode::Clip | GatherIndexMode::PromiseInBounds => Some(dim - 1),
+fn resolve_gather_index(index: i64, dim: usize, mode: GatherIndexMode) -> Option<usize> {
+    if dim == 0 {
+        return None;
+    }
+    if let Ok(index) = usize::try_from(index)
+        && index < dim
+    {
+        return Some(index);
+    }
+    // Match the primal Gather rule: negative indices are out of bounds, so
+    // clip/promise clamp them to the first row and fill/drop return a fill row.
+    // Keep the signed value until the policy has been applied.
+    match mode {
+        GatherIndexMode::FillOrDrop => None,
+        GatherIndexMode::Clip | GatherIndexMode::PromiseInBounds => {
+            Some(if index < 0 { 0 } else { dim - 1 })
         }
     }
 }
 
-fn gather_index_literal_to_usize(literal: &Literal) -> Result<usize, BatchError> {
+fn gather_index_literal_to_i64(literal: &Literal) -> Result<i64, BatchError> {
     match literal {
-        Literal::I64(value) if *value >= 0 => Ok(*value as usize),
-        Literal::I64(value) => Err(BatchError::EvalError(format!("negative index {value}"))),
-        Literal::U32(value) => Ok(*value as usize),
-        Literal::U64(value) => usize::try_from(*value)
-            .map_err(|_| BatchError::EvalError(format!("index {value} exceeds usize range"))),
-        Literal::Bool(value) => Ok(usize::from(*value)),
+        Literal::I32(value) => Ok(i64::from(*value)),
+        Literal::I64(value) => Ok(*value),
+        Literal::U32(value) => Ok(i64::from(*value)),
+        Literal::U64(value) => i64::try_from(*value)
+            .map_err(|_| BatchError::EvalError(format!("index {value} exceeds i64 range"))),
+        Literal::Bool(value) => Ok(i64::from(*value)),
         other => Err(BatchError::EvalError(format!(
             "unsupported gather index literal {other:?}"
         ))),
