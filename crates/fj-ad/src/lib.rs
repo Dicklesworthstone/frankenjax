@@ -3217,19 +3217,6 @@ fn dot_pullbacks(
 
 /// The transpose of promoting a real operand to a complex computation keeps
 /// the real part under JAX's Re(sum(g * dx)) cotangent pairing.
-fn project_linear_cotangent(value: Value, target: DType) -> Result<Value, AdError> {
-    if is_complex_dtype(value.dtype()) && is_real_float_dtype(target) {
-        eval_primitive(
-            Primitive::ConvertElementType,
-            &[value],
-            &BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]),
-        )
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-    } else {
-        unpromote_cotangent_to(value, target)
-    }
-}
-
 fn contraction_vjp(
     primitive: Primitive,
     inputs: &[Value],
@@ -3245,13 +3232,12 @@ fn contraction_vjp(
     {
         let pullback = |operand: &Value, other: &Value| {
             let product = value_mul(g, other)?;
-            let grad = if matches!((operand, other), (Value::Scalar(_), Value::Tensor(_))) {
+            if matches!((operand, other), (Value::Scalar(_), Value::Tensor(_))) {
                 eval_primitive(Primitive::ReduceSum, &[product], &BTreeMap::new())
-                    .map_err(|e| AdError::EvalFailed(e.to_string()))?
+                    .map_err(|e| AdError::EvalFailed(e.to_string()))
             } else {
-                product
-            };
-            project_linear_cotangent(grad, operand.dtype())
+                Ok(product)
+            }
         };
         return Ok(vec![
             pullback(&inputs[0], &inputs[1])?,
@@ -3283,7 +3269,7 @@ fn contraction_vjp(
                 primitive.as_str()
             )));
         }
-        grads.push(project_linear_cotangent(grad, inputs[index].dtype())?);
+        grads.push(grad);
     }
     Ok(grads)
 }
@@ -3427,7 +3413,8 @@ fn try_accumulate_repeated_mul_vjp(
         return Ok(false);
     }
 
-    let cotangent = value_mul(g, &entry.input_values[0])?;
+    let mut cotangent = value_mul(g, &entry.input_values[0])?;
+    project_reverse_cotangent(&mut cotangent, entry.input_values[0].dtype())?;
     adjoints.add_or_insert(lhs_var, cotangent.clone())?;
     adjoints.add_or_insert(rhs_var, cotangent)?;
     Ok(true)
@@ -3504,54 +3491,56 @@ fn is_complex_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::Complex64 | DType::Complex128)
 }
 
-/// Both real floating dtypes or both complex dtypes: the pairs between which
-/// a cotangent is converted back to its operand's dtype.
 fn same_float_family(a: DType, b: DType) -> bool {
     (is_real_float_dtype(a) && is_real_float_dtype(b))
         || (is_complex_dtype(a) && is_complex_dtype(b))
 }
 
-/// Whether the symbolic builder converts the cotangent of an `in_dtype` input
-/// back to `in_dtype` (see `unpromote_cotangent_to`). The cotangent follows the
-/// equation's output dtype, so convert when that differs within the same
-/// family. Sub-jaxpr equations differentiate their bodies untyped and an
-/// untyped output says nothing about the cotangent, so convert those too.
+/// The transpose of an implicit real-to-complex promotion takes the real part
+/// under the JAX pairing Re(sum(cotangent * tangent)).
+fn needs_reverse_projection(source: DType, target: DType) -> bool {
+    source != target
+        && (same_float_family(source, target)
+            || (is_complex_dtype(source) && is_real_float_dtype(target)))
+}
+
 fn symbolic_cotangent_needs_unpromote(
     in_dtype: DType,
-    out_dtype: Option<DType>,
+    cot_dtype: Option<DType>,
     has_sub_jaxprs: bool,
 ) -> bool {
-    match out_dtype {
-        Some(out) => same_float_family(in_dtype, out) && (out != in_dtype || has_sub_jaxprs),
+    match cot_dtype {
+        Some(source) => {
+            needs_reverse_projection(source, in_dtype)
+                || (has_sub_jaxprs && same_float_family(source, in_dtype))
+        }
         None => is_real_float_dtype(in_dtype) || is_complex_dtype(in_dtype),
     }
 }
 
-/// Transpose of an equation's implicit dtype promotion.
-///
-/// Binary and ternary primitives promote mixed operands implicitly (an F32
-/// tensor times an F64 constant evaluates in F64), so a VJP rule can return a
-/// cotangent whose dtype differs from the operand it belongs to. JAX makes the
-/// promotion an explicit `convert_element_type`, whose transpose converts the
-/// cotangent back to the operand dtype; this applies that transpose where each
-/// input cotangent is accumulated, as `unbroadcast_cotangent_to` does for
-/// implicit broadcasting. Only real-float to real-float and complex to complex
-/// changes are undone: integer and bool operands keep their legacy cotangent
-/// convention, and the rules that cross the real/complex boundary own that
-/// conversion.
-fn unpromote_cotangent_to(value: Value, target: DType) -> Result<Value, AdError> {
-    let current = value.dtype();
-    if current == target || !same_float_family(current, target) {
-        return Ok(value);
-    }
-    let mut params = BTreeMap::new();
-    params.insert("new_dtype".to_owned(), format!("{target:?}"));
+fn cast_ad_value(value: &Value, target: DType) -> Result<Value, AdError> {
     eval_primitive(
         Primitive::ConvertElementType,
-        std::slice::from_ref(&value),
-        &params,
+        std::slice::from_ref(value),
+        &BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]),
     )
     .map_err(|e| AdError::EvalFailed(e.to_string()))
+}
+
+fn project_reverse_cotangent(value: &mut Value, target: DType) -> Result<(), AdError> {
+    if needs_reverse_projection(value.dtype(), target) {
+        *value = cast_ad_value(value, target)?;
+    }
+    Ok(())
+}
+
+/// Restore precision within each floating family when propagating tangents.
+fn unpromote_cotangent_to(value: Value, target: DType) -> Result<Value, AdError> {
+    if value.dtype() != target && same_float_family(value.dtype(), target) {
+        cast_ad_value(&value, target)
+    } else {
+        Ok(value)
+    }
 }
 
 fn backward(
@@ -3618,7 +3607,7 @@ fn backward_multi(
                     if try_accumulate_repeated_mul_vjp(&mut adjoints, entry, &g)? {
                         continue;
                     }
-                    vjp(
+                    primitive_pullback(
                         entry.primitive,
                         &entry.input_values,
                         std::slice::from_ref(&g),
@@ -3644,7 +3633,7 @@ fn backward_multi(
                         continue;
                     }
 
-                    vjp(
+                    primitive_pullback(
                         entry.primitive,
                         &entry.input_values,
                         &gs,
@@ -3666,10 +3655,10 @@ fn backward_multi(
                 Value::Scalar(_) => Shape::scalar(),
                 Value::Tensor(t) => t.shape.clone(),
             };
-            let cot = unbroadcast_cotangent_to(cot, &target_shape)?;
+            let mut cot = unbroadcast_cotangent_to(cot, &target_shape)?;
             // Likewise undo any implicit dtype promotion: the cotangent of an
             // input lives in that input's dtype.
-            let cot = unpromote_cotangent_to(cot, entry.input_values[i].dtype())?;
+            project_reverse_cotangent(&mut cot, entry.input_values[i].dtype())?;
             adjoints.add_or_insert(*var_id, cot)?;
         }
     }
@@ -4288,7 +4277,7 @@ fn vjp_with_sub_jaxprs(
             result.push(g_xs);
             Ok(result)
         }
-        _ => vjp(primitive, inputs, gs, outputs, params),
+        _ => primitive_pullback(primitive, inputs, gs, outputs, params),
     }
 }
 
@@ -4492,6 +4481,20 @@ fn require_input_arity(inputs: &[Value], expected: usize) -> Result<(), AdError>
 
 /// Compute VJP (reverse-mode AD) for a single primitive application.
 pub fn vjp(
+    primitive: Primitive,
+    inputs: &[Value],
+    gs: &[Value],
+    output_values: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, AdError> {
+    let mut cotangents = primitive_pullback(primitive, inputs, gs, output_values, params)?;
+    for (cotangent, primal) in cotangents.iter_mut().zip(inputs) {
+        project_reverse_cotangent(cotangent, primal.dtype())?;
+    }
+    Ok(cotangents)
+}
+
+fn primitive_pullback(
     primitive: Primitive,
     inputs: &[Value],
     gs: &[Value],
@@ -6730,7 +6733,7 @@ pub fn vjp(
                 g_logabsdet.clone()
             };
             let grad = scalar_mul(&weight, &matrix_inverse_transpose(a)?)?;
-            Ok(vec![unpromote_cotangent_to(grad, a.dtype())?])
+            Ok(vec![grad])
         }
         // ── FFT VJP ──
         // FFT is linear: F. Adjoint F* = n · IFFT.
@@ -11312,10 +11315,7 @@ fn solve_vjp(
     if inputs[1].as_tensor().is_none_or(|b| b.rank() == 0) {
         db = unbroadcast_cotangent_to(db, &Shape::scalar())?;
     }
-    Ok(vec![
-        project_linear_cotangent(da, inputs[0].dtype())?,
-        project_linear_cotangent(db, inputs[1].dtype())?,
-    ])
+    Ok(vec![da, db])
 }
 
 // ── Cholesky JVP ───────────────────────────────────────────────────
@@ -18161,6 +18161,11 @@ fn build_reverse_jaxpr_internal(
         }
         for (atom, maybe_cot) in eqn.inputs.iter().zip(input_grads) {
             if let (Atom::Var(v), Some(cot_var)) = (atom, maybe_cot) {
+                let cot_dtype = shape_context
+                    .as_ref()
+                    .and_then(|context| context.avals.get(&cot_var))
+                    .map(|aval| aval.dtype)
+                    .or(out_dtype);
                 let cot_var = if let Some(context) = &shape_context {
                     let cotangent = context
                         .avals
@@ -18181,14 +18186,9 @@ fn build_reverse_jaxpr_internal(
                     Some(in_dtype)
                         if symbolic_cotangent_needs_unpromote(
                             in_dtype,
-                            out_dtype,
+                            cot_dtype,
                             !eqn.sub_jaxprs.is_empty(),
-                        ) || (matches!(
-                            eqn.primitive,
-                            Primitive::Dot | Primitive::DotGeneral | Primitive::Solve | Primitive::TriangularSolve
-                        )
-                            && is_real_float_dtype(in_dtype)
-                            && out_dtype.is_some_and(is_complex_dtype)) =>
+                        ) =>
                     {
                         let mut convert = BTreeMap::new();
                         convert.insert("new_dtype".to_owned(), format!("{in_dtype:?}"));
@@ -23776,6 +23776,47 @@ mod tests {
 
         assert_tensor_f64(&grads[0], &[2, 3], &[-4.5, -5.5, -6.5, 38.0, 48.0, 58.0]);
         assert_tensor_f64(&grads[1], &[3, 2], &[8.5, 11.0, 11.0, 13.0, 13.5, 15.0]);
+    }
+
+    #[test]
+    fn mixed_complex_arithmetic_pullbacks_project_before_accumulating() {
+        let x = Value::scalar_f32(2.0);
+        let z = Value::Tensor(TensorValue::new_complex_values(
+            DType::Complex64,
+            Shape::vector(2),
+            vec![(1.0, 3.0), (-2.0, 1.0)],
+        ).unwrap());
+        let seed = Value::Tensor(TensorValue::new_complex_values(
+            DType::Complex64,
+            Shape::vector(2),
+            vec![(2.0, -1.0), (1.0, 2.0)],
+        ).unwrap());
+        let primals = [x.clone(), z.clone()];
+        let raw = vjp_single(Primitive::Mul, &primals, &seed, &BTreeMap::new()).unwrap();
+        assert_eq!(raw[0].dtype(), DType::F32);
+        assert_eq!(raw[0].as_tensor().unwrap().to_f64_vec().unwrap(), [5.0, -4.0]);
+        let complex_grad = [(4.0, -2.0), (2.0, 4.0)];
+        assert_eq!(extract_complex_elems(&raw[1]).unwrap(), complex_grad);
+
+        // f(x, z) = x*x + x*z. The scalar receives a broadcast reduction and
+        // contributions through both the repeated input and the complex product.
+        let f = Jaxpr::new(
+            vec![VarId(0), VarId(1)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                multi_ad_equation(Primitive::Mul, &[0, 0], &[2]),
+                multi_ad_equation(Primitive::Mul, &[0, 1], &[3]),
+                multi_ad_equation(Primitive::Add, &[2, 3], &[4]),
+            ],
+        );
+        let staged = build_vjp_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&primals)).unwrap();
+        let eager = vjp_jaxpr_multi(&f, &primals, std::slice::from_ref(&seed)).unwrap();
+        let symbolic = fj_interpreters::eval_jaxpr(&staged, &[x, z, seed]).unwrap();
+        for grads in [&eager, &symbolic] {
+            assert_eq!(grads[0], Value::scalar_f32(13.0));
+            assert_eq!(extract_complex_elems(&grads[1]).unwrap(), complex_grad);
+        }
     }
 
     #[test]
