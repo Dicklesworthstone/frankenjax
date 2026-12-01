@@ -5085,6 +5085,13 @@ impl Drop for ActiveTraceCtxGuard {
     }
 }
 
+/// Whether this thread is currently recording a program. Frontends can inline
+/// nested callable bodies into the active trace, including closures without inputs.
+#[must_use]
+pub fn is_tracing() -> bool {
+    ACTIVE_TRACE_CTX_STACK.with(|stack| !stack.borrow().is_empty())
+}
+
 fn active_trace_ctx() -> Result<Rc<RefCell<SimpleTraceContext>>, TraceError> {
     ACTIVE_TRACE_CTX_STACK.with(|stack| {
         stack

@@ -2,6 +2,7 @@
 
 use pyo3::class::basic::CompareOp;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyFrozenSet, PyInt, PyList, PySet,
     PySlice, PySliceMethods, PyTuple,
@@ -5484,6 +5485,144 @@ fn py_jit_tree(
     render_python_outputs(py, &jaxpr, values)
 }
 
+/// A wrapper specialization owns the Rust JIT (including its compiled plan)
+/// and the tree used to restore Python outputs. Input values are never retained.
+#[pyclass]
+struct PythonJitSpecialization {
+    executable: fj_api::JitWrapped,
+    trees: Arc<PythonCallTrees>,
+}
+
+#[pymethods]
+impl PythonJitSpecialization {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for tree in self.trees.inputs.iter().chain([&self.trees.output]) {
+            tree.visit_keys(&visit)?;
+        }
+        Ok(())
+    }
+}
+
+impl PythonTree {
+    fn visit_keys(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self {
+            Self::Dict(entries) => {
+                for (key, child) in entries {
+                    visit.call(key)?;
+                    child.visit_keys(visit)?;
+                }
+            }
+            Self::List(children) | Self::Tuple(children) => {
+                for child in children {
+                    child.visit_keys(visit)?;
+                }
+            }
+            Self::Leaf | Self::None => {}
+        }
+        Ok(())
+    }
+
+    // Prefix ordering with distinct tags and container lengths is unambiguous.
+    // Keep dictionary keys as Python objects so their normal equality applies.
+    fn append_jit_signature(
+        &self,
+        py: Python<'_>,
+        leaves: &mut std::slice::Iter<'_, PyValue>,
+        parts: &mut Vec<Py<PyAny>>,
+    ) -> PyResult<()> {
+        match self {
+            Self::Leaf => {
+                let value = leaves
+                    .next()
+                    .ok_or_else(|| value_error("missing JIT input leaf"))?;
+                let shape = PyTuple::new(py, value.shape_dims())?;
+                parts.push(
+                    (0, value.inner.dtype() as usize, shape)
+                        .into_pyobject(py)?
+                        .into_any()
+                        .unbind(),
+                );
+            }
+            Self::None => parts.push(py.None()),
+            Self::List(children) | Self::Tuple(children) => {
+                let tag = if matches!(self, Self::List(_)) { 1 } else { 2 };
+                parts.push((tag, children.len()).into_pyobject(py)?.into_any().unbind());
+                for child in children {
+                    child.append_jit_signature(py, leaves, parts)?;
+                }
+            }
+            Self::Dict(entries) => {
+                let keys = PyTuple::new(py, entries.iter().map(|(key, _)| key.bind(py)))?;
+                parts.push((3, keys).into_pyobject(py)?.into_any().unbind());
+                for (_, child) in entries {
+                    child.append_jit_signature(py, leaves, parts)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Let an enclosing transformation trace the original body into its own IR.
+/// This also handles zero-argument inner calls that capture an outer tracer.
+#[pyfunction]
+fn _jit_inline() -> PyResult<bool> {
+    if fj_trace::is_tracing() {
+        return Ok(true);
+    }
+    if active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    Ok(active_scope_bool("disable_jit", false))
+}
+
+#[pyfunction]
+fn _jit_cached(
+    py: Python<'_>,
+    trace: &Bound<'_, PyAny>,
+    packed: &Bound<'_, PyTuple>,
+    cache: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyAny>> {
+    let args = PythonCallArgs::from_python(packed.as_any())?;
+    let mut leaves = args.leaves.iter();
+    let mut parts = Vec::new();
+    for tree in args.trees.iter() {
+        tree.append_jit_signature(py, &mut leaves, &mut parts)?;
+    }
+    let key = PyTuple::new(py, parts)?;
+    let entry = if let Some(entry) = cache.get_item(&key)? {
+        cache.call_method1("move_to_end", (&key,))?;
+        entry.extract::<Py<PythonJitSpecialization>>()?
+    } else {
+        let captured = resolve_python_tree_target(py, trace, &args)?;
+        let trees = captured
+            .trees
+            .ok_or_else(|| value_error("missing JIT output tree"))?;
+        let entry = Py::new(
+            py,
+            PythonJitSpecialization {
+                executable: fj_api::jit(captured.inner),
+                trees,
+            },
+        )?;
+        cache.set_item(&key, entry.bind(py))?;
+        if cache.len() > 128 {
+            cache.call_method1("popitem", (false,))?;
+        }
+        entry
+    };
+    let entry = entry.borrow(py);
+    let outputs = entry
+        .executable
+        .call(py_values_to_rust(args.leaves))
+        .map_err(runtime_error)?;
+    check_debug_nans_infs(&outputs)?;
+    let leaves = python_value_leaves(py, py_values_from_rust(outputs))?;
+    entry.trees.output.rebuild(py, &mut leaves.into_iter())
+}
+
 #[cfg(test)]
 fn py_jit(py: Python<'_>, target: &Bound<'_, PyAny>, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
     let args = PyList::new(py, args)?;
@@ -7728,6 +7867,13 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(random_logistic, m)?)?;
     m.add_function(wrap_pyfunction!(random_gamma, m)?)?;
     register_submodules(m)?;
+    m.add_function(wrap_pyfunction!(_jit_inline, m)?)?;
+    m.add_function(wrap_pyfunction!(_jit_cached, m)?)?;
+    m.py().run(
+        pyo3::ffi::c_str!(include_str!("jit.py")),
+        Some(&m.dict()),
+        None,
+    )?;
     Ok(())
 }
 
@@ -9047,6 +9193,88 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn reusable_python_jit_specializes_argument_trees_and_composes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+
+@fj.jit
+def affine(params, *, x):
+    traces.append(1)
+    y = params["w"] * x + params["b"]
+    return {"y": y, "aux": (x, None, [])}
+
+def evaluate(params, x):
+    result = affine(params, x=x)
+    assert isinstance(result["aux"], tuple) and result["aux"][1:] == (None, [])
+    return result["y"].tolist()
+
+assert evaluate({"w": 2, "b": 1}, 3) == 7
+with fj.no_tracing(True):
+    assert evaluate({"b": 5, "w": 4}, 6) == 29
+assert len(traces) == 1
+assert evaluate({"w": 2, "b": 1}, 3.5) == 8
+assert evaluate({"w": 2, "b": 1}, fj.Array.vector_f64([0, 3])) == [1, 7]
+assert len(traces) == 3
+assert evaluate({"w": 2, "b": 1, "unused": None}, 3) == 7
+assert len(traces) == 4
+
+with fj.no_execution(True):
+    try:
+        evaluate({"w": 2, "b": 1}, 3)
+    except RuntimeError as exc:
+        assert "execution is disabled" in str(exc)
+    else:
+        raise AssertionError("no_execution must also reject a warm JIT call")
+affine.clear_cache()
+assert evaluate({"w": 2, "b": 1}, 3) == 7 and len(traces) == 5
+fj.clear_caches()
+assert evaluate({"w": 2, "b": 1}, 3) == 7 and len(traces) == 6
+
+@fj.jit
+def square(x):
+    return x * x
+
+assert square(2).item() == 4
+with fj.disable_jit(True):
+    assert square(3) == 9
+assert square.__name__ == "square"
+single = fj.Array.scalar_f64(3.0)
+assert fj.grad(square, [single])[0].item() == 6.0
+
+@fj.jit
+def outer(x):
+    @fj.jit
+    def inner():
+        return square(x) + 1
+    return inner(), x
+
+answer = outer(single)
+assert isinstance(answer, tuple) and [v.item() for v in answer] == [10.0, 3.0]
+assert isinstance(fj.jit(lambda x: x + 1, [single]), list)
+
+@fj.jit
+def structure(x):
+    return 1 if isinstance(x, tuple) else 2
+
+assert structure((0,)).item() == 1 and structure([0]).item() == 2
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
