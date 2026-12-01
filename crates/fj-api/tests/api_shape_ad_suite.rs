@@ -31,6 +31,40 @@ fn bias_loss() -> Jaxpr {
 }
 
 #[test]
+fn default_hessian_preserves_large_f32_parameter_and_bias_curvature() {
+    // A 1e-5 finite-difference step disappears at this F32 magnitude. The
+    // larger case also exceeds the old graph-size threshold for exact AD.
+    for size in [2_usize, 192] {
+        let parameters: Vec<_> = (0..size).map(|i| 1_000_000.0 + i as f64 * 64.0).collect();
+        let args = vec![
+            tensor(DType::F32, &[size as u32], &parameters),
+            Value::scalar_f32(1_000_000.0),
+        ];
+        let wrapped = hessian(bias_loss());
+        let curvature = wrapped.call(args.clone()).unwrap();
+        let dim = size + 1;
+        assert_eq!(curvature.dtype(), DType::F64);
+        assert_eq!(curvature.as_tensor().unwrap().shape.dims, [dim as u32; 2]);
+        // d²sum((x+b)²)/dx_i² = 2, mixed x_i/b entries = 2,
+        // and the shared bias accumulates one curvature contribution per row.
+        let expected: Vec<_> = (0..dim * dim)
+            .map(|index| {
+                let (row, column) = (index / dim, index % dim);
+                if row == size && column == size {
+                    2.0 * size as f64
+                } else if row == column || row == size || column == size {
+                    2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        assert_values(&curvature, &expected);
+        assert_eq!(curvature, wrapped.call_symbolic(args).unwrap());
+    }
+}
+
+#[test]
 fn value_and_grad_preserves_auxiliary_outputs_through_jit_and_vmap() {
     let mut f = bias_loss();
     // Reducing one explicit axis yields a scalar only at the per-example rank.

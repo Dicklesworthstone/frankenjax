@@ -525,6 +525,11 @@ pub fn jacrev(jaxpr: Jaxpr) -> JacobianWrapped {
     }
 }
 
+/// Wrap a scalar-output [`Jaxpr`] for dense Hessians and Hessian-vector products.
+///
+/// [`HessianWrapped::call`] prefers exact differentiation. Use
+/// [`HessianWrapped::call_symbolic`] to require exact symbolic differentiation
+/// without a numerical fallback.
 #[must_use]
 pub fn hessian(jaxpr: Jaxpr) -> HessianWrapped {
     HessianWrapped { jaxpr }
@@ -1033,7 +1038,11 @@ fn has_custom_vjp_rule(
     compile_options: &BTreeMap<String, String>,
 ) -> bool {
     private_rule_key
-        .or_else(|| compile_options.get(CUSTOM_VJP_RULE_KEY_OPTION).map(String::as_str))
+        .or_else(|| {
+            compile_options
+                .get(CUSTOM_VJP_RULE_KEY_OPTION)
+                .map(String::as_str)
+        })
         .is_some_and(|key| !key.is_empty())
 }
 
@@ -2875,6 +2884,12 @@ impl JacobianWrapped {
 }
 
 impl HessianWrapped {
+    /// Compute a dense F64 Hessian with input coordinates flattened in argument order.
+    ///
+    /// Exact differentiation is attempted regardless of input or graph size.
+    /// Programs without a supported exact lowering may use central differences
+    /// of their gradients. [`Self::call_symbolic`] requires an exact result and
+    /// returns an error when symbolic differentiation is unsupported.
     pub fn call(&self, args: Vec<Value>) -> Result<Value, ApiError> {
         fj_ad::hessian_jaxpr(&self.jaxpr, &args).map_err(ApiError::from)
     }
