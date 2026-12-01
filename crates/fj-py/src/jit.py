@@ -10,6 +10,7 @@ _jit_immediate = jit
 _jit_cache_clearers = _WeakSet()
 _grad_immediate = grad
 _value_and_grad_immediate = value_and_grad
+_vmap_immediate = vmap
 
 
 def jit(target, args=_jit_missing):
@@ -90,6 +91,34 @@ def value_and_grad(target, args=_jit_missing, *, argnums=None, has_aux=False):
             target, args, argnums=argnums, has_aux=has_aux
         )
     return _gradient_transform(target, argnums, has_aux, True)
+
+
+def vmap(target, args=_jit_missing, *, in_axes=0, out_axes=0, axis_size=None):
+    """Vectorize a callable, or execute the existing vmap(target, args) form.
+
+    Integer or None axes broadcast over argument/output trees; container axis
+    specifications must be tree prefixes. Keyword leaves always map over axis
+    zero. Negative axes, empty batches, nested mapping, JIT and gradients are
+    supported. When no input is mapped, provide axis_size explicitly. An
+    unmapped output may use out_axes=None; integer axes broadcast it instead.
+    """
+    if args is not _jit_missing:
+        return _vmap_immediate(
+            target, args, in_axes=in_axes, out_axes=out_axes, axis_size=axis_size
+        )
+    if not callable(target):
+        raise TypeError("vmap(target) requires a callable")
+
+    def trace(*packed):
+        return target(*packed[:-1], **packed[-1])
+
+    @_wraps(target)
+    def mapped(*positional, **keywords):
+        return _vmap_callable(
+            trace, positional, keywords, in_axes, out_axes, axis_size
+        )
+
+    return mapped
 
 
 def _with_jit_cache_reset(reset):

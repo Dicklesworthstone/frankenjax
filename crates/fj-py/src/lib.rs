@@ -6661,7 +6661,7 @@ fn normalize_tree_argnums(
     Ok(normalized)
 }
 
-fn trace_python_gradient(
+fn trace_python_callable(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
     input_trees: &[PythonTree],
@@ -6689,8 +6689,247 @@ fn trace_python_gradient(
     );
     let (closed, captures) =
         traced.map_err(|error| captured_py_err.unwrap_or_else(|| trace_error_to_py_err(error)))?;
-    let output_tree = output_tree.ok_or_else(|| value_error("missing gradient output tree"))?;
+    let output_tree = output_tree.ok_or_else(|| value_error("missing callable output tree"))?;
     Ok((closed.into_executable_jaxpr(), output_tree, captures))
+}
+
+/// Axis specifications are tree prefixes: an integer or None applies to all
+/// leaves below that node. None here is an unmapped prefix, unlike a value-tree
+/// None, which contributes no numerical leaves.
+fn append_python_map_axes(
+    py: Python<'_>,
+    axes: &Bound<'_, PyAny>,
+    tree: &PythonTree,
+    name: &str,
+    output: &mut Vec<Option<isize>>,
+) -> PyResult<()> {
+    if axes.is_none() || axes.is_instance_of::<PyInt>() {
+        let axis = if axes.is_none() {
+            None
+        } else {
+            Some(axes.extract::<isize>()?)
+        };
+        output.extend(std::iter::repeat_n(axis, tree.num_leaves()));
+        return Ok(());
+    }
+    match tree {
+        PythonTree::Tuple(children) => {
+            let axes = axes.downcast::<PyTuple>().map_err(|_| {
+                value_error(format!(
+                    "{name} must be a tree prefix of the value structure"
+                ))
+            })?;
+            if axes.len() != children.len() {
+                return Err(value_error(format!(
+                    "{name} tuple length must match the value structure"
+                )));
+            }
+            for (axis, child) in axes.iter().zip(children) {
+                append_python_map_axes(py, &axis, child, name, output)?;
+            }
+        }
+        PythonTree::List(children) => {
+            let axes = axes.downcast::<PyList>().map_err(|_| {
+                value_error(format!(
+                    "{name} must be a tree prefix of the value structure"
+                ))
+            })?;
+            if axes.len() != children.len() {
+                return Err(value_error(format!(
+                    "{name} list length must match the value structure"
+                )));
+            }
+            for (axis, child) in axes.iter().zip(children) {
+                append_python_map_axes(py, &axis, child, name, output)?;
+            }
+        }
+        PythonTree::Dict(children) => {
+            let axes = axes.downcast::<PyDict>().map_err(|_| {
+                value_error(format!(
+                    "{name} must be a tree prefix of the value structure"
+                ))
+            })?;
+            if axes.len() != children.len() {
+                return Err(value_error(format!(
+                    "{name} dictionary keys must match the value structure"
+                )));
+            }
+            for (key, child) in children {
+                let axis = axes.get_item(key.bind(py))?.ok_or_else(|| {
+                    value_error(format!(
+                        "{name} dictionary keys must match the value structure"
+                    ))
+                })?;
+                append_python_map_axes(py, &axis, child, name, output)?;
+            }
+        }
+        PythonTree::Leaf | PythonTree::None => {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{name} leaves must be integers or None and match the value structure"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Vectorize numerical IR before evaluating it or embedding it in an enclosing
+/// transform. Captures stay explicit unmapped inputs; no example row is read,
+/// including for a zero-length batch.
+#[pyfunction(signature = (target, positional, keywords, in_axes, out_axes, axis_size))]
+fn _vmap_callable(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    positional: &Bound<'_, PyTuple>,
+    keywords: &Bound<'_, PyDict>,
+    in_axes: &Bound<'_, PyAny>,
+    out_axes: &Bound<'_, PyAny>,
+    axis_size: Option<usize>,
+) -> PyResult<Py<PyAny>> {
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    if axis_size.is_some_and(|size| u32::try_from(size).is_err()) {
+        return Err(value_error(
+            "vmap axis_size exceeds the supported dimension range",
+        ));
+    }
+    let mut inputs = Vec::new();
+    let mut trees = Vec::new();
+    for arg in positional
+        .iter()
+        .chain(std::iter::once(keywords.as_any().clone()))
+    {
+        trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
+            inputs.push(PythonTraceInput::from_python(leaf)?);
+            Ok(())
+        })?);
+    }
+    let mut axes = Vec::with_capacity(inputs.len());
+    if in_axes.is_none() || in_axes.is_instance_of::<PyInt>() {
+        for tree in &trees[..positional.len()] {
+            append_python_map_axes(py, in_axes, tree, "in_axes", &mut axes)?;
+        }
+    } else {
+        // JAX accepts a tuple or list at the positional-arguments root. Inside
+        // each argument, container types and dictionary keys must match.
+        let specs = if let Ok(tuple) = in_axes.downcast::<PyTuple>() {
+            tuple.iter().collect::<Vec<_>>()
+        } else if let Ok(list) = in_axes.downcast::<PyList>() {
+            list.iter().collect::<Vec<_>>()
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "in_axes must be an integer, None, or a tuple/list matching positional arguments",
+            ));
+        };
+        if specs.len() != positional.len() {
+            return Err(value_error(
+                "in_axes length must match the number of positional arguments",
+            ));
+        }
+        for (spec, tree) in specs.iter().zip(&trees) {
+            append_python_map_axes(py, spec, tree, "in_axes", &mut axes)?;
+        }
+    }
+    // Keyword argument leaves always map over the leading axis, independently
+    // of the positional in_axes specification.
+    axes.extend(std::iter::repeat_n(
+        Some(0),
+        trees[positional.len()].num_leaves(),
+    ));
+    let mut full_avals = inputs
+        .iter()
+        .map(PythonTraceInput::aval)
+        .collect::<Vec<_>>();
+    let mut example_avals = full_avals.clone();
+    let mut normalized_axes = Vec::with_capacity(axes.len());
+    let mut batch_size = axis_size;
+    for (aval, axis) in example_avals.iter_mut().zip(axes) {
+        let axis = axis
+            .map(|axis| normalize_axis(axis, aval.shape.rank()))
+            .transpose()?;
+        if let Some(axis) = axis {
+            let extent = aval.shape.dims.remove(axis) as usize;
+            if let Some(expected) = batch_size
+                && expected != extent
+            {
+                return Err(value_error(format!(
+                    "vmap expected a mapped axis of size {expected}, got {extent}"
+                )));
+            }
+            batch_size = Some(extent);
+        }
+        normalized_axes.push(axis);
+    }
+    let batch_size = batch_size
+        .ok_or_else(|| value_error("vmap requires a mapped input or an explicit axis_size"))?;
+    let (jaxpr, output_tree, captures) =
+        trace_python_callable(py, target, &trees, example_avals.clone())?;
+    for capture in &captures {
+        example_avals.push(capture.aval().clone());
+        full_avals.push(capture.aval().clone());
+        normalized_axes.push(None);
+    }
+    let var_avals =
+        fj_trace::infer_jaxpr_var_avals(&jaxpr, &example_avals).map_err(trace_error_to_py_err)?;
+    let mut output_axes = Vec::new();
+    append_python_map_axes(py, out_axes, &output_tree, "out_axes", &mut output_axes)?;
+    let output_axes = output_axes
+        .into_iter()
+        .zip(&jaxpr.outvars)
+        .map(|(axis, var)| {
+            let aval = var_avals
+                .get(var)
+                .ok_or_else(|| value_error("missing vmap output shape"))?;
+            axis.map(|axis| normalize_axis(axis, aval.shape.rank() + 1))
+                .transpose()
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let input_avals = full_avals
+        .iter()
+        .map(|aval| fj_core::AbstractValue {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    let program = fj_api::batch_jaxpr_with_avals(
+        &jaxpr,
+        &input_avals,
+        &normalized_axes,
+        &output_axes,
+        batch_size,
+    )
+    .map_err(value_error)?;
+    let outputs = if staged {
+        let mut operands = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        operands.extend(captures);
+        fj_trace::inline_jaxpr(&program, &operands)
+            .map_err(trace_error_to_py_err)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        let values = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        python_value_leaves(
+            py,
+            py_values_from_rust(execute_jaxpr_with_scopes(program, values)?),
+        )?
+    };
+    output_tree.rebuild(py, &mut outputs.into_iter())
 }
 
 /// Trace and differentiate a callable before either evaluating its derivative
@@ -6758,7 +6997,7 @@ fn _grad_callable(
             ));
         }
     }
-    let (jaxpr, output_tree, captures) = trace_python_gradient(py, target, &trees, avals.clone())?;
+    let (jaxpr, output_tree, captures) = trace_python_callable(py, target, &trees, avals.clone())?;
     match (&output_tree, has_aux) {
         (PythonTree::Leaf, false) => {}
         (PythonTree::List(children) | PythonTree::Tuple(children), true)
@@ -8442,6 +8681,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_jit_inline, m)?)?;
     m.add_function(wrap_pyfunction!(_jit_cached, m)?)?;
     m.add_function(wrap_pyfunction!(_grad_callable, m)?)?;
+    m.add_function(wrap_pyfunction!(_vmap_callable, m)?)?;
     m.py().run(
         pyo3::ffi::c_str!(include_str!("jit.py")),
         Some(&m.dict()),
@@ -9766,6 +10006,181 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_callable_vmap_preserves_tree_axes_keywords_and_jit_cache() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+def summarize(row, *, offset):
+    traces.append(row.shape)
+    return {"pair": (row + offset, None), "sum": row.sum()}
+
+mapped = fj.jit(fj.vmap(
+    summarize, in_axes=-1, out_axes={"pair": (-1, None), "sum": 0}
+))
+x = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape((2, 3))
+offset = fj.Array.vector_f64([10, 20, 30])
+result = mapped(x, offset=offset)
+assert result["pair"][0].shape == (2, 3)
+assert result["pair"][0].ravel().tolist() == [11, 22, 33, 14, 25, 36]
+assert result["pair"][1] is None
+assert result["sum"].tolist() == [5, 7, 9]
+changed = x + 1
+with fj.no_tracing(True):
+    result = mapped(changed, offset=offset)
+assert result["sum"].tolist() == [7, 9, 11]
+assert traces == [(2,)]
+
+parameters = {"varying": {"x": x}, "fixed": [fj.Array.scalar_f64(5), None]}
+result = fj.vmap(
+    lambda p: {"value": p["varying"]["x"] + p["fixed"][0],
+               "fixed": (p["fixed"][0] * 2, None)},
+    in_axes=({"varying": 0, "fixed": None},),
+    out_axes={"value": 0, "fixed": None},
+)(parameters)
+assert result["value"].shape == (2, 3)
+assert result["value"].ravel().tolist() == [6, 7, 8, 9, 10, 11]
+assert result["fixed"][0].shape == () and result["fixed"][0].item() == 10
+assert result["fixed"][1] is None
+
+# The established immediate form continues returning its flat result list.
+assert fj.vmap(lambda t: t * t, [offset])[0].tolist() == [100, 400, 900]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_vmap_composes_per_example_gradients_and_nested_captures() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+features = fj.Array.vector_f64([1, 0, -1, 0, 0, 1, 0, -1]).reshape((4, 2))
+targets = fj.Array.vector_f64([3, -1, -2, 4])
+parameters = {"w": fj.Array.vector_f64([0, 0]), "b": fj.Array.scalar_f64(0)}
+
+def loss(p, x, y):
+    error = fj.einsum("i,i->", p["w"], x) + p["b"] - y
+    return error * error
+
+per_example = fj.jit(fj.vmap(fj.value_and_grad(loss), in_axes=(None, 0, 0)))
+losses, gradients = per_example(parameters, features, targets)
+assert losses.tolist() == [9, 1, 4, 16]
+assert gradients["w"].shape == (4, 2)
+assert gradients["w"].ravel().tolist() == [-6, 0, -2, 0, 0, 4, 0, 8]
+assert gradients["b"].tolist() == [-6, 2, 4, -8]
+average_gradient = fj.jit(fj.grad(
+    lambda p: fj.vmap(loss, in_axes=(None, 0, 0))(p, features, targets).sum() / 4
+))(parameters)
+assert average_gradient["w"].tolist() == [-2, 3]
+assert average_gradient["b"].item() == -2
+
+# The mapped body closes over the outer differentiated input. Its dependence
+# must remain in the transformed graph through both first and second grads.
+def captured_loss(scale):
+    return fj.vmap(lambda row: (row * scale).sum())(features).square().sum()
+assert fj.jit(fj.grad(captured_loss))(2.0).item() == 16
+assert fj.jit(fj.grad(fj.grad(captured_loss)))(2.0).item() == 8
+
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape((2, 3))
+nested = fj.jit(fj.vmap(fj.vmap(lambda t: t * t), out_axes=1))
+assert nested(matrix).shape == (3, 2)
+assert nested(matrix).ravel().tolist() == [1, 16, 4, 25, 9, 36]
+gradient = fj.jit(fj.grad(
+    lambda m: fj.vmap(fj.vmap(lambda t: t * t))(m).sum()
+))(matrix)
+assert gradient.ravel().tolist() == [2, 4, 6, 8, 10, 12]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_vmap_handles_empty_batches_unmapped_outputs_and_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+empty = fj.Array.vector_f64([]).reshape((0, 2))
+mapped = fj.jit(fj.vmap(lambda row: {"loss": row.sum(), "constant": 3.0}))
+result = mapped(empty)
+assert result["loss"].shape == (0,) and result["loss"].tolist() == []
+assert result["constant"].shape == (0,) and result["constant"].tolist() == []
+assert fj.vmap(lambda row: {"empty": None, "list": []})(empty) == {"empty": None, "list": []}
+
+shared = fj.Array.vector_f64([2, 3])
+unmapped, repeated = fj.vmap(
+    lambda x: (x * 2, x), in_axes=None, out_axes=(None, 0), axis_size=0
+)(shared)
+assert unmapped.tolist() == [4, 6]
+assert repeated.shape == (0, 2) and repeated.tolist() == []
+constant = fj.jit(lambda: fj.vmap(lambda: 4.0, in_axes=None, axis_size=3)())()
+assert constant.tolist() == [4, 4, 4]
+
+identical = fj.Array.vector_f64([1, 1])
+invalid = [
+    lambda: fj.vmap(lambda x: x, out_axes=None)(identical),
+    lambda: fj.vmap(lambda x: x, in_axes=None)(shared),
+    lambda: fj.vmap(lambda x: x, axis_size=3)(shared),
+    lambda: fj.vmap(lambda x: x, in_axes=(0, 0))(shared),
+    lambda: fj.vmap(lambda x: x, in_axes=2)(shared),
+    lambda: fj.vmap(lambda x: x, out_axes=2)(shared),
+    lambda: fj.vmap(lambda p: p["x"], in_axes=({"wrong": 0},))({"x": shared}),
+    lambda: fj.vmap(lambda p: p[0], in_axes=((0,),))([shared]),
+    lambda: fj.vmap(lambda x: (x,), out_axes={"wrong": 0})(shared),
+]
+for operation in invalid:
+    try:
+        operation()
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError('vmap accepted invalid axis semantics')
+
+def raises(x):
+    raise LookupError('original vmap callback failure')
+try:
+    fj.jit(fj.vmap(raises))(shared)
+except LookupError as error:
+    assert 'original vmap callback' in str(error)
+else:
+    raise AssertionError('vmap lost the Python exception')
+assert fj.jit(fj.vmap(lambda x: x + 1))(shared).tolist() == [3, 4]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
