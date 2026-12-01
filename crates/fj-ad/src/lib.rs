@@ -14267,6 +14267,22 @@ impl SymbolicJaxprBuilder {
         self.emit_binary(Primitive::Add, current, Atom::Var(target_zero))
     }
 
+    fn emit_diagonal_mask(&mut self, n: u32) -> VarId {
+        let indices = self.emit(
+            Primitive::Iota,
+            SmallVec::new(),
+            BTreeMap::from([("length".to_owned(), n.to_string())]),
+        );
+        self.emit_unary_params(
+            Primitive::OneHot,
+            Atom::Var(indices),
+            BTreeMap::from([
+                ("num_classes".to_owned(), n.to_string()),
+                ("dtype".to_owned(), "bool".to_owned()),
+            ]),
+        )
+    }
+
     fn emit_row_col_indices(&mut self, mat: Atom) -> (VarId, VarId) {
         let ones = self.emit_ones_like(mat);
         let mut r_params = BTreeMap::new();
@@ -15425,6 +15441,33 @@ fn canonicalize_symbolic_outvars(
     outvars
 }
 
+/// Both the phase differential and its transpose depend on whether the
+/// matrix is real or complex. Require a validated square matrix binding.
+fn symbolic_slogdet_matrix(
+    eqn: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<(u32, DType), AdError> {
+    let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::Slogdet))?;
+    let [input] = eqn.inputs.as_slice() else {
+        return Err(AdError::InputArity {
+            expected: 1,
+            actual: eqn.inputs.len(),
+        });
+    };
+    if eqn.outputs.len() != 2 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Slogdet,
+            expected: 2,
+            actual: eqn.outputs.len(),
+        });
+    }
+    let aval = symbolic_atom_aval(input, avals)?;
+    match aval.shape.dims.as_slice() {
+        [n, m] if n == m && !is_non_differentiable_dtype(aval.dtype) => Ok((*n, aval.dtype)),
+        _ => Err(AdError::UnsupportedPrimitive(Primitive::Slogdet)),
+    }
+}
+
 fn emit_symbolic_jvp_equation(
     builder: &mut SymbolicJaxprBuilder,
     eqn: &fj_core::Equation,
@@ -15440,6 +15483,27 @@ fn emit_symbolic_jvp_equation(
     let params = &eqn.params;
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
+
+    if eqn.primitive == Primitive::Slogdet {
+        let (n, dtype) = symbolic_slogdet_matrix(eqn, var_avals)?;
+        let solution = builder.emit_binary(Primitive::Solve, p(0), t(0));
+        let mask = builder.emit_diagonal_mask(n);
+        let diagonal = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(mask),
+            Atom::Var(solution),
+            Atom::Lit(zero_literal_for_dtype(dtype)),
+        );
+        let trace = builder.emit_unary(Primitive::ReduceSum, Atom::Var(diagonal));
+        let sign = Atom::Var(p_out[0]);
+        if is_complex_dtype(dtype) {
+            let real = builder.emit_unary(Primitive::Real, Atom::Var(trace));
+            let imaginary = builder.emit_binary(Primitive::Sub, Atom::Var(trace), Atom::Var(real));
+            let phase = builder.emit_binary(Primitive::Mul, sign, Atom::Var(imaginary));
+            return Ok(vec![phase, real]);
+        }
+        return Ok(vec![builder.emit_zeros_like(sign), trace]);
+    }
 
     if eqn.primitive == Primitive::Scatter && symbolic_scatter_mode(params)? == "mul" {
         let inputs = symbolic_scatter_avals(eqn, var_avals)?;
@@ -16456,6 +16520,35 @@ fn emit_symbolic_vjp_outputs(
             expected_at_least: p_out.len(),
             actual: output_cotangents.len(),
         });
+    }
+
+    if eqn.primitive == Primitive::Slogdet {
+        let (n, dtype) = symbolic_slogdet_matrix(eqn, var_avals)?;
+        let log_seed = output_cotangents[1];
+        let phase_seed = output_cotangents[0].filter(|_| is_complex_dtype(dtype));
+        if !need_input[0] || (log_seed.is_none() && phase_seed.is_none()) {
+            return Ok(vec![None]);
+        }
+        let log_weight = log_seed.unwrap_or_else(|| builder.emit_zeros_like(Atom::Var(p_out[1])));
+        let weight = match phase_seed {
+            Some(seed) => {
+                let phase =
+                    builder.emit_binary(Primitive::Mul, Atom::Var(seed), Atom::Var(p_out[0]));
+                let imag = builder.emit_unary(Primitive::Imag, Atom::Var(phase));
+                builder.emit_binary(Primitive::Complex, Atom::Var(log_weight), Atom::Var(imag))
+            }
+            None => log_weight,
+        };
+        let mask = builder.emit_diagonal_mask(n);
+        let rhs = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(mask),
+            Atom::Var(weight),
+            Atom::Lit(zero_literal_for_dtype(dtype)),
+        );
+        let transpose = builder.emit_unary(Primitive::Transpose, p_in[0].clone());
+        let grad = builder.emit_binary(Primitive::Solve, Atom::Var(transpose), Atom::Var(rhs));
+        return Ok(vec![Some(grad)]);
     }
 
     if is_symbolic_product(eqn) {
@@ -22898,7 +22991,25 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_multi_output_without_rule_fails_closed() {
+    fn symbolic_logabsdet_hvp_transposes_the_direction() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(3)],
+            vec![multi_ad_equation(Primitive::Slogdet, &[1], &[2, 3])],
+        );
+        let a = tensor_f64(&[2, 2], &[2.0, 0.0, 0.0, 4.0]);
+        let da = tensor_f64(&[2, 2], &[4.0, 2.0, -4.0, 8.0]);
+        let avals = symbolic_input_avals(std::slice::from_ref(&a));
+        let hvp = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+        hvp.validate_well_formed().unwrap();
+        let out = fj_interpreters::eval_jaxpr(&hvp, &[a, da]).unwrap();
+        // d(A^{-T}) = -A^{-T} dA^T A^{-T}.
+        assert_tensor_f64(&out[0], &[2, 2], &[-1.0, 0.5, -0.25, -0.5]);
+    }
+
+    #[test]
+    fn symbolic_slogdet_without_matrix_binding_fails_closed() {
         let mut f = Jaxpr::new(
             vec![VarId(1)],
             vec![],
@@ -37062,11 +37173,18 @@ mod tests {
             vec![VarId(1), VarId(2)],
             vec![multi_ad_equation(Primitive::Slogdet, &[0], &[1, 2])],
         );
-        for (dtype, real_dtype) in [(DType::Complex64, DType::F32), (DType::Complex128, DType::F64)] {
+        for (dtype, real_dtype) in [
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+        ] {
             let matrix = |data: [(f64, f64); 4]| {
                 Value::Tensor(
-                    TensorValue::new_complex_values(dtype, Shape { dims: vec![2, 2] }, data.to_vec())
-                        .unwrap(),
+                    TensorValue::new_complex_values(
+                        dtype,
+                        Shape { dims: vec![2, 2] },
+                        data.to_vec(),
+                    )
+                    .unwrap(),
                 )
             };
             let complex = |re: f64, im: f64| match dtype {
@@ -37076,11 +37194,18 @@ mod tests {
             // det(A) = 2i, tr(A^{-1} dA) = 1+i, hence dphase = -1.
             let a = matrix([(1.0, 1.0), (2.0, 0.0), (0.0, 0.0), (1.0, 1.0)]);
             let da = matrix([(1.0, 1.0), (0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]);
-            let forward = jvp(&f, std::slice::from_ref(&a), &[da]).unwrap();
+            let avals = symbolic_input_avals(std::slice::from_ref(&a));
+            let forward = jvp(&f, std::slice::from_ref(&a), std::slice::from_ref(&da)).unwrap();
+            let pushforward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            pushforward.validate_well_formed().unwrap();
+            let staged = fj_interpreters::eval_jaxpr(&pushforward, &[a.clone(), da]).unwrap();
+            assert_eq!(staged[..2], forward.primals);
+            assert_eq!(staged[2..], forward.tangents);
             let phase = forward.tangents[0].as_scalar_literal().unwrap();
-            let (re, im) = phase.as_complex128().or_else(|| {
-                phase.as_complex64().map(|(r, i)| (f64::from(r), f64::from(i)))
-            }).unwrap();
+            let (re, im) = phase
+                .as_complex128()
+                .or_else(|| phase.as_complex64().map(|(r, i)| (f64::from(r), f64::from(i))))
+                .unwrap();
             assert_eq!(forward.tangents[0].dtype(), dtype);
             assert!((re + 1.0).hypot(im) < 1e-6);
             assert_eq!(forward.tangents[1].dtype(), real_dtype);
@@ -37091,11 +37216,33 @@ mod tests {
                 complex(2.0, 3.0),
                 Value::Scalar(literal_from_f64_for_dtype(real_dtype, -0.5)),
             ];
-            let grads = vjp_jaxpr_multi(&f, &[a], &seeds).unwrap();
+            let grads = vjp_jaxpr_multi(&f, std::slice::from_ref(&a), &seeds).unwrap();
+            let pullback = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            pullback.validate_well_formed().unwrap();
+            // Only logabsdet is live in a real-valued loss. Its real unit
+            // seed promotes to the complex matrix dtype in the weighted identity.
+            let mut loss = f.clone();
+            loss.outvars.remove(0);
+            let grad_loss = build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            grad_loss.validate_well_formed().unwrap();
+            let log_only = fj_interpreters::eval_jaxpr(&grad_loss, std::slice::from_ref(&a)).unwrap();
+            assert_eq!(log_only[0].dtype(), dtype);
+            let inverse_transpose = [(0.5, -0.5), (0.0, 0.0), (0.0, 1.0), (0.5, -0.5)];
+            let actual = extract_complex_elems(&log_only[0]).unwrap();
+            for ((re, im), (r, i)) in actual.into_iter().zip(inverse_transpose) {
+                assert!((re - r).hypot(im - i) < 1e-6);
+            }
+
+            let bindings = [a, seeds[0].clone(), seeds[1].clone()];
+            let staged = fj_interpreters::eval_jaxpr(&pullback, &bindings).unwrap();
+            assert_eq!(staged[0].dtype(), dtype);
             assert_eq!(grads[0].dtype(), dtype);
             let expected = [(0.75, 1.25), (0.0, 0.0), (-2.0, -0.5), (0.75, 1.25)];
-            for ((re, im), (r, i)) in extract_complex_elems(&grads[0]).unwrap().into_iter().zip(expected) {
-                assert!((re - r).hypot(im - i) < 1e-6);
+            for grad in [&grads[0], &staged[0]] {
+                let actual = extract_complex_elems(grad).unwrap();
+                for ((re, im), (r, i)) in actual.into_iter().zip(expected) {
+                    assert!((re - r).hypot(im - i) < 1e-6);
+                }
             }
         }
     }
