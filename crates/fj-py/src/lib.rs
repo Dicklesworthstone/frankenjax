@@ -7613,7 +7613,7 @@ fn py_linalg_norm(
     dispatch_unary_op(py, x, |t| t.norm(axis))
 }
 
-/// Contract one or two array operands by labeled axes.
+/// Contract array operands by labeled axes, with broadcasting and diagonal selection.
 #[pyfunction(name = "einsum", signature = (subscripts, *operands))]
 fn py_einsum<'py>(
     py: Python<'py>,
@@ -9230,6 +9230,8 @@ def product(x):
 
 assert product(b).ravel().tolist() == [10, 15, 22, 30]
 assert product(b + b).ravel().tolist() == [20, 30, 44, 60]
+weights = fj.Array.vector_f64([2, 3])
+assert fj.einsum("ij,jk,k->i", a, b, weights).tolist() == [65, 134]
 (g,) = fj.grad(lambda x: product(x).sum(), [b])
 assert g.shape == (3, 2) and g.ravel().tolist() == [5, 5, 7, 7, 9, 9]
 "#
