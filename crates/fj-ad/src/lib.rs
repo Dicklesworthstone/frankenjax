@@ -3116,20 +3116,7 @@ fn dot_pullbacks(
             .join(",")
     }
 
-    let axes = |key: &str| -> Result<Vec<usize>, AdError> {
-        let raw = params.get(key).map_or("", String::as_str);
-        if raw.trim().is_empty() {
-            return Ok(vec![]);
-        }
-        raw.split(',')
-            .map(|s| {
-                s.trim()
-                    .parse()
-                    .map_err(|_| AdError::EvalFailed(format!("invalid {key} axis {s:?}")))
-            })
-            .collect()
-    };
-    let (lc, rc, lb, rb) = if primitive == Primitive::Dot {
+    let (lc, rc, lb, rb, lf, rf) = if primitive == Primitive::Dot {
         if lhs.rank() == 0 || rhs.rank() == 0 {
             return Ok(std::array::from_fn(|_| DotPullback {
                 primitive: Primitive::Mul,
@@ -3137,45 +3124,31 @@ fn dot_pullbacks(
                 transpose: None,
             }));
         }
+        let left = lhs.rank() - 1;
+        let right = rhs.rank().saturating_sub(2);
+        if lhs.dims[left] != rhs.dims[right] {
+            return Err(AdError::EvalFailed("paired dot axes have unequal sizes".to_owned()));
+        }
         (
-            vec![lhs.rank() - 1],
-            vec![rhs.rank().saturating_sub(2)],
+            vec![left],
+            vec![right],
             vec![],
             vec![],
+            (0..left).collect(),
+            (0..rhs.rank()).filter(|&axis| axis != right).collect(),
         )
     } else {
+        let dims = fj_core::DotGeneralDimensions::from_params(lhs, rhs, params)
+            .map_err(AdError::EvalFailed)?;
         (
-            axes("lhs_contracting_dims")?,
-            axes("rhs_contracting_dims")?,
-            axes("lhs_batch_dims")?,
-            axes("rhs_batch_dims")?,
+            dims.lhs_contracting,
+            dims.rhs_contracting,
+            dims.lhs_batch,
+            dims.rhs_batch,
+            dims.lhs_free_dims,
+            dims.rhs_free_dims,
         )
     };
-    if lc.len() != rc.len() || lb.len() != rb.len() {
-        return Err(AdError::EvalFailed(
-            "unpaired dot_general dimension numbers".to_owned(),
-        ));
-    }
-    let free_axes = |shape: &Shape, contract: &[usize], batch: &[usize]| {
-        let mut used = vec![false; shape.rank()];
-        for &axis in contract.iter().chain(batch) {
-            if axis >= used.len() || std::mem::replace(&mut used[axis], true) {
-                return Err(AdError::EvalFailed(format!(
-                    "invalid or repeated dot_general axis {axis}"
-                )));
-            }
-        }
-        Ok((0..shape.rank()).filter(|&i| !used[i]).collect::<Vec<_>>())
-    };
-    let lf = free_axes(lhs, &lc, &lb)?;
-    let rf = free_axes(rhs, &rc, &rb)?;
-    for (&i, &j) in lc.iter().zip(&rc).chain(lb.iter().zip(&rb)) {
-        if lhs.dims[i] != rhs.dims[j] {
-            return Err(AdError::EvalFailed(
-                "paired dot_general axes have unequal sizes".to_owned(),
-            ));
-        }
-    }
     let batch: Vec<_> = (0..lb.len()).collect();
     let g_lf: Vec<_> = (lb.len()..lb.len() + lf.len()).collect();
     let g_rf: Vec<_> = (lb.len() + lf.len()..lb.len() + lf.len() + rf.len()).collect();
@@ -3242,6 +3215,21 @@ fn dot_pullbacks(
     ])
 }
 
+/// The transpose of promoting a real operand to a complex computation keeps
+/// the real part under JAX's Re(sum(g * dx)) cotangent pairing.
+fn project_linear_cotangent(value: Value, target: DType) -> Result<Value, AdError> {
+    if is_complex_dtype(value.dtype()) && is_real_float_dtype(target) {
+        eval_primitive(
+            Primitive::ConvertElementType,
+            &[value],
+            &BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]),
+        )
+        .map_err(|e| AdError::EvalFailed(e.to_string()))
+    } else {
+        unpromote_cotangent_to(value, target)
+    }
+}
+
 fn contraction_vjp(
     primitive: Primitive,
     inputs: &[Value],
@@ -3257,12 +3245,13 @@ fn contraction_vjp(
     {
         let pullback = |operand: &Value, other: &Value| {
             let product = value_mul(g, other)?;
-            if matches!((operand, other), (Value::Scalar(_), Value::Tensor(_))) {
+            let grad = if matches!((operand, other), (Value::Scalar(_), Value::Tensor(_))) {
                 eval_primitive(Primitive::ReduceSum, &[product], &BTreeMap::new())
-                    .map_err(|e| AdError::EvalFailed(e.to_string()))
+                    .map_err(|e| AdError::EvalFailed(e.to_string()))?
             } else {
-                Ok(product)
-            }
+                product
+            };
+            project_linear_cotangent(grad, operand.dtype())
         };
         return Ok(vec![
             pullback(&inputs[0], &inputs[1])?,
@@ -3294,7 +3283,7 @@ fn contraction_vjp(
                 primitive.as_str()
             )));
         }
-        grads.push(grad);
+        grads.push(project_linear_cotangent(grad, inputs[index].dtype())?);
     }
     Ok(grads)
 }
@@ -11323,21 +11312,9 @@ fn solve_vjp(
     if inputs[1].as_tensor().is_none_or(|b| b.rank() == 0) {
         db = unbroadcast_cotangent_to(db, &Shape::scalar())?;
     }
-    let project = |value: Value, target: DType| {
-        if is_complex_dtype(value.dtype()) && is_real_float_dtype(target) {
-            eval_primitive(
-                Primitive::ConvertElementType,
-                &[value],
-                &BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))
-        } else {
-            unpromote_cotangent_to(value, target)
-        }
-    };
     Ok(vec![
-        project(da, inputs[0].dtype())?,
-        project(db, inputs[1].dtype())?,
+        project_linear_cotangent(da, inputs[0].dtype())?,
+        project_linear_cotangent(db, inputs[1].dtype())?,
     ])
 }
 
@@ -18206,7 +18183,10 @@ fn build_reverse_jaxpr_internal(
                             in_dtype,
                             out_dtype,
                             !eqn.sub_jaxprs.is_empty(),
-                        ) || (matches!(eqn.primitive, Primitive::Solve | Primitive::TriangularSolve)
+                        ) || (matches!(
+                            eqn.primitive,
+                            Primitive::Dot | Primitive::DotGeneral | Primitive::Solve | Primitive::TriangularSolve
+                        )
                             && is_real_float_dtype(in_dtype)
                             && out_dtype.is_some_and(is_complex_dtype)) =>
                     {
@@ -23796,6 +23776,45 @@ mod tests {
 
         assert_tensor_f64(&grads[0], &[2, 3], &[-4.5, -5.5, -6.5, 38.0, 48.0, 58.0]);
         assert_tensor_f64(&grads[1], &[3, 2], &[8.5, 11.0, 11.0, 13.0, 13.5, 15.0]);
+    }
+
+    #[test]
+    fn mixed_complex_contractions_project_cotangents_to_real_inputs() {
+        let a = shaped_ad_value(DType::F32, &[2], &[2.0, -1.0]);
+        let b = Value::Tensor(TensorValue::new_complex_values(
+            DType::Complex64,
+            Shape::vector(2),
+            vec![(1.0, 3.0), (-2.0, 1.0)],
+        ).unwrap());
+        let seed = Value::scalar_complex64(2.0, -1.0);
+        for primitive in [Primitive::Dot, Primitive::DotGeneral] {
+            let mut eq = multi_ad_equation(primitive, &[0, 1], &[2]);
+            if primitive == Primitive::DotGeneral {
+                eq.params = BTreeMap::from([
+                    ("lhs_contracting_dims".to_owned(), "[0]".to_owned()),
+                    ("rhs_contracting_dims".to_owned(), "[0]".to_owned()),
+                    ("lhs_batch_dims".to_owned(), "[]".to_owned()),
+                    ("rhs_batch_dims".to_owned(), "[]".to_owned()),
+                ]);
+            }
+            let f = Jaxpr::new(vec![VarId(0), VarId(1)], vec![], vec![VarId(2)], vec![eq]);
+            for (real, complex) in [(0, 1), (1, 0)] {
+                let primals = if real == 0 { [a.clone(), b.clone()] } else { [b.clone(), a.clone()] };
+                let staged = build_vjp_jaxpr_with_avals(&f, &[0, 1], &symbolic_input_avals(&primals)).unwrap();
+                for (cotangent, scale) in [(seed.clone(), 1.0), (Value::scalar_complex64(0.0, 0.0), 0.0)] {
+                    let grads = vjp_jaxpr_multi(&f, &primals, std::slice::from_ref(&cotangent)).unwrap();
+                    let args = [primals[0].clone(), primals[1].clone(), cotangent];
+                    let symbolic = fj_interpreters::eval_jaxpr(&staged, &args).unwrap();
+                    for pair in [&grads, &symbolic] {
+                        // Re((2-i)*(1+3i))=5, Re((2-i)*(-2+i))=-3.
+                        assert_eq!(pair[real].dtype(), DType::F32);
+                        assert_eq!(pair[real].as_tensor().unwrap().to_f64_vec().unwrap(), [5.0 * scale, -3.0 * scale]);
+                        assert_eq!(pair[complex].dtype(), DType::Complex64);
+                        assert_eq!(extract_complex_elems(&pair[complex]).unwrap(), [(4.0 * scale, -2.0 * scale), (-2.0 * scale, scale)]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
