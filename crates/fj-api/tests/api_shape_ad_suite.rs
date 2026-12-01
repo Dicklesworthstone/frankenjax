@@ -1504,3 +1504,113 @@ fn strided_slice_model_gradients_compose_through_jit_vmap_and_higher_orders() {
         response.composition_proof.verify().unwrap();
     }
 }
+
+#[test]
+fn scatter_reduction_gradients_compose_through_jit_and_vmap() {
+    // All three updates to position zero participate in multiplication and
+    // extrema ties; overwrite assigns the derivative only to the last writer.
+    for dtype in [DType::F32, DType::F64] {
+        for (mode, updates, operand_grad, update_grad, doubled_operand_grad, doubled_update_grad) in [
+            (
+                "overwrite",
+                [7., 9., 11., 13.],
+                [0., 1., 0.],
+                [0., 0., 1., 1.],
+                [0., 1., 0.],
+                [0., 0., 1., 1.],
+            ),
+            (
+                "mul",
+                [0., 7., 11., 13.],
+                [0., 1., 13.],
+                [154., 0., 0., 5.],
+                [0., 1., 26.],
+                [1232., 0., 0., 10.],
+            ),
+            (
+                "min",
+                [2., 2., 2., 1.],
+                [0.25, 1., 0.],
+                [0.25, 0.25, 0.25, 1.],
+                [0.25, 1., 0.],
+                [0.25, 0.25, 0.25, 1.],
+            ),
+            (
+                "max",
+                [2., 2., 2., 7.],
+                [0.25, 1., 0.],
+                [0.25, 0.25, 0.25, 1.],
+                [0.25, 1., 0.],
+                [0.25, 0.25, 0.25, 1.],
+            ),
+        ] {
+            let mut scatter = equation(Primitive::Scatter, &[0, 1, 2], 3);
+            scatter.params.insert("mode".into(), mode.into());
+            let loss = Jaxpr::new(
+                vec![VarId(0), VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(4)],
+                vec![scatter, equation(Primitive::ReduceSum, &[3], 4)],
+            );
+            let indices = Value::vector_i64(&[0, 0, 0, 2]).unwrap();
+            let args = vec![
+                tensor(dtype, &[3], &[2., 3., 5.]),
+                indices.clone(),
+                tensor(dtype, &[4], &updates),
+            ];
+            let direct = grad(loss.clone())
+                .with_argnums(&[0, 2])
+                .call(args.clone())
+                .unwrap();
+            let symbolic = grad(loss.clone())
+                .with_argnums(&[0, 2])
+                .to_grad_jaxpr_with_avals(&input_avals(&args))
+                .unwrap();
+            let compiled = jit(symbolic).call(args.clone()).unwrap();
+            let composed = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+                .with_grad_argnums(&[0, 2])
+                .with_finite_diff_grad_fallback(false)
+                .call_with_evidence(args)
+                .unwrap();
+            composed.composition_proof.verify().unwrap();
+            for outputs in [&direct, &compiled, &composed.outputs] {
+                assert_eq!(outputs.len(), 2);
+                assert_eq!(outputs[0].dtype(), dtype);
+                assert_eq!(outputs[1].dtype(), dtype);
+                assert_values(&outputs[0], &operand_grad);
+                assert_values(&outputs[1], &update_grad);
+            }
+
+            let batch_updates: Vec<_> =
+                updates.into_iter().chain(updates.map(|u| 2. * u)).collect();
+            let batched = compose(loss, vec![Transform::Jit, Transform::Vmap, Transform::Grad])
+                .with_grad_argnums(&[0, 2])
+                .with_vmap_in_axes("0,none,0")
+                .with_vmap_out_axes("0,0")
+                .with_finite_diff_grad_fallback(false)
+                .call_with_evidence(vec![
+                    tensor(dtype, &[2, 3], &[2., 3., 5., 4., 6., 10.]),
+                    indices,
+                    tensor(dtype, &[2, 4], &batch_updates),
+                ])
+                .unwrap();
+            batched.composition_proof.verify().unwrap();
+            assert_eq!(batched.outputs[0].as_tensor().unwrap().shape.dims, [2, 3]);
+            assert_eq!(batched.outputs[1].as_tensor().unwrap().shape.dims, [2, 4]);
+            assert_values(
+                &batched.outputs[0],
+                &operand_grad
+                    .into_iter()
+                    .chain(doubled_operand_grad)
+                    .collect::<Vec<_>>(),
+            );
+            assert_values(
+                &batched.outputs[1],
+                &update_grad
+                    .into_iter()
+                    .chain(doubled_update_grad)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+}

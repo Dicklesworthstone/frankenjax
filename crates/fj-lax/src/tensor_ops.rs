@@ -5149,7 +5149,11 @@ pub(crate) fn eval_scatter(
     let index_mode = parse_index_mode(primitive, params, IndexMode::FillOrDrop)?;
     let dim0 = op_dims[0] as usize;
 
-    if expected_update_elems == 0 {
+    // There is no destination when the operand is empty, even in clip/promise
+    // mode. Resolve indices only after this check: clipping against dim0 == 0
+    // would underflow the upper bound or write into an empty output buffer.
+    // Keep this after all shape, dtype, combiner, and index-policy validation.
+    if expected_update_elems == 0 || operand.elements.is_empty() {
         return Ok(Value::Tensor(operand.clone()));
     }
 
@@ -26981,6 +26985,39 @@ mod tests {
             err.to_string().contains("updates must be a tensor"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn scatter_empty_operand_ignores_updates_after_validating_every_mode() {
+        for dtype in [DType::F32, DType::F64, DType::I64] {
+            let operand = Value::Tensor(TensorValue::new(dtype, Shape::vector(0), vec![]).unwrap());
+            let indices = Value::vector_i64(&[-1, 0, 100]).unwrap();
+            let literal = match dtype {
+                DType::F32 => Literal::from_f32(2.0),
+                DType::F64 => Literal::from_f64(2.0),
+                _ => Literal::I64(2),
+            };
+            let updates =
+                Value::Tensor(TensorValue::new(dtype, Shape::vector(3), vec![literal; 3]).unwrap());
+            let inputs = [operand.clone(), indices, updates];
+            for mode in ["overwrite", "add", "mul", "min", "max"] {
+                for index_mode in [
+                    "clip",
+                    "fill",
+                    "drop",
+                    "fill_or_drop",
+                    "promise",
+                    "promise_in_bounds",
+                ] {
+                    let parameters = params(&[("mode", mode), ("index_mode", index_mode)]);
+                    assert_eq!(eval_scatter(&inputs, &parameters).unwrap(), operand);
+                }
+            }
+            assert!(eval_scatter(&inputs, &params(&[("mode", "unknown")])).is_err());
+            assert!(eval_scatter(&inputs, &params(&[("index_mode", "unknown")])).is_err());
+            let malformed = [inputs[0].clone(), inputs[1].clone(), Value::Scalar(literal)];
+            assert!(eval_scatter(&malformed, &BTreeMap::new()).is_err());
+        }
     }
 
     // ── scatter combiner modes: scatter_max / scatter_min / scatter_mul (jax.lax) ──

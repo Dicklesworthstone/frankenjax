@@ -5628,8 +5628,16 @@ pub fn vjp(
             Ok(vec![scattered])
         }
         Primitive::Scatter => {
-            // VJP of scatter: gradient of operand = g with scattered positions zeroed out,
-            // gradient of updates = gather g at the scattered indices.
+            if params
+                .get("mode")
+                .map(String::as_str)
+                .unwrap_or("overwrite")
+                != "add"
+            {
+                return scatter_nonadd_vjp(inputs, g, params);
+            }
+            // Scatter-add retains the operand and gathers each update's
+            // cotangent using the same out-of-bounds policy as the primal.
             let indices = &inputs[1];
             // Build slice_sizes for gather: [1, g.dims[1], g.dims[2], ...]
             let g_shape = match g {
@@ -5665,24 +5673,11 @@ pub fn vjp(
                 gather_with_zero_fill(g, indices, &gather_params)?
             };
 
-            // Grad w.r.t. operand depends on the scatter mode.
-            let mode = params
-                .get("mode")
-                .map(|s| s.as_str())
-                .unwrap_or("overwrite");
-            let grad_operand = if mode == "add" {
-                // If it was an add, the operand passes gradient 1.0 everywhere.
-                g.clone()
-            } else {
-                // If overwrite, operand gradient at scattered positions is zero.
-                zero_scattered_positions(g, indices)?
-            };
-
             // scatter inputs are [operand, indices, updates]; return one
             // cotangent per input. The middle (indices) is non-differentiable —
             // omitting it shifted grad_updates onto the indices slot and left
             // the updates input with no gradient at all.
-            Ok(vec![grad_operand, zeros_like(indices), grad_updates])
+            Ok(vec![g.clone(), zeros_like(indices), grad_updates])
         }
         Primitive::Clamp => {
             // JAX order is clamp(min, operand, max). Its subgradients are
@@ -10008,77 +10003,366 @@ fn make_conv_grad_pair(
     Ok(vec![grad_lhs, grad_rhs])
 }
 
-/// Zero out the slices in `g` at the positions indicated by `indices`.
-/// Used in Scatter VJP: the operand gradient must be zero at positions
-/// where scatter overwrote the operand's values.
-fn zero_scattered_positions(g: &Value, indices: &Value) -> Result<Value, AdError> {
-    let g_tensor = match g {
-        Value::Tensor(t) => t,
-        Value::Scalar(_) => return Ok(Value::Scalar(Literal::from_f64(0.0))),
-    };
+#[derive(Clone, Copy)]
+enum ScatterNonaddMode {
+    Overwrite,
+    Mul,
+    Min,
+    Max,
+}
 
-    let index_vals: Vec<usize> = match indices {
-        Value::Scalar(lit) => {
-            let v = lit
-                .as_f64()
-                .ok_or_else(|| AdError::EvalFailed("non-numeric index".into()))?;
-            if !v.is_finite() || v < 0.0 {
-                return Err(AdError::EvalFailed(format!(
-                    "scatter index must be a non-negative finite number, got {v}"
-                )));
-            }
-            vec![v as usize]
-        }
-        Value::Tensor(t) => t
-            .elements
-            .iter()
-            .map(|lit| {
-                let v = lit
-                    .as_f64()
-                    .ok_or_else(|| AdError::EvalFailed("non-numeric index".into()))?;
-                if !v.is_finite() || v < 0.0 {
-                    return Err(AdError::EvalFailed(format!(
-                        "scatter index must be a non-negative finite number, got {v}"
-                    )));
-                }
-                Ok(v as usize)
-            })
-            .collect::<Result<_, _>>()?,
-    };
+struct ScatterAdLayout {
+    mode: ScatterNonaddMode,
+    output: TensorValue,
+    row_width: usize,
+    // Each group keeps the original update order after resolving its indices.
+    // Clipped indices may collide even when the raw indices were distinct.
+    groups: BTreeMap<usize, Vec<usize>>,
+}
 
-    let rank = g_tensor.shape.rank();
-    if rank == 0 {
-        return Ok(Value::Scalar(Literal::from_f64(0.0)));
+fn scatter_value_elements(value: &Value) -> Vec<Literal> {
+    match value {
+        Value::Scalar(literal) => vec![*literal],
+        Value::Tensor(tensor) => tensor.elements.to_vec(),
     }
+}
 
-    let dims = &g_tensor.shape.dims;
-    // Elements per axis-0 slice: product of dims[1..]
-    let tail_dims = dims[1..].iter().map(|d| *d as usize).collect::<Vec<_>>();
-    let slice_elems = ad_checked_usize_product("scatter VJP slice", &tail_dims)?.max(1);
-
-    let mut elements = g_tensor.elements.to_vec();
-    for &idx in &index_vals {
-        if idx < dims[0] as usize {
-            let base = idx.checked_mul(slice_elems).ok_or_else(|| {
-                AdError::EvalFailed("scatter VJP slice base overflows usize".to_owned())
-            })?;
-            for j in 0..slice_elems {
-                let Some(pos) = base.checked_add(j) else {
+fn scatter_ad_layout(
+    primals: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<ScatterAdLayout, AdError> {
+    // Validate the complete primal contract, including update shape/dtype and
+    // index policy, even when the result or update slices have no elements.
+    let output = eval_primitive(Primitive::Scatter, primals, params)
+        .map_err(|error| AdError::EvalFailed(error.to_string()))?;
+    let Value::Tensor(output) = output else {
+        return Err(AdError::EvalFailed(
+            "scatter requires a tensor operand".to_owned(),
+        ));
+    };
+    let mode = match params
+        .get("mode")
+        .map(String::as_str)
+        .unwrap_or("overwrite")
+    {
+        "overwrite" => ScatterNonaddMode::Overwrite,
+        "mul" => ScatterNonaddMode::Mul,
+        "min" => ScatterNonaddMode::Min,
+        "max" => ScatterNonaddMode::Max,
+        other => {
+            return Err(AdError::EvalFailed(format!(
+                "unsupported scatter derivative mode '{other}'"
+            )));
+        }
+    };
+    let drop_oob = match params.get("index_mode").map(String::as_str) {
+        None | Some("fill" | "drop" | "fill_or_drop") => true,
+        Some("clip" | "promise" | "promise_in_bounds") => false,
+        Some(other) => {
+            return Err(AdError::EvalFailed(format!(
+                "unknown scatter index_mode '{other}'"
+            )));
+        }
+    };
+    let row_width =
+        ad_checked_shape_element_count("scatter derivative slice", &output.shape.dims[1..])?;
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    if row_width > 0 && output.shape.dims[0] > 0 {
+        let row_count = i64::from(output.shape.dims[0]);
+        for (update, literal) in scatter_value_elements(&primals[1]).into_iter().enumerate() {
+            let index = match literal {
+                Literal::I32(value) => i64::from(value),
+                Literal::I64(value) => value,
+                Literal::U32(value) => i64::from(value),
+                Literal::U64(value) => i64::try_from(value).map_err(|_| {
+                    AdError::EvalFailed("scatter index exceeds i64 range".to_owned())
+                })?,
+                Literal::Bool(value) => i64::from(value),
+                _ => {
                     return Err(AdError::EvalFailed(
-                        "scatter VJP slice offset overflows usize".to_owned(),
+                        "scatter indices must be integral".to_owned(),
                     ));
-                };
-                if pos < elements.len() {
-                    elements[pos] = Literal::from_f64(0.0);
+                }
+            };
+            if drop_oob && (index < 0 || index >= row_count) {
+                continue;
+            }
+            let row = index.clamp(0, row_count - 1) as usize;
+            groups.entry(row).or_default().push(update);
+        }
+    }
+    Ok(ScatterAdLayout {
+        mode,
+        output,
+        row_width,
+        groups,
+    })
+}
+
+fn scatter_scalar_binary(
+    primitive: Primitive,
+    left: Literal,
+    right: Literal,
+) -> Result<Literal, AdError> {
+    match eval_primitive(
+        primitive,
+        &[Value::Scalar(left), Value::Scalar(right)],
+        &BTreeMap::new(),
+    )
+    .map_err(|error| AdError::EvalFailed(error.to_string()))?
+    {
+        Value::Scalar(literal) => Ok(literal),
+        Value::Tensor(_) => Err(AdError::EvalFailed(
+            "scatter derivative expected scalar arithmetic".to_owned(),
+        )),
+    }
+}
+
+fn scatter_cast_scalar(literal: Literal, dtype: DType) -> Result<Literal, AdError> {
+    if dtype_for_literal(&literal) == dtype {
+        return Ok(literal);
+    }
+    match eval_primitive(
+        Primitive::ConvertElementType,
+        &[Value::Scalar(literal)],
+        &BTreeMap::from([("new_dtype".to_owned(), format!("{dtype:?}"))]),
+    )
+    .map_err(|error| AdError::EvalFailed(error.to_string()))?
+    {
+        Value::Scalar(converted) => Ok(converted),
+        Value::Tensor(_) => Err(AdError::EvalFailed(
+            "scatter derivative expected scalar conversion".to_owned(),
+        )),
+    }
+}
+
+fn scatter_extremal_accumulation_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        _ => dtype,
+    }
+}
+
+fn scatter_extremal_winners(
+    operand: Literal,
+    updates: &[Literal],
+    group: &[usize],
+    row_width: usize,
+    lane: usize,
+    result: Literal,
+) -> Result<(bool, Vec<usize>), AdError> {
+    let operand_wins =
+        scatter_scalar_binary(Primitive::Eq, operand, result)? == Literal::Bool(true);
+    let mut update_winners = Vec::new();
+    for &update in group {
+        let offset = update * row_width + lane;
+        if scatter_scalar_binary(Primitive::Eq, updates[offset], result)? == Literal::Bool(true) {
+            update_winners.push(offset);
+        }
+    }
+    Ok((operand_wins, update_winners))
+}
+
+fn scatter_rebuild_like(
+    template: &Value,
+    dtype: DType,
+    elements: Vec<Literal>,
+) -> Result<Value, AdError> {
+    match template {
+        Value::Scalar(_) => match elements.as_slice() {
+            [literal] => Ok(Value::Scalar(*literal)),
+            _ => Err(AdError::EvalFailed(
+                "scalar scatter derivative requires one element".to_owned(),
+            )),
+        },
+        Value::Tensor(tensor) => TensorValue::new(dtype, tensor.shape.clone(), elements)
+            .map(Value::Tensor)
+            .map_err(|error| AdError::EvalFailed(error.to_string())),
+    }
+}
+
+fn scatter_nonadd_vjp(
+    primals: &[Value],
+    cotangent: &Value,
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, AdError> {
+    let layout = scatter_ad_layout(primals, params)?;
+    let gradient = cotangent
+        .as_tensor()
+        .ok_or_else(|| AdError::EvalFailed("scatter VJP requires a tensor cotangent".to_owned()))?;
+    if gradient.shape != layout.output.shape {
+        return Err(AdError::EvalFailed(
+            "scatter cotangent shape mismatch".to_owned(),
+        ));
+    }
+    let operand = scatter_value_elements(&primals[0]);
+    let updates = scatter_value_elements(&primals[2]);
+    let zero = zero_literal_for_dtype(gradient.dtype);
+    let mut operand_gradient = gradient.elements.to_vec();
+    let mut update_gradient = vec![zero; updates.len()];
+    for (&row, group) in &layout.groups {
+        for lane in 0..layout.row_width {
+            let position = row * layout.row_width + lane;
+            let g = gradient.elements[position];
+            match layout.mode {
+                ScatterNonaddMode::Overwrite => {
+                    operand_gradient[position] = zero;
+                    if let Some(&last) = group.last() {
+                        update_gradient[last * layout.row_width + lane] = g;
+                    }
+                }
+                ScatterNonaddMode::Mul => {
+                    // Reverse the actual sequence of products. Prefixes avoid
+                    // dividing by an update, so zero factors are differentiable.
+                    let mut prefix = operand[position];
+                    let mut prefixes = Vec::with_capacity(group.len());
+                    for &update in group {
+                        prefixes.push(prefix);
+                        prefix = scatter_scalar_binary(
+                            Primitive::Mul,
+                            prefix,
+                            updates[update * layout.row_width + lane],
+                        )?;
+                    }
+                    let mut remaining = g;
+                    for (&update, &prefix) in group.iter().zip(&prefixes).rev() {
+                        let offset = update * layout.row_width + lane;
+                        update_gradient[offset] =
+                            scatter_scalar_binary(Primitive::Mul, remaining, prefix)?;
+                        remaining =
+                            scatter_scalar_binary(Primitive::Mul, remaining, updates[offset])?;
+                    }
+                    operand_gradient[position] = remaining;
+                }
+                ScatterNonaddMode::Min | ScatterNonaddMode::Max => {
+                    let (operand_wins, winners) = scatter_extremal_winners(
+                        operand[position],
+                        &updates,
+                        group,
+                        layout.row_width,
+                        lane,
+                        layout.output.elements[position],
+                    )?;
+                    let count = usize::from(operand_wins) + winners.len();
+                    operand_gradient[position] = zero;
+                    // A touched NaN destination has no equal winner. Untouched
+                    // destinations retain the identity cotangent initialized above.
+                    if count > 0 {
+                        // Half-precision counts can overflow even though the
+                        // reciprocal is representable. Normalize before casting
+                        // the derivative back to its declared dtype.
+                        let arithmetic_dtype = scatter_extremal_accumulation_dtype(gradient.dtype);
+                        let share = scatter_scalar_binary(
+                            Primitive::Div,
+                            scatter_cast_scalar(g, arithmetic_dtype)?,
+                            literal_from_f64_for_dtype(arithmetic_dtype, count as f64),
+                        )?;
+                        let share = scatter_cast_scalar(share, gradient.dtype)?;
+                        if operand_wins {
+                            operand_gradient[position] = share;
+                        }
+                        for offset in winners {
+                            update_gradient[offset] = share;
+                        }
+                    }
                 }
             }
         }
     }
+    Ok(vec![
+        scatter_rebuild_like(&primals[0], gradient.dtype, operand_gradient)?,
+        zeros_like(&primals[1]),
+        scatter_rebuild_like(&primals[2], gradient.dtype, update_gradient)?,
+    ])
+}
 
-    Ok(Value::Tensor(
-        TensorValue::new(g_tensor.dtype, g_tensor.shape.clone(), elements)
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-    ))
+fn scatter_nonadd_jvp(
+    primals: &[Value],
+    tangents: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, AdError> {
+    let layout = scatter_ad_layout(primals, params)?;
+    if tangents.len() != primals.len() {
+        return Err(AdError::InputArity {
+            expected: primals.len(),
+            actual: tangents.len(),
+        });
+    }
+    for index in [0, 2] {
+        let shape = |value: &Value| {
+            value
+                .as_tensor()
+                .map_or_else(Shape::scalar, |tensor| tensor.shape.clone())
+        };
+        if shape(&primals[index]) != shape(&tangents[index]) {
+            return Err(AdError::EvalFailed(
+                "scatter tangent shape mismatch".to_owned(),
+            ));
+        }
+    }
+    let operand = scatter_value_elements(&primals[0]);
+    let updates = scatter_value_elements(&primals[2]);
+    let update_tangents = scatter_value_elements(&tangents[2]);
+    let mut output_tangents = scatter_value_elements(&tangents[0]);
+    let dtype = tangents[0].dtype();
+    for (&row, group) in &layout.groups {
+        for lane in 0..layout.row_width {
+            let position = row * layout.row_width + lane;
+            match layout.mode {
+                ScatterNonaddMode::Overwrite => {
+                    if let Some(&last) = group.last() {
+                        output_tangents[position] = update_tangents[last * layout.row_width + lane];
+                    }
+                }
+                ScatterNonaddMode::Mul => {
+                    let mut primal = operand[position];
+                    let mut tangent = output_tangents[position];
+                    for &update in group {
+                        let offset = update * layout.row_width + lane;
+                        let left = scatter_scalar_binary(Primitive::Mul, tangent, updates[offset])?;
+                        let right =
+                            scatter_scalar_binary(Primitive::Mul, primal, update_tangents[offset])?;
+                        tangent = scatter_scalar_binary(Primitive::Add, left, right)?;
+                        primal = scatter_scalar_binary(Primitive::Mul, primal, updates[offset])?;
+                    }
+                    output_tangents[position] = tangent;
+                }
+                ScatterNonaddMode::Min | ScatterNonaddMode::Max => {
+                    let (operand_wins, winners) = scatter_extremal_winners(
+                        operand[position],
+                        &updates,
+                        group,
+                        layout.row_width,
+                        lane,
+                        layout.output.elements[position],
+                    )?;
+                    let count = usize::from(operand_wins) + winners.len();
+                    let arithmetic_dtype = scatter_extremal_accumulation_dtype(dtype);
+                    let mut tangent = zero_literal_for_dtype(arithmetic_dtype);
+                    if count > 0 {
+                        let divisor = literal_from_f64_for_dtype(arithmetic_dtype, count as f64);
+                        if operand_wins {
+                            tangent = scatter_scalar_binary(
+                                Primitive::Div,
+                                scatter_cast_scalar(output_tangents[position], arithmetic_dtype)?,
+                                divisor,
+                            )?;
+                        }
+                        for offset in winners {
+                            let share = scatter_scalar_binary(
+                                Primitive::Div,
+                                scatter_cast_scalar(update_tangents[offset], arithmetic_dtype)?,
+                                divisor,
+                            )?;
+                            tangent = scatter_scalar_binary(Primitive::Add, tangent, share)?;
+                        }
+                    }
+                    output_tangents[position] = scatter_cast_scalar(tangent, dtype)?;
+                }
+            }
+        }
+    }
+    scatter_rebuild_like(&primals[0], dtype, output_tangents)
 }
 
 #[allow(dead_code)]
@@ -12322,10 +12606,16 @@ fn jvp_rule(
             gather_with_zero_fill(&tangents[0], &primals[1], params)
         }
         Primitive::Scatter => {
-            // d scatter(operand, idx, updates) = scatter(d_operand, idx, d_updates):
-            // the indices are fixed (integer, zero tangent); only operand and
-            // updates carry tangents. Previously the zero index tangent scattered
-            // at index 0. Use the primal indices, tangents for operand and updates.
+            if params
+                .get("mode")
+                .map(String::as_str)
+                .unwrap_or("overwrite")
+                != "add"
+            {
+                return scatter_nonadd_jvp(primals, tangents, params);
+            }
+            // Scatter-add is linear in the operand and updates. Indices stay
+            // primal because they are discrete, non-differentiable inputs.
             let mut inputs = vec![tangents[0].clone()];
             for (k, tangent) in tangents.iter().enumerate().take(primals.len()).skip(1) {
                 if k == 1 {
@@ -14218,6 +14508,507 @@ fn symbolic_product_polynomial(
     ))
 }
 
+fn symbolic_scatter_mode(params: &BTreeMap<String, String>) -> Result<&str, AdError> {
+    let mode = params.get("mode").map_or("overwrite", String::as_str);
+    match mode {
+        "overwrite" | "add" | "mul" | "min" | "max" => Ok(mode),
+        _ => Err(AdError::EvalFailed(format!(
+            "unknown scatter mode {mode:?}"
+        ))),
+    }
+}
+
+fn symbolic_scatter_index_mode(params: &BTreeMap<String, String>) -> Result<&str, AdError> {
+    let mode = params
+        .get("index_mode")
+        .map_or("fill_or_drop", String::as_str);
+    match mode {
+        "clip" | "fill" | "drop" | "fill_or_drop" | "promise" | "promise_in_bounds" => Ok(mode),
+        _ => Err(AdError::EvalFailed(format!(
+            "unknown scatter index_mode {mode:?}"
+        ))),
+    }
+}
+
+fn symbolic_scatter_avals(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<AbstractValue>, AdError> {
+    symbolic_scatter_mode(&equation.params)?;
+    symbolic_scatter_index_mode(&equation.params)?;
+    if equation.inputs.len() != 3 || equation.outputs.len() != 1 {
+        return Err(AdError::EvalFailed(
+            "scatter derivative requires three inputs and one output".to_owned(),
+        ));
+    }
+    let avals = var_avals.ok_or_else(|| AdError::EvalFailed(
+        "symbolic scatter derivatives require operand and update shapes; use an AD builder with_avals".to_owned(),
+    ))?;
+    let inputs = equation
+        .inputs
+        .iter()
+        .map(|atom| symbolic_atom_aval(atom, avals))
+        .collect::<Result<Vec<_>, _>>()?;
+    if inputs[0].shape.rank() == 0 {
+        return Err(AdError::EvalFailed(
+            "scatter requires a non-scalar operand".to_owned(),
+        ));
+    }
+    Ok(inputs)
+}
+
+fn symbolic_scatter_gather_params(
+    equation: &Equation,
+    operand: &AbstractValue,
+) -> Result<BTreeMap<String, String>, AdError> {
+    Ok(BTreeMap::from([
+        (
+            "slice_sizes".to_owned(),
+            std::iter::once("1".to_owned())
+                .chain(operand.shape.dims.iter().skip(1).map(ToString::to_string))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        (
+            "index_mode".to_owned(),
+            symbolic_scatter_index_mode(&equation.params)?.to_owned(),
+        ),
+    ]))
+}
+
+fn symbolic_scatter_add_params(equation: &Equation) -> BTreeMap<String, String> {
+    let mut params = equation.params.clone();
+    params.insert("mode".to_owned(), "add".to_owned());
+    params
+}
+
+/// Express replacement and multiplication as ordered row updates. Differentiating
+/// this ordinary IR preserves final-writer semantics and polynomial derivatives
+/// at zero, including repeated indices and arbitrary higher derivatives.
+fn symbolic_scatter_ordered_program(
+    equation: &Equation,
+    inputs: &[AbstractValue],
+) -> Result<Jaxpr, AdError> {
+    let mode = symbolic_scatter_mode(&equation.params)?;
+    if !matches!(mode, "overwrite" | "mul") {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Scatter));
+    }
+    let index_mode = symbolic_scatter_index_mode(&equation.params)?;
+    let invars = vec![VarId(0), VarId(1), VarId(2)];
+    let mut builder = SymbolicJaxprBuilder::new(3);
+    let mut current = Atom::Var(invars[0]);
+    if inputs[0].shape.dims.contains(&0) || inputs[2].shape.dims.contains(&0) {
+        let output = builder.emit_unary(Primitive::Copy, current);
+        return Ok(Jaxpr::new(
+            invars,
+            Vec::new(),
+            vec![output],
+            builder.equations,
+        ));
+    }
+    let count = inputs[1].shape.dims.iter().try_fold(1u32, |count, &dim| {
+        count.checked_mul(dim).ok_or_else(|| {
+            AdError::EvalFailed(
+                "scatter index count exceeds the supported flattened dimension".to_owned(),
+            )
+        })
+    })?;
+    // Each ordered write introduces primal and derivative row operations.
+    // Keep a malformed or enormous request from allocating an unbounded IR.
+    const MAX_SYMBOLIC_SCATTER_UPDATES: u32 = 4096;
+    if count > MAX_SYMBOLIC_SCATTER_UPDATES {
+        return Err(AdError::EvalFailed(format!(
+            "symbolic scatter multiplication supports at most {MAX_SYMBOLIC_SCATTER_UPDATES} update rows per expansion, got {count}"
+        )));
+    }
+    let dim0 = inputs[0].shape.dims[0];
+    // Gather performs the same integral index validation and clipping as
+    // Scatter; DynamicSlice itself would wrap negative starts instead.
+    let rows = builder.emit(
+        Primitive::Iota,
+        SmallVec::new(),
+        BTreeMap::from([
+            ("length".to_owned(), dim0.to_string()),
+            ("dtype".to_owned(), "I64".to_owned()),
+        ]),
+    );
+    let resolved = builder.emit_binary_params(
+        Primitive::Gather,
+        Atom::Var(rows),
+        Atom::Var(invars[1]),
+        BTreeMap::from([
+            ("slice_sizes".to_owned(), "1".to_owned()),
+            ("index_mode".to_owned(), "clip".to_owned()),
+        ]),
+    );
+    let flat_indices = builder.emit_unary_params(
+        Primitive::Reshape,
+        Atom::Var(resolved),
+        BTreeMap::from([("new_shape".to_owned(), count.to_string())]),
+    );
+    let index_slices = builder.emit_unit_slices(Atom::Var(flat_indices), 0, count);
+    let mut update_dims = vec![count];
+    update_dims.extend_from_slice(&inputs[0].shape.dims[1..]);
+    let flat_updates = builder.emit_unary_params(
+        Primitive::Reshape,
+        Atom::Var(invars[2]),
+        BTreeMap::from([(
+            "new_shape".to_owned(),
+            update_dims
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )]),
+    );
+    let update_slices = builder.emit_unit_slices(Atom::Var(flat_updates), 0, count);
+    let drop_invalid = matches!(index_mode, "fill" | "drop" | "fill_or_drop");
+    let valid_slices = if drop_invalid {
+        let lower = builder.emit_binary(
+            Primitive::Ge,
+            Atom::Var(invars[1]),
+            Atom::Lit(Literal::I64(0)),
+        );
+        let upper = builder.emit_binary(
+            Primitive::Lt,
+            Atom::Var(invars[1]),
+            Atom::Lit(Literal::I64(i64::from(dim0))),
+        );
+        let valid = builder.emit_binary(Primitive::BitwiseAnd, Atom::Var(lower), Atom::Var(upper));
+        let flat = builder.emit_unary_params(
+            Primitive::Reshape,
+            Atom::Var(valid),
+            BTreeMap::from([("new_shape".to_owned(), count.to_string())]),
+        );
+        builder.emit_unit_slices(Atom::Var(flat), 0, count)
+    } else {
+        Vec::new()
+    };
+    let mut row_dims = inputs[0].shape.dims.clone();
+    row_dims[0] = 1;
+    let slice_params = BTreeMap::from([(
+        "slice_sizes".to_owned(),
+        row_dims
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    )]);
+    for (step, (index, mut update)) in index_slices.into_iter().zip(update_slices).enumerate() {
+        let index = builder.emit_unary_params(
+            Primitive::Squeeze,
+            index,
+            BTreeMap::from([("dimensions".to_owned(), "0".to_owned())]),
+        );
+        let mut starts = vec![Atom::Var(index)];
+        starts.extend(std::iter::repeat_n(
+            Atom::Lit(Literal::I64(0)),
+            row_dims.len() - 1,
+        ));
+        let previous = if mode == "mul" || drop_invalid {
+            let mut slice_inputs = smallvec::smallvec![current.clone()];
+            slice_inputs.extend(starts.iter().cloned());
+            Some(builder.emit(Primitive::DynamicSlice, slice_inputs, slice_params.clone()))
+        } else {
+            None
+        };
+        let valid = if drop_invalid {
+            Some(builder.emit_unary_params(
+                Primitive::Squeeze,
+                valid_slices[step].clone(),
+                BTreeMap::from([("dimensions".to_owned(), "0".to_owned())]),
+            ))
+        } else {
+            None
+        };
+        if let Some(valid) = valid {
+            let neutral = if mode == "mul" {
+                builder.emit_ones_like(update.clone())
+            } else {
+                previous.ok_or_else(|| AdError::EvalFailed("missing scatter row".to_owned()))?
+            };
+            // Select before multiplication so dropped NaN/Inf updates cannot
+            // contaminate a zero reverse cotangent through 0 * NaN.
+            update = Atom::Var(builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(valid),
+                update,
+                Atom::Var(neutral),
+            ));
+        }
+        if mode == "mul" {
+            let previous = previous
+                .ok_or_else(|| AdError::EvalFailed("missing scatter product row".to_owned()))?;
+            let factor = if let Some(valid) = valid {
+                let zero = builder.emit_zeros_like(Atom::Var(previous));
+                builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(valid),
+                    Atom::Var(previous),
+                    Atom::Var(zero),
+                )
+            } else {
+                previous
+            };
+            update = Atom::Var(builder.emit_binary(Primitive::Mul, Atom::Var(factor), update));
+            if let Some(valid) = valid {
+                // The skipped row may itself be nonfinite. Mask both factors
+                // before arithmetic, then restore the untouched row exactly.
+                update = Atom::Var(builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(valid),
+                    update,
+                    Atom::Var(previous),
+                ));
+            }
+        }
+        let mut update_inputs = smallvec::smallvec![current, update];
+        update_inputs.extend(starts.iter().cloned());
+        current = Atom::Var(builder.emit(
+            Primitive::DynamicUpdateSlice,
+            update_inputs,
+            BTreeMap::new(),
+        ));
+    }
+    let output = builder.emit_unary(Primitive::Copy, current);
+    Ok(Jaxpr::new(
+        invars,
+        Vec::new(),
+        vec![output],
+        builder.equations,
+    ))
+}
+
+/// Winner predicates and the number of final-equal contributors for scatter
+/// min/max. Counts include the operand, exclude dropped updates, and preserve
+/// identity on untouched rows even when their primal value is NaN.
+fn emit_symbolic_scatter_extremum_weights(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    inputs: &[AbstractValue],
+) -> Result<(VarId, VarId, VarId), AdError> {
+    let operand = equation.inputs[0].clone();
+    let indices = equation.inputs[1].clone();
+    let updates = equation.inputs[2].clone();
+    let output = Atom::Var(equation.outputs[0]);
+    let gathered = builder.emit_binary_params(
+        Primitive::Gather,
+        output.clone(),
+        indices.clone(),
+        symbolic_scatter_gather_params(equation, &inputs[0])?,
+    );
+    let update_winner = builder.emit_binary(Primitive::Eq, updates, Atom::Var(gathered));
+    let operand_equal = builder.emit_binary(Primitive::Eq, operand, output);
+    let zero_count = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(operand_equal),
+        Atom::Lit(Literal::I64(0)),
+        Atom::Lit(Literal::I64(0)),
+    );
+    let update_ones = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(update_winner),
+        Atom::Lit(Literal::I64(1)),
+        Atom::Lit(Literal::I64(1)),
+    );
+    let touched_count = builder.emit(
+        Primitive::Scatter,
+        smallvec::smallvec![
+            Atom::Var(zero_count),
+            indices.clone(),
+            Atom::Var(update_ones)
+        ],
+        symbolic_scatter_add_params(equation),
+    );
+    let untouched = builder.emit_binary(
+        Primitive::Eq,
+        Atom::Var(touched_count),
+        Atom::Lit(Literal::I64(0)),
+    );
+    let operand_winner = builder.emit_binary(
+        Primitive::BitwiseOr,
+        Atom::Var(untouched),
+        Atom::Var(operand_equal),
+    );
+    let operand_count = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(operand_winner),
+        Atom::Lit(Literal::I64(1)),
+        Atom::Lit(Literal::I64(0)),
+    );
+    let update_count = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(update_winner),
+        Atom::Lit(Literal::I64(1)),
+        Atom::Lit(Literal::I64(0)),
+    );
+    let count = builder.emit(
+        Primitive::Scatter,
+        smallvec::smallvec![Atom::Var(operand_count), indices, Atom::Var(update_count)],
+        symbolic_scatter_add_params(equation),
+    );
+    let no_winner =
+        builder.emit_binary(Primitive::Eq, Atom::Var(count), Atom::Lit(Literal::I64(0)));
+    let safe_count = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(no_winner),
+        Atom::Lit(Literal::I64(1)),
+        Atom::Var(count),
+    );
+    let count_dtype = match inputs[0].dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        dtype => dtype,
+    };
+    let safe_count = builder.emit_unary_params(
+        Primitive::ConvertElementType,
+        Atom::Var(safe_count),
+        BTreeMap::from([("new_dtype".to_owned(), format!("{count_dtype:?}"))]),
+    );
+    Ok((operand_winner, update_winner, safe_count))
+}
+
+fn emit_symbolic_scatter_overwrite_vjp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    inputs: &[AbstractValue],
+    g: VarId,
+    need_input: &[bool],
+) -> Result<Vec<Option<VarId>>, AdError> {
+    let mut result = vec![None; 3];
+    let index_rank = inputs[1].shape.rank();
+    let count = inputs[1].shape.dims.iter().try_fold(1u32, |count, &dim| {
+        count
+            .checked_mul(dim)
+            .ok_or_else(|| AdError::EvalFailed("scatter index count overflow".to_owned()))
+    })?;
+    let base = builder.emit_unary_params(
+        Primitive::BroadcastInDim,
+        Atom::Lit(Literal::I64(-1)),
+        BTreeMap::from([("shape".to_owned(), inputs[0].shape.dims[0].to_string())]),
+    );
+    let ids = if index_rank == 0 {
+        Atom::Lit(Literal::I64(0))
+    } else {
+        let flat = builder.emit(
+            Primitive::Iota,
+            SmallVec::new(),
+            BTreeMap::from([
+                ("length".to_owned(), count.to_string()),
+                ("dtype".to_owned(), "I64".to_owned()),
+            ]),
+        );
+        Atom::Var(
+            builder.emit_unary_params(
+                Primitive::Reshape,
+                Atom::Var(flat),
+                BTreeMap::from([(
+                    "new_shape".to_owned(),
+                    inputs[1]
+                        .shape
+                        .dims
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )]),
+            ),
+        )
+    };
+    let mut params = equation.params.clone();
+    params.insert("mode".to_owned(), "overwrite".to_owned());
+    let last = builder.emit(
+        Primitive::Scatter,
+        smallvec::smallvec![Atom::Var(base), equation.inputs[1].clone(), ids.clone()],
+        params,
+    );
+    if need_input[0] {
+        let mut touched =
+            builder.emit_binary(Primitive::Ge, Atom::Var(last), Atom::Lit(Literal::I64(0)));
+        if inputs[0].shape.rank() > 1 {
+            touched = builder.emit_unary_params(
+                Primitive::BroadcastInDim,
+                Atom::Var(touched),
+                BTreeMap::from([
+                    (
+                        "shape".to_owned(),
+                        inputs[0]
+                            .shape
+                            .dims
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ),
+                    ("broadcast_dimensions".to_owned(), "0".to_owned()),
+                ]),
+            );
+        }
+        let zero = builder.emit_zeros_like(Atom::Var(g));
+        result[0] = Some(builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(touched),
+            Atom::Var(zero),
+            Atom::Var(g),
+        ));
+    }
+    if need_input[2] {
+        let last_for_update = builder.emit_binary_params(
+            Primitive::Gather,
+            Atom::Var(last),
+            equation.inputs[1].clone(),
+            BTreeMap::from([
+                ("slice_sizes".to_owned(), "1".to_owned()),
+                (
+                    "index_mode".to_owned(),
+                    symbolic_scatter_index_mode(&equation.params)?.to_owned(),
+                ),
+            ]),
+        );
+        let mut winner = builder.emit_binary(Primitive::Eq, ids, Atom::Var(last_for_update));
+        if inputs[2].shape.rank() > index_rank {
+            let mut broadcast_params = BTreeMap::from([(
+                "shape".to_owned(),
+                inputs[2]
+                    .shape
+                    .dims
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]);
+            if index_rank > 0 {
+                broadcast_params.insert(
+                    "broadcast_dimensions".to_owned(),
+                    (0..index_rank)
+                        .map(|axis| axis.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            winner = builder.emit_unary_params(
+                Primitive::BroadcastInDim,
+                Atom::Var(winner),
+                broadcast_params,
+            );
+        }
+        let gathered = builder.emit_gather_with_zero_fill(
+            Atom::Var(g),
+            equation.inputs[1].clone(),
+            symbolic_scatter_gather_params(equation, &inputs[0])?,
+            &inputs[0].shape,
+            &inputs[2].shape,
+        )?;
+        let zero = builder.emit_zeros_like(equation.inputs[2].clone());
+        result[2] = Some(builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(winner),
+            Atom::Var(gathered),
+            Atom::Var(zero),
+        ));
+    }
+    Ok(result)
+}
+
 fn contains_functional_scan(jaxpr: &Jaxpr) -> bool {
     jaxpr.equations.iter().any(|equation| {
         (equation.primitive == Primitive::Scan && !equation.sub_jaxprs.is_empty())
@@ -14655,6 +15446,15 @@ fn emit_symbolic_jvp_equation(
     let params = &eqn.params;
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
+
+    if eqn.primitive == Primitive::Scatter && symbolic_scatter_mode(params)? == "mul" {
+        let inputs = symbolic_scatter_avals(eqn, var_avals)?;
+        let ordered = symbolic_scatter_ordered_program(eqn, &inputs)?;
+        let derivative = build_jvp_jaxpr_with_avals(&ordered, &inputs)?;
+        let bindings = p_in.iter().chain(&t_in).cloned().collect::<Vec<_>>();
+        let outputs = builder.emit_inline(&derivative, &bindings)?;
+        return Ok(outputs[1..].to_vec());
+    }
 
     if is_symbolic_product(eqn) {
         let inputs = symbolic_product_avals(eqn, var_avals)?;
@@ -15185,6 +15985,98 @@ fn emit_symbolic_jvp_equation(
             builder.emit(Primitive::DynamicUpdateSlice, inputs, params.clone())
         }
         Primitive::Scatter => {
+            let mode = symbolic_scatter_mode(params)?;
+            symbolic_scatter_index_mode(params)?;
+            if matches!(mode, "min" | "max") {
+                let inputs = symbolic_scatter_avals(eqn, var_avals)?;
+                if inputs[0].shape.dims.contains(&0) || inputs[2].shape.dims.contains(&0) {
+                    return Ok(vec![builder.emit_unary(Primitive::Copy, t(0))]);
+                }
+                let (operand_winner, update_winner, count) =
+                    emit_symbolic_scatter_extremum_weights(builder, eqn, &inputs)?;
+                let zero_op = builder.emit_zeros_like(t(0));
+                let zero_up = builder.emit_zeros_like(t(2));
+                let mut operand_tangent = builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(operand_winner),
+                    t(0),
+                    Atom::Var(zero_op),
+                );
+                let mut update_tangent = builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(update_winner),
+                    t(2),
+                    Atom::Var(zero_up),
+                );
+                let widen_half = matches!(inputs[0].dtype, DType::F16 | DType::BF16);
+                if widen_half {
+                    let conversion = BTreeMap::from([("new_dtype".to_owned(), "F32".to_owned())]);
+                    operand_tangent = builder.emit_unary_params(
+                        Primitive::ConvertElementType,
+                        Atom::Var(operand_tangent),
+                        conversion.clone(),
+                    );
+                    update_tangent = builder.emit_unary_params(
+                        Primitive::ConvertElementType,
+                        Atom::Var(update_tangent),
+                        conversion,
+                    );
+                }
+                // Normalize before addition so a representable average does
+                // not overflow through its unnormalized sum.
+                let operand_tangent = builder.emit_binary(
+                    Primitive::Div,
+                    Atom::Var(operand_tangent),
+                    Atom::Var(count),
+                );
+                let update_count = builder.emit_gather_with_zero_fill(
+                    Atom::Var(count),
+                    p(1),
+                    symbolic_scatter_gather_params(eqn, &inputs[0])?,
+                    &inputs[0].shape,
+                    &inputs[2].shape,
+                )?;
+                let zero_count = builder.emit_zeros_like(Atom::Var(update_count));
+                let no_count = builder.emit_binary(
+                    Primitive::Eq,
+                    Atom::Var(update_count),
+                    Atom::Var(zero_count),
+                );
+                let one_count = builder.emit_ones_like(Atom::Var(update_count));
+                let update_count = builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(no_count),
+                    Atom::Var(one_count),
+                    Atom::Var(update_count),
+                );
+                let update_tangent = builder.emit_binary(
+                    Primitive::Div,
+                    Atom::Var(update_tangent),
+                    Atom::Var(update_count),
+                );
+                let total = builder.emit(
+                    Primitive::Scatter,
+                    smallvec::smallvec![
+                        Atom::Var(operand_tangent),
+                        p(1),
+                        Atom::Var(update_tangent)
+                    ],
+                    symbolic_scatter_add_params(eqn),
+                );
+                let total = if widen_half {
+                    builder.emit_unary_params(
+                        Primitive::ConvertElementType,
+                        Atom::Var(total),
+                        BTreeMap::from([(
+                            "new_dtype".to_owned(),
+                            format!("{:?}", inputs[0].dtype),
+                        )]),
+                    )
+                } else {
+                    total
+                };
+                return Ok(vec![total]);
+            }
             let mut inputs = SmallVec::<[Atom; 4]>::with_capacity(p_in.len());
             inputs.push(t(0));
             if p_in.len() > 1 {
@@ -16647,9 +17539,103 @@ fn emit_symbolic_vjp_equation(
             Ok(result)
         }
         Primitive::Scatter => {
-            let is_add = params.get("mode").is_some_and(|m| m == "add");
-            if !is_add {
-                return Err(AdError::UnsupportedPrimitive(Primitive::Scatter));
+            let mode = symbolic_scatter_mode(params)?;
+            symbolic_scatter_index_mode(params)?;
+            if mode != "add" {
+                let inputs = symbolic_scatter_avals(eqn, var_avals)?;
+                if inputs[0].shape.dims.contains(&0) || inputs[2].shape.dims.contains(&0) {
+                    return Ok(vec![
+                        need_input[0].then_some(g_var),
+                        None,
+                        need_input[2].then(|| builder.emit_zeros_like(p(2))),
+                    ]);
+                }
+                if mode == "overwrite" {
+                    return emit_symbolic_scatter_overwrite_vjp(
+                        builder, eqn, &inputs, g_var, need_input,
+                    );
+                }
+                if mode == "mul" {
+                    let argnums = [0, 2]
+                        .into_iter()
+                        .filter(|&index| need_input[index])
+                        .collect::<Vec<_>>();
+                    let ordered = symbolic_scatter_ordered_program(eqn, &inputs)?;
+                    let derivative = build_vjp_jaxpr_with_avals(&ordered, &argnums, &inputs)?;
+                    let mut bindings = p_in.to_vec();
+                    bindings.push(g());
+                    let outputs = builder.emit_inline(&derivative, &bindings)?;
+                    let mut result = vec![None; p_in.len()];
+                    for (index, output) in argnums.into_iter().zip(outputs) {
+                        result[index] = Some(output);
+                    }
+                    return Ok(result);
+                }
+                let (operand_winner, update_winner, count) =
+                    emit_symbolic_scatter_extremum_weights(builder, eqn, &inputs)?;
+                let widen_half = matches!(inputs[0].dtype, DType::F16 | DType::BF16);
+                let cotangent = if widen_half {
+                    builder.emit_unary_params(
+                        Primitive::ConvertElementType,
+                        g(),
+                        BTreeMap::from([("new_dtype".to_owned(), "F32".to_owned())]),
+                    )
+                } else {
+                    g_var
+                };
+                let scaled =
+                    builder.emit_binary(Primitive::Div, Atom::Var(cotangent), Atom::Var(count));
+                let mut result = vec![None; p_in.len()];
+                if need_input[0] {
+                    let zero = builder.emit_zeros_like(g());
+                    let gradient = builder.emit_ternary(
+                        Primitive::Select,
+                        Atom::Var(operand_winner),
+                        Atom::Var(scaled),
+                        Atom::Var(zero),
+                    );
+                    result[0] = Some(if widen_half {
+                        builder.emit_unary_params(
+                            Primitive::ConvertElementType,
+                            Atom::Var(gradient),
+                            BTreeMap::from([(
+                                "new_dtype".to_owned(),
+                                format!("{:?}", inputs[0].dtype),
+                            )]),
+                        )
+                    } else {
+                        gradient
+                    });
+                }
+                if need_input[2] {
+                    let gathered = builder.emit_gather_with_zero_fill(
+                        Atom::Var(scaled),
+                        p(1),
+                        symbolic_scatter_gather_params(eqn, &inputs[0])?,
+                        &inputs[0].shape,
+                        &inputs[2].shape,
+                    )?;
+                    let zero = builder.emit_zeros_like(p(2));
+                    let gradient = builder.emit_ternary(
+                        Primitive::Select,
+                        Atom::Var(update_winner),
+                        Atom::Var(gathered),
+                        Atom::Var(zero),
+                    );
+                    result[2] = Some(if widen_half {
+                        builder.emit_unary_params(
+                            Primitive::ConvertElementType,
+                            Atom::Var(gradient),
+                            BTreeMap::from([(
+                                "new_dtype".to_owned(),
+                                format!("{:?}", inputs[2].dtype),
+                            )]),
+                        )
+                    } else {
+                        gradient
+                    });
+                }
+                return Ok(result);
             }
             let mut result = vec![None; p_in.len()];
             if need_input[0] {
@@ -20554,6 +21540,415 @@ mod tests {
                 fj_interpreters::eval_jaxpr(&hvp, &[inputs.to_vec(), directions].concat()).unwrap(),
                 vec![Value::vector_f64(&expected_update_hvp).unwrap()]
             );
+        }
+    }
+
+    fn symbolic_scatter_test_program(mode: &str, index_mode: &str) -> Jaxpr {
+        let mut scatter = multi_ad_equation(Primitive::Scatter, &[1, 2, 3], &[4]);
+        scatter.params = BTreeMap::from([
+            ("mode".to_owned(), mode.to_owned()),
+            ("index_mode".to_owned(), index_mode.to_owned()),
+        ]);
+        Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4)],
+            vec![scatter],
+        )
+    }
+
+    fn assert_symbolic_scatter_tensor(value: &Value, dtype: DType, dims: &[u32], expected: &[f64]) {
+        let tensor = value.as_tensor().expect("scatter tensor result");
+        assert_eq!(tensor.dtype, dtype);
+        assert_eq!(tensor.shape.dims, dims);
+        let actual = tensor.to_f64_vec().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let tolerance = if dtype == DType::F32 { 1e-5 } else { 1e-10 };
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_overwrite_preserves_last_writer_after_clip_and_drop() {
+        let inputs = vec![
+            shaped_ad_value(DType::F64, &[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            Value::vector_i64(&[-1, 0, 1, 1, 4]).unwrap(),
+            shaped_ad_value(
+                DType::F64,
+                &[5, 2],
+                &[10.0, 11.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0, 50.0, 51.0],
+            ),
+        ];
+        let g = shaped_ad_value(DType::F64, &[3, 2], &[2.0, 3.0, 5.0, 7.0, 11.0, 13.0]);
+        let tangents = vec![
+            shaped_ad_value(
+                DType::F64,
+                &[3, 2],
+                &[101.0, 102.0, 103.0, 104.0, 105.0, 106.0],
+            ),
+            Value::vector_i64(&[0; 5]).unwrap(),
+            shaped_ad_value(
+                DType::F64,
+                &[5, 2],
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            ),
+        ];
+        for (index_mode, expected_operand, expected_updates, expected_jvp) in [
+            (
+                "clip",
+                [0.0; 6],
+                [0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 5.0, 7.0, 11.0, 13.0],
+                [3.0, 4.0, 7.0, 8.0, 9.0, 10.0],
+            ),
+            (
+                "fill_or_drop",
+                [0.0, 0.0, 0.0, 0.0, 11.0, 13.0],
+                [0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 5.0, 7.0, 0.0, 0.0],
+                [3.0, 4.0, 7.0, 8.0, 105.0, 106.0],
+            ),
+        ] {
+            let f = symbolic_scatter_test_program("overwrite", index_mode);
+            let avals = symbolic_input_avals(&inputs);
+            let vjp = build_vjp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+            let gradients =
+                fj_interpreters::eval_jaxpr(&vjp, &[inputs.clone(), vec![g.clone()]].concat())
+                    .unwrap();
+            assert_symbolic_scatter_tensor(&gradients[0], DType::F64, &[3, 2], &expected_operand);
+            assert_symbolic_scatter_tensor(&gradients[1], DType::F64, &[5, 2], &expected_updates);
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&forward, &[inputs.clone(), tangents.clone()].concat())
+                    .unwrap();
+            assert_symbolic_scatter_tensor(&outputs[1], DType::F64, &[3, 2], &expected_jvp);
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_mul_keeps_mixed_hessian_terms_at_zero_updates() {
+        let mut f = symbolic_scatter_test_program("mul", "fill_or_drop");
+        f.equations
+            .push(multi_ad_equation(Primitive::ReduceSum, &[4], &[5]));
+        f.outvars = vec![VarId(5)];
+        for dtype in [DType::F32, DType::F64] {
+            for (updates, expected_gradient, expected_hvp) in [
+                ([0.0, 3.0], [6.0, 0.0], [5.0, 2.0]),
+                ([0.0, 0.0], [0.0, 0.0], [2.0, 2.0]),
+            ] {
+                let inputs = vec![
+                    shaped_ad_value(dtype, &[2], &[2.0, 3.0]),
+                    Value::vector_i64(&[0, 0]).unwrap(),
+                    shaped_ad_value(dtype, &[2], &updates),
+                ];
+                let avals = symbolic_input_avals(&inputs);
+                let grad = build_grad_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+                let gradients = fj_interpreters::eval_jaxpr(&grad, &inputs).unwrap();
+                assert_symbolic_scatter_tensor(&gradients[0], dtype, &[2], &[0.0, 1.0]);
+                assert_symbolic_scatter_tensor(&gradients[1], dtype, &[2], &expected_gradient);
+                let directions = vec![
+                    shaped_ad_value(dtype, &[2], &[1.0, 0.0]),
+                    Value::vector_i64(&[0, 0]).unwrap(),
+                    shaped_ad_value(dtype, &[2], &[1.0, 1.0]),
+                ];
+                let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&hvp, &[inputs, directions].concat()).unwrap();
+                assert_symbolic_scatter_tensor(&outputs[0], dtype, &[2], &[updates[1], 0.0]);
+                assert_symbolic_scatter_tensor(&outputs[1], dtype, &[2], &expected_hvp);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_mul_dropped_nonfinite_values_do_not_enter_derivatives() {
+        let f = symbolic_scatter_test_program("mul", "fill_or_drop");
+        let inputs = vec![
+            Value::vector_f64(&[2.0, 3.0]).unwrap(),
+            Value::vector_i64(&[0, -1, 0, 3]).unwrap(),
+            Value::vector_f64(&[0.0, f64::NAN, 3.0, f64::INFINITY]).unwrap(),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let reverse = build_vjp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+        let gradients = fj_interpreters::eval_jaxpr(
+            &reverse,
+            &[
+                inputs.clone(),
+                vec![Value::vector_f64(&[1.0, 1.0]).unwrap()],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_symbolic_scatter_tensor(&gradients[0], DType::F64, &[2], &[0.0, 1.0]);
+        assert_symbolic_scatter_tensor(&gradients[1], DType::F64, &[4], &[6.0, 0.0, 0.0, 0.0]);
+        let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+        let directions = vec![
+            Value::vector_f64(&[1.0, 4.0]).unwrap(),
+            Value::vector_i64(&[0; 4]).unwrap(),
+            Value::vector_f64(&[1.0, f64::NAN, 1.0, f64::NAN]).unwrap(),
+        ];
+        let outputs =
+            fj_interpreters::eval_jaxpr(&forward, &[inputs, directions].concat()).unwrap();
+        assert_symbolic_scatter_tensor(&outputs[1], DType::F64, &[2], &[6.0, 4.0]);
+
+        // A dropped update also leaves a nonfinite operand's tangent intact.
+        let inputs = vec![
+            Value::vector_f64(&[f64::NAN, f64::INFINITY]).unwrap(),
+            Value::vector_i64(&[-1, 2]).unwrap(),
+            Value::vector_f64(&[3.0, 4.0]).unwrap(),
+        ];
+        let forward = build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+        let directions = vec![
+            Value::vector_f64(&[5.0, 7.0]).unwrap(),
+            Value::vector_i64(&[0; 2]).unwrap(),
+            Value::vector_f64(&[11.0, 13.0]).unwrap(),
+        ];
+        let outputs =
+            fj_interpreters::eval_jaxpr(&forward, &[inputs, directions].concat()).unwrap();
+        assert_symbolic_scatter_tensor(&outputs[1], DType::F64, &[2], &[5.0, 7.0]);
+    }
+
+    #[test]
+    fn symbolic_scatter_extrema_share_ties_and_preserve_untouched_nan_identity() {
+        for mode in ["min", "max"] {
+            let f = symbolic_scatter_test_program(mode, "fill_or_drop");
+            let inputs = vec![
+                Value::vector_f64(&[f64::NAN, 5.0, 2.0, 9.0]).unwrap(),
+                Value::vector_i64(&[1, 1, 2, 2]).unwrap(),
+                Value::vector_f64(&[5.0, 5.0, f64::NAN, 1.0]).unwrap(),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+            let cotangent = Value::vector_f64(&[3.0, 6.0, 7.0, 11.0]).unwrap();
+            let gradients =
+                fj_interpreters::eval_jaxpr(&reverse, &[inputs.clone(), vec![cotangent]].concat())
+                    .unwrap();
+            assert_symbolic_scatter_tensor(&gradients[0], DType::F64, &[4], &[3.0, 2.0, 0.0, 11.0]);
+            assert_symbolic_scatter_tensor(&gradients[1], DType::F64, &[4], &[2.0, 2.0, 0.0, 0.0]);
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let directions = vec![
+                Value::vector_f64(&[10.0, 20.0, 30.0, 40.0]).unwrap(),
+                Value::vector_i64(&[0; 4]).unwrap(),
+                Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
+            ];
+            let outputs =
+                fj_interpreters::eval_jaxpr(&forward, &[inputs, directions].concat()).unwrap();
+            assert_symbolic_scatter_tensor(
+                &outputs[1],
+                DType::F64,
+                &[4],
+                &[10.0, 23.0 / 3.0, 0.0, 40.0],
+            );
+
+            let clipped = symbolic_scatter_test_program(mode, "clip");
+            let inputs = vec![
+                Value::vector_f64(&[5.0, 8.0, 5.0]).unwrap(),
+                Value::vector_i64(&[-1, 0, 7, 2]).unwrap(),
+                Value::vector_f64(&[5.0; 4]).unwrap(),
+            ];
+            let reverse =
+                build_vjp_jaxpr_with_avals(&clipped, &[0, 2], &symbolic_input_avals(&inputs))
+                    .unwrap();
+            let gradients = fj_interpreters::eval_jaxpr(
+                &reverse,
+                &[inputs, vec![Value::vector_f64(&[3.0, 2.0, 6.0]).unwrap()]].concat(),
+            )
+            .unwrap();
+            assert_symbolic_scatter_tensor(&gradients[0], DType::F64, &[3], &[1.0, 2.0, 2.0]);
+            assert_symbolic_scatter_tensor(&gradients[1], DType::F64, &[4], &[1.0, 1.0, 2.0, 2.0]);
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_extremum_tie_weights_compose_into_hvp() {
+        for mode in ["min", "max"] {
+            for dtype in [DType::F32, DType::F64] {
+                let mut f = symbolic_scatter_test_program(mode, "fill_or_drop");
+                f.equations
+                    .push(multi_ad_equation(Primitive::Square, &[4], &[5]));
+                f.equations
+                    .push(multi_ad_equation(Primitive::ReduceSum, &[5], &[6]));
+                f.outvars = vec![VarId(6)];
+                let inputs = vec![
+                    shaped_ad_value(dtype, &[3], &[2.0, 5.0, 1.0]),
+                    Value::vector_i64(&[1, 1, 2]).unwrap(),
+                    shaped_ad_value(dtype, &[3], &[5.0, 5.0, 1.0]),
+                ];
+                let avals = symbolic_input_avals(&inputs);
+                let hvp = build_hvp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+                let directions = vec![
+                    shaped_ad_value(dtype, &[3], &[1.0; 3]),
+                    Value::vector_i64(&[0; 3]).unwrap(),
+                    shaped_ad_value(dtype, &[3], &[1.0; 3]),
+                ];
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&hvp, &[inputs, directions].concat()).unwrap();
+                assert_symbolic_scatter_tensor(&outputs[0], dtype, &[3], &[2.0, 2.0 / 3.0, 1.0]);
+                assert_symbolic_scatter_tensor(
+                    &outputs[1],
+                    dtype,
+                    &[3],
+                    &[2.0 / 3.0, 2.0 / 3.0, 1.0],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_extrema_half_precision_large_ties_keep_nonzero_derivatives() {
+        // 69,999 updates plus the operand are 70,000 equal contributors.
+        // Their derivative is representable in F16, but their count is not.
+        const UPDATES: u32 = 69_999;
+        for dtype in [DType::F16, DType::BF16] {
+            let encode = |value| match dtype {
+                DType::F16 => Literal::from_f16_f64(value),
+                _ => Literal::from_bf16_f64(value),
+            };
+            let tensor = |length: u32, value: f64| {
+                Value::Tensor(
+                    TensorValue::new(
+                        dtype,
+                        Shape { dims: vec![length] },
+                        vec![encode(value); length as usize],
+                    )
+                    .unwrap(),
+                )
+            };
+            let inputs = vec![
+                tensor(1, 1.0),
+                Value::vector_i64(&vec![0; UPDATES as usize]).unwrap(),
+                tensor(UPDATES, 1.0),
+            ];
+            let expected = encode(1.0 / f64::from(UPDATES + 1)).as_f64().unwrap();
+            assert!(expected > 0.0);
+            for mode in ["min", "max"] {
+                let f = symbolic_scatter_test_program(mode, "fill_or_drop");
+                let avals = symbolic_input_avals(&inputs);
+                let reverse = build_vjp_jaxpr_with_avals(&f, &[0, 2], &avals).unwrap();
+                let gradients = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[inputs.clone(), vec![tensor(1, 1.0)]].concat(),
+                )
+                .unwrap();
+                for (gradient, length) in gradients.iter().zip([1, UPDATES]) {
+                    let gradient = gradient.as_tensor().unwrap();
+                    assert_eq!(gradient.dtype, dtype);
+                    assert_eq!(gradient.shape.dims, [length]);
+                    assert!(
+                        gradient
+                            .elements
+                            .iter()
+                            .all(|value| value.as_f64() == Some(expected))
+                    );
+                }
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let directions = vec![tensor(1, 1.0), inputs[1].clone(), tensor(UPDATES, 0.0)];
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[inputs.clone(), directions].concat())
+                        .unwrap();
+                let tangent = outputs[1].as_tensor().unwrap();
+                assert_eq!(tangent.dtype, dtype);
+                assert_eq!(tangent.to_f64_vec().unwrap(), [expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_extrema_average_large_finite_tangents_without_overflow() {
+        for mode in ["min", "max"] {
+            for (dtype, tangent) in [(DType::F32, f64::from(3e38f32)), (DType::F64, 1e308)] {
+                let f = symbolic_scatter_test_program(mode, "clip");
+                let inputs = vec![
+                    shaped_ad_value(dtype, &[1], &[1.0]),
+                    Value::vector_i64(&[0]).unwrap(),
+                    shaped_ad_value(dtype, &[1], &[1.0]),
+                ];
+                let directions = vec![
+                    shaped_ad_value(dtype, &[1], &[tangent]),
+                    Value::vector_i64(&[0]).unwrap(),
+                    shaped_ad_value(dtype, &[1], &[tangent]),
+                ];
+                let forward =
+                    build_jvp_jaxpr_with_avals(&f, &symbolic_input_avals(&inputs)).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[inputs, directions].concat()).unwrap();
+                let result = outputs[1].as_tensor().unwrap();
+                assert_eq!(result.dtype, dtype);
+                let actual = result.to_f64_vec().unwrap()[0];
+                assert!(actual.is_finite());
+                assert!(
+                    (actual / tangent - 1.0).abs() < 1e-6,
+                    "actual={actual}, expected={tangent}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_empty_operands_have_zero_update_pullbacks_for_all_modes() {
+        let inputs = vec![
+            shaped_ad_value(DType::F32, &[0, 2], &[]),
+            Value::vector_i64(&[0, -1]).unwrap(),
+            shaped_ad_value(DType::F32, &[2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        ];
+        for mode in ["overwrite", "mul", "min", "max"] {
+            for index_mode in ["fill_or_drop", "clip", "promise_in_bounds"] {
+                let f = symbolic_scatter_test_program(mode, index_mode);
+                let reverse =
+                    build_vjp_jaxpr_with_avals(&f, &[0, 2], &symbolic_input_avals(&inputs))
+                        .unwrap();
+                let gradients = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[inputs.clone(), vec![inputs[0].clone()]].concat(),
+                )
+                .unwrap();
+                assert_symbolic_scatter_tensor(&gradients[0], DType::F32, &[0, 2], &[]);
+                assert_symbolic_scatter_tensor(&gradients[1], DType::F32, &[2, 2], &[0.0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_scatter_rejects_invalid_policies_and_bounds_product_expansion() {
+        let avals = vec![
+            AbstractValue {
+                dtype: DType::F64,
+                shape: Shape { dims: vec![1] },
+            },
+            AbstractValue {
+                dtype: DType::I64,
+                shape: Shape { dims: vec![4097] },
+            },
+            AbstractValue {
+                dtype: DType::F64,
+                shape: Shape { dims: vec![4097] },
+            },
+        ];
+        let mul = symbolic_scatter_test_program("mul", "fill_or_drop");
+        assert!(
+            build_jvp_jaxpr_with_avals(&mul, &avals)
+                .unwrap_err()
+                .to_string()
+                .contains("4096")
+        );
+        assert!(
+            build_vjp_jaxpr_with_avals(&mul, &[0, 2], &avals)
+                .unwrap_err()
+                .to_string()
+                .contains("4096")
+        );
+        let overwrite = symbolic_scatter_test_program("overwrite", "clip");
+        let reverse = build_vjp_jaxpr_with_avals(&overwrite, &[0, 2], &avals).unwrap();
+        assert!(
+            reverse.equations.len() < 64,
+            "overwrite must use compact winner masks"
+        );
+        for (mode, index_mode) in [("invalid", "clip"), ("mul", "invalid"), ("min", "invalid")] {
+            let f = symbolic_scatter_test_program(mode, index_mode);
+            assert!(build_jvp_jaxpr_with_avals(&f, &avals).is_err());
+            assert!(build_vjp_jaxpr_with_avals(&f, &[0, 2], &avals).is_err());
         }
     }
 
@@ -24586,6 +25981,497 @@ mod tests {
             3,
             "concatenate"
         );
+    }
+
+    fn assert_concrete_scatter_derivatives(
+        mode: &str,
+        index_mode: Option<&str>,
+        inputs: Vec<Value>,
+        tangents: Vec<Value>,
+        cotangent: Value,
+        expected_gradients: [Value; 2],
+        expected_tangent: Value,
+    ) {
+        let mut equation = multi_ad_equation(Primitive::Scatter, &[1, 2, 3], &[4]);
+        equation.params.insert("mode".to_owned(), mode.to_owned());
+        if let Some(index_mode) = index_mode {
+            equation
+                .params
+                .insert("index_mode".to_owned(), index_mode.to_owned());
+        }
+        let gradients =
+            vjp_single(Primitive::Scatter, &inputs, &cotangent, &equation.params).unwrap();
+        assert_eq!(gradients.len(), 3);
+        assert_eq!(
+            gradients[0], expected_gradients[0],
+            "{mode} {index_mode:?} operand"
+        );
+        assert_eq!(
+            gradients[2], expected_gradients[1],
+            "{mode} {index_mode:?} updates"
+        );
+        assert!(
+            flatten_value_to_f64(&gradients[1])
+                .unwrap()
+                .iter()
+                .all(|&value| value == 0.0)
+        );
+        let function = Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4)],
+            vec![equation],
+        );
+        let actual = jvp(&function, &inputs, &tangents).unwrap();
+        assert_eq!(
+            actual.tangents,
+            vec![expected_tangent],
+            "{mode} {index_mode:?} JVP"
+        );
+    }
+
+    #[test]
+    fn concrete_scatter_overwrite_resolves_duplicate_clipped_and_dropped_rows() {
+        for dtype in [DType::F32, DType::F64] {
+            for index_mode in [
+                None,
+                Some("fill_or_drop"),
+                Some("clip"),
+                Some("promise_in_bounds"),
+            ] {
+                let clipped = matches!(index_mode, Some("clip" | "promise_in_bounds"));
+                let value = |dims: &[u32], values: &[f64]| shaped_ad_value(dtype, dims, values);
+                assert_concrete_scatter_derivatives(
+                    "overwrite",
+                    index_mode,
+                    vec![
+                        value(&[3, 2], &[1., 2., 3., 4., 5., 6.]),
+                        Value::vector_i64(&[1, 1, -1, 99]).unwrap(),
+                        value(&[4, 2], &[10., 11., 20., 21., 30., 31., 40., 41.]),
+                    ],
+                    vec![
+                        value(&[3, 2], &[1., 2., 3., 4., 5., 6.]),
+                        Value::vector_i64(&[0; 4]).unwrap(),
+                        value(&[4, 2], &[10., 20., 30., 40., 50., 60., 70., 80.]),
+                    ],
+                    value(&[3, 2], &[2., 3., 5., 7., 11., 13.]),
+                    [
+                        value(
+                            &[3, 2],
+                            if clipped {
+                                &[0.; 6]
+                            } else {
+                                &[2., 3., 0., 0., 11., 13.]
+                            },
+                        ),
+                        value(
+                            &[4, 2],
+                            if clipped {
+                                &[0., 0., 5., 7., 2., 3., 11., 13.]
+                            } else {
+                                &[0., 0., 5., 7., 0., 0., 0., 0.]
+                            },
+                        ),
+                    ],
+                    value(
+                        &[3, 2],
+                        if clipped {
+                            &[50., 60., 30., 40., 70., 80.]
+                        } else {
+                            &[1., 2., 30., 40., 5., 6.]
+                        },
+                    ),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_mul_uses_zero_safe_product_derivatives() {
+        for dtype in [DType::F32, DType::F64] {
+            let value = |values: &[f64]| shaped_ad_value(dtype, &[values.len() as u32], values);
+            // Rows cover nonzero products, one zero update, two zero updates,
+            // a zero operand, and an untouched operand. NaN updates are dropped.
+            assert_concrete_scatter_derivatives(
+                "mul",
+                None,
+                vec![
+                    value(&[2., 5., 7., 0., 11.]),
+                    Value::vector_i64(&[0, 0, 1, 1, 2, 2, 3, 3, -1, 99]).unwrap(),
+                    value(&[3., 4., 0., 6., 0., 0., 7., 8., f64::NAN, f64::NAN]),
+                ],
+                vec![
+                    value(&[1., 2., 3., 4., 5.]),
+                    Value::vector_i64(&[0; 10]).unwrap(),
+                    value(&[1., 2., 3., 4., 5., 6., 7., 8., f64::NAN, f64::NAN]),
+                ],
+                value(&[2., 3., 5., 7., 11.]),
+                [
+                    value(&[24., 0., 0., 392., 11.]),
+                    value(&[16., 12., 90., 0., 0., 0., 0., 0., 0., 0.]),
+                ],
+                value(&[32., 90., 0., 224., 5.]),
+            );
+            assert_concrete_scatter_derivatives(
+                "mul",
+                Some("clip"),
+                vec![
+                    value(&[2., 3.]),
+                    Value::vector_i64(&[-1, 0, 99]).unwrap(),
+                    value(&[0., 4., 5.]),
+                ],
+                vec![
+                    value(&[1., 2.]),
+                    Value::vector_i64(&[0; 3]).unwrap(),
+                    value(&[3., 4., 5.]),
+                ],
+                value(&[2., 7.]),
+                [value(&[0., 35.]), value(&[16., 0., 21.])],
+                value(&[24., 25.]),
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_extrema_share_all_ties_after_index_resolution() {
+        for dtype in [DType::F32, DType::F64] {
+            for mode in ["min", "max"] {
+                let value = |dims: &[u32], values: &[f64]| shaped_ad_value(dtype, dims, values);
+                let is_min = mode == "min";
+                assert_concrete_scatter_derivatives(
+                    mode,
+                    None,
+                    vec![
+                        value(&[2, 2], &[1., 10., 3., 4.]),
+                        Value::vector_i64(&[0, 0]).unwrap(),
+                        value(&[2, 2], &[1., 9., 1., 8.]),
+                    ],
+                    vec![
+                        value(&[2, 2], &[3., 4., 5., 6.]),
+                        Value::vector_i64(&[0; 2]).unwrap(),
+                        value(&[2, 2], &[6., 7., 9., 10.]),
+                    ],
+                    value(&[2, 2], &[6., 5., 7., 11.]),
+                    [
+                        value(
+                            &[2, 2],
+                            if is_min {
+                                &[2., 0., 7., 11.]
+                            } else {
+                                &[2., 5., 7., 11.]
+                            },
+                        ),
+                        value(
+                            &[2, 2],
+                            if is_min {
+                                &[2., 0., 2., 5.]
+                            } else {
+                                &[2., 0., 2., 0.]
+                            },
+                        ),
+                    ],
+                    value(
+                        &[2, 2],
+                        if is_min {
+                            &[6., 10., 5., 6.]
+                        } else {
+                            &[6., 4., 5., 6.]
+                        },
+                    ),
+                );
+                for index_mode in [None, Some("clip")] {
+                    let clipped = index_mode.is_some();
+                    assert_concrete_scatter_derivatives(
+                        mode,
+                        index_mode,
+                        vec![
+                            value(&[3], &[5., 8., 5.]),
+                            Value::vector_i64(&[-1, 0, 7, 2]).unwrap(),
+                            value(&[4], &[5.; 4]),
+                        ],
+                        vec![
+                            value(&[3], &[3., 10., 9.]),
+                            Value::vector_i64(&[0; 4]).unwrap(),
+                            value(&[4], &[6., 9., 12., 15.]),
+                        ],
+                        value(&[3], &[3., 2., 6.]),
+                        [
+                            value(
+                                &[3],
+                                if clipped {
+                                    &[1., 2., 2.]
+                                } else {
+                                    &[1.5, 2., 3.]
+                                },
+                            ),
+                            value(
+                                &[4],
+                                if clipped {
+                                    &[1., 1., 2., 2.]
+                                } else {
+                                    &[0., 1.5, 0., 3.]
+                                },
+                            ),
+                        ],
+                        value(&[3], &[6., 10., 12.]),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_extrema_half_precision_large_ties_keep_nonzero_derivatives() {
+        let update_count = 70_000usize;
+        for dtype in [DType::F16, DType::BF16] {
+            let one = one_literal_for_dtype(dtype);
+            let zero = zero_literal_for_dtype(dtype);
+            let operand =
+                Value::Tensor(TensorValue::new(dtype, Shape::vector(1), vec![one]).unwrap());
+            let indices = Value::vector_i64(&vec![0; update_count]).unwrap();
+            let updates = Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape::vector(update_count as u32),
+                    vec![one; update_count],
+                )
+                .unwrap(),
+            );
+            let zero_updates = Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape::vector(update_count as u32),
+                    vec![zero; update_count],
+                )
+                .unwrap(),
+            );
+            let expected = literal_from_f64_for_dtype(dtype, 1.0 / (update_count + 1) as f64);
+            assert_ne!(expected, zero);
+            let inputs = vec![operand.clone(), indices.clone(), updates];
+            let tangents = vec![operand.clone(), indices, zero_updates];
+            for mode in ["min", "max"] {
+                let params = BTreeMap::from([("mode".to_owned(), mode.to_owned())]);
+                let gradients = scatter_nonadd_vjp(&inputs, &operand, &params).unwrap();
+                let operand_gradient = gradients[0].as_tensor().unwrap();
+                assert_eq!(operand_gradient.dtype, dtype);
+                assert_eq!(operand_gradient.elements.to_vec(), vec![expected]);
+                let update_gradient = gradients[2].as_tensor().unwrap();
+                assert_eq!(update_gradient.dtype, dtype);
+                assert_eq!(update_gradient.shape.dims, [update_count as u32]);
+                assert!(
+                    update_gradient
+                        .elements
+                        .iter()
+                        .all(|&literal| literal == expected)
+                );
+                // Only the operand contributes a direction, so the exact JVP
+                // is the same nonzero reciprocal as each reverse derivative.
+                let tangent = scatter_nonadd_jvp(&inputs, &tangents, &params).unwrap();
+                let tangent = tangent.as_tensor().unwrap();
+                assert_eq!(tangent.dtype, dtype);
+                assert_eq!(tangent.elements.to_vec(), vec![expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_extrema_average_large_finite_tangents_without_overflow() {
+        for (dtype, direction) in [(DType::F32, 3.0e38), (DType::F64, 1.0e308)] {
+            let value = |values: &[f64]| shaped_ad_value(dtype, &[values.len() as u32], values);
+            for mode in ["min", "max"] {
+                assert_concrete_scatter_derivatives(
+                    mode,
+                    None,
+                    vec![value(&[1.]), Value::vector_i64(&[0]).unwrap(), value(&[1.])],
+                    vec![
+                        value(&[direction]),
+                        Value::vector_i64(&[0]).unwrap(),
+                        value(&[direction]),
+                    ],
+                    value(&[1.]),
+                    [value(&[0.5]), value(&[0.5])],
+                    value(&[direction]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_extrema_handle_nan_infinity_and_signed_zero() {
+        for mode in ["min", "max"] {
+            assert_concrete_scatter_derivatives(
+                mode,
+                None,
+                vec![
+                    tensor_f64(
+                        &[6],
+                        &[
+                            f64::NAN,
+                            f64::NAN,
+                            2.,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            -0.,
+                        ],
+                    ),
+                    Value::vector_i64(&[1, 2, 3, 4, 5, 5]).unwrap(),
+                    tensor_f64(
+                        &[6],
+                        &[1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0., -0.],
+                    ),
+                ],
+                vec![
+                    tensor_f64(&[6], &[1., 2., 3., 4., 6., 3.]),
+                    Value::vector_i64(&[0; 6]).unwrap(),
+                    tensor_f64(&[6], &[7., 8., 10., 12., 6., 9.]),
+                ],
+                tensor_f64(&[6], &[2., 3., 5., 6., 8., 9.]),
+                [
+                    tensor_f64(&[6], &[2., 0., 0., 3., 4., 3.]),
+                    tensor_f64(&[6], &[0., 0., 3., 4., 3., 3.]),
+                ],
+                tensor_f64(&[6], &[1., 0., 0., 7., 9., 6.]),
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_complex_mul_and_overwrite_preserve_components() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let value = |values: &[(f64, f64)]| {
+                Value::Tensor(
+                    TensorValue::new_complex_values(
+                        dtype,
+                        Shape::vector(values.len() as u32),
+                        values.to_vec(),
+                    )
+                    .unwrap(),
+                )
+            };
+            for mode in ["mul", "overwrite"] {
+                let multiply = mode == "mul";
+                assert_concrete_scatter_derivatives(
+                    mode,
+                    None,
+                    vec![
+                        value(&[(1., 1.), (2., -1.)]),
+                        Value::vector_i64(&[0, 0, -1]).unwrap(),
+                        value(&[(2., 1.), (3., -1.), (f64::NAN, 0.)]),
+                    ],
+                    vec![
+                        value(&[(1., 0.), (-1., 2.)]),
+                        Value::vector_i64(&[0; 3]).unwrap(),
+                        value(&[(0., 1.), (1., -1.), (f64::NAN, 0.)]),
+                    ],
+                    value(&[(2., -1.), (3., 4.)]),
+                    [
+                        value(if multiply {
+                            &[(15., -5.), (3., 4.)]
+                        } else {
+                            &[(0., 0.), (3., 4.)]
+                        }),
+                        value(if multiply {
+                            &[(10., 0.), (5., 5.), (0., 0.)]
+                        } else {
+                            &[(0., 0.), (2., -1.), (0., 0.)]
+                        }),
+                    ],
+                    value(if multiply {
+                        &[(9., 7.), (-1., 2.)]
+                    } else {
+                        &[(1., -1.), (-1., 2.)]
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_scatter_nonadd_preserves_empty_and_scalar_update_shapes() {
+        for mode in ["overwrite", "mul", "min", "max"] {
+            let empty = |dims: &[u32]| shaped_ad_value(DType::F32, dims, &[]);
+            for index_mode in [None, Some("clip"), Some("promise_in_bounds")] {
+                assert_concrete_scatter_derivatives(
+                    mode,
+                    index_mode,
+                    vec![
+                        empty(&[0, 2]),
+                        Value::vector_i64(&[0, -1]).unwrap(),
+                        shaped_ad_value(DType::F32, &[2, 2], &[f64::NAN; 4]),
+                    ],
+                    vec![
+                        empty(&[0, 2]),
+                        Value::vector_i64(&[0; 2]).unwrap(),
+                        shaped_ad_value(DType::F32, &[2, 2], &[f64::NAN; 4]),
+                    ],
+                    empty(&[0, 2]),
+                    [
+                        empty(&[0, 2]),
+                        shaped_ad_value(DType::F32, &[2, 2], &[0.; 4]),
+                    ],
+                    empty(&[0, 2]),
+                );
+            }
+            assert_concrete_scatter_derivatives(
+                mode,
+                None,
+                vec![
+                    empty(&[3, 0]),
+                    Value::vector_i64(&[1, 1]).unwrap(),
+                    empty(&[2, 0]),
+                ],
+                vec![
+                    empty(&[3, 0]),
+                    Value::vector_i64(&[0; 2]).unwrap(),
+                    empty(&[2, 0]),
+                ],
+                empty(&[3, 0]),
+                [empty(&[3, 0]), empty(&[2, 0])],
+                empty(&[3, 0]),
+            );
+            let (operand_gradient, update_gradient, tangent) = match mode {
+                "mul" => ([5., 28.], 21., [1., 17.]),
+                "min" => ([5., 7.], 0., [1., 2.]),
+                _ => ([5., 0.], 7., [1., 3.]),
+            };
+            assert_concrete_scatter_derivatives(
+                mode,
+                None,
+                vec![
+                    tensor_f64(&[2], &[2., 3.]),
+                    Value::scalar_i64(1),
+                    Value::scalar_f64(4.),
+                ],
+                vec![
+                    tensor_f64(&[2], &[1., 2.]),
+                    Value::scalar_i64(0),
+                    Value::scalar_f64(3.),
+                ],
+                tensor_f64(&[2], &[5., 7.]),
+                [
+                    tensor_f64(&[2], &operand_gradient),
+                    Value::scalar_f64(update_gradient),
+                ],
+                tensor_f64(&[2], &tangent),
+            );
+            let invalid = BTreeMap::from([
+                ("mode".to_owned(), mode.to_owned()),
+                ("index_mode".to_owned(), "invalid".to_owned()),
+            ]);
+            assert!(
+                vjp_single(
+                    Primitive::Scatter,
+                    &[
+                        empty(&[0, 2]),
+                        Value::vector_i64(&[]).unwrap(),
+                        empty(&[0, 2])
+                    ],
+                    &empty(&[0, 2]),
+                    &invalid
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
