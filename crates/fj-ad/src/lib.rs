@@ -2019,10 +2019,8 @@ fn matrix_inverse_transpose(a: &Value) -> Result<Value, AdError> {
     let a_t = eval_primitive(Primitive::Transpose, &[a.clone()], &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
 
-    let (n, _) = match &a_t {
-        Value::Tensor(t) if t.shape.rank() == 2 => {
-            (t.shape.dims[0] as usize, t.shape.dims[1] as usize)
-        }
+    let n = match &a_t {
+        Value::Tensor(t) if t.shape.rank() == 2 => t.shape.dims[0] as usize,
         _ => {
             return Err(AdError::EvalFailed(
                 "det gradient requires 2D matrix".into(),
@@ -2030,37 +2028,22 @@ fn matrix_inverse_transpose(a: &Value) -> Result<Value, AdError> {
         }
     };
 
-    let identity = create_identity_matrix(n)?;
+    let identity = create_identity_matrix(n, a_t.dtype())?;
 
     eval_primitive(Primitive::Solve, &[a_t, identity], &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
-fn create_identity_matrix(n: usize) -> Result<Value, AdError> {
-    let mut elements = vec![Literal::from_f64(0.0); n * n];
+fn create_identity_matrix(n: usize, dtype: DType) -> Result<Value, AdError> {
+    let mut elements = vec![zero_literal_for_dtype(dtype); n * n];
     for i in 0..n {
-        elements[i * n + i] = Literal::from_f64(1.0);
+        elements[i * n + i] = one_literal_for_dtype(dtype);
     }
     let shape = Shape {
         dims: vec![n as u32, n as u32],
     };
-    TensorValue::new(DType::F64, shape, elements)
+    TensorValue::new(dtype, shape, elements)
         .map(Value::Tensor)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
-/// Solve A X = I to get A^{-1}
-fn solve_for_identity(a: &Value) -> Result<Value, AdError> {
-    let n = match a {
-        Value::Tensor(t) if t.shape.rank() == 2 => t.shape.dims[0] as usize,
-        _ => {
-            return Err(AdError::EvalFailed(
-                "solve_for_identity requires 2D matrix".into(),
-            ));
-        }
-    };
-    let identity = create_identity_matrix(n)?;
-    eval_primitive(Primitive::Solve, &[a.clone(), identity], &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
@@ -2095,14 +2078,15 @@ fn matrix_trace(a: &Value) -> Result<Value, AdError> {
     let m = t.shape.dims[1] as usize;
     let k = n.min(m);
 
-    let mut sum = 0.0_f64;
-    for i in 0..k {
-        let idx = i * m + i;
-        if let Some(lit) = t.elements.get(idx) {
-            sum += lit.as_f64().unwrap_or(0.0);
-        }
-    }
-    Ok(Value::scalar_f64(sum))
+    let diagonal = (0..k).map(|i| t.elements[i * m + i]).collect();
+    let diagonal = TensorValue::new(t.dtype, Shape::vector(k as u32), diagonal)
+        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+    eval_primitive(
+        Primitive::ReduceSum,
+        &[Value::Tensor(diagonal)],
+        &BTreeMap::new(),
+    )
+    .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
 fn parse_pad_i64_param_for_rank(
@@ -6735,29 +6719,36 @@ pub fn vjp(
             let grad_a = scalar_mul(&scaled, &a_inv_t)?;
             Ok(vec![grad_a])
         }
-        // ── Slogdet VJP ──
-        // slogdet returns (sign, logabsdet); the gradient flows only through
-        // logabsdet (output 1) — sign is piecewise-constant. So scale A^{-T}
-        // by the logabsdet cotangent gs[1], NOT gs[0] (the sign cotangent).
-        // Using gs[0] silently zeroed the gradient: differentiating a function
-        // of logabsdet puts the nonzero cotangent in gs[1], so A^{-T}·gs[0]
-        // was A^{-T}·0.
         Primitive::Slogdet => {
-            if inputs.is_empty() {
-                return Err(AdError::InputArity {
-                    expected: 1,
-                    actual: 0,
-                });
-            }
+            require_input_arity(inputs, 1)?;
             let g_logabsdet = gs.get(1).ok_or(AdError::CotangentArity {
-                primitive: Primitive::Slogdet,
+                primitive,
                 expected_at_least: 2,
                 actual: gs.len(),
             })?;
             let a = &inputs[0];
-            let a_inv_t = matrix_inverse_transpose(a)?;
-            let grad_a = scalar_mul(g_logabsdet, &a_inv_t)?;
-            Ok(vec![grad_a])
+            // With the JAX pairing Re(sum(g * dx)), the pullback of the
+            // complex phase adds i Im(g_sign * sign) to the log cotangent.
+            let weight = if is_complex_dtype(a.dtype()) {
+                let recomputed;
+                let sign = match output_values.first() {
+                    Some(sign) => sign,
+                    None => {
+                        recomputed = fj_lax::eval_primitive_multi(primitive, inputs, params)
+                            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+                        &recomputed[0]
+                    }
+                };
+                let phase = value_mul(g, sign)?;
+                let imag = eval_primitive(Primitive::Imag, &[phase], params)
+                    .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+                eval_primitive(Primitive::Complex, &[g_logabsdet.clone(), imag], params)
+                    .map_err(|e| AdError::EvalFailed(e.to_string()))?
+            } else {
+                g_logabsdet.clone()
+            };
+            let grad = scalar_mul(&weight, &matrix_inverse_transpose(a)?)?;
+            Ok(vec![unpromote_cotangent_to(grad, a.dtype())?])
         }
         // ── FFT VJP ──
         // FFT is linear: F. Adjoint F* = n · IFFT.
@@ -12906,9 +12897,8 @@ fn jvp_rule(
             let a = &primals[0];
             let da = &tangents[0];
             let det_val = ep(Primitive::Det, &[a.clone()])?;
-            let a_inv = solve_for_identity(a)?;
-            let a_inv_da = matrix_multiply(&a_inv, da)?;
-            let trace_val = matrix_trace(&a_inv_da)?;
+            let solution = ep(Primitive::Solve, &[a.clone(), da.clone()])?;
+            let trace_val = matrix_trace(&solution)?;
             scalar_mul(&det_val, &trace_val)
         }
         // ── Slogdet JVP ──
@@ -13618,23 +13608,27 @@ fn jvp_rule_multi(
 
             Ok(vec![du, ds_val, dvt])
         }
-        // ── Slogdet JVP ──
-        // slogdet(A) = (sign, logabsdet). d sign = 0 (piecewise-constant);
-        // d logabsdet = tr(A^{-1} dA). Returns both output tangents.
         Primitive::Slogdet => {
-            if _primals.is_empty() || tangents.is_empty() {
-                return Err(AdError::InputArity {
-                    expected: 1,
-                    actual: 0,
-                });
+            require_input_arity(_primals, 1)?;
+            require_input_arity(tangents, 1)?;
+            let solution = eval_primitive(
+                Primitive::Solve,
+                &[_primals[0].clone(), tangents[0].clone()],
+                params,
+            )
+            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+            let trace = matrix_trace(&solution)?;
+            let sign = &primal_outputs[0];
+            if is_complex_dtype(sign.dtype()) {
+                // d log|det| = Re(trace), d phase = phase * i Im(trace).
+                let log_tangent =
+                    eval_primitive(Primitive::Real, std::slice::from_ref(&trace), params)
+                        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+                let phase_tangent = value_mul(sign, &value_sub(&trace, &log_tangent)?)?;
+                Ok(vec![phase_tangent, log_tangent])
+            } else {
+                Ok(vec![zeros_like(sign), trace])
             }
-            let a = &_primals[0];
-            let da = &tangents[0];
-            let a_inv = solve_for_identity(a)?;
-            let a_inv_da = matrix_multiply(&a_inv, da)?;
-            let d_logabsdet = matrix_trace(&a_inv_da)?;
-            let d_sign = zeros_like(&primal_outputs[0]);
-            Ok(vec![d_sign, d_logabsdet])
         }
         _ => {
             // Single-output primitives should not reach here
@@ -37057,6 +37051,52 @@ mod tests {
                 "slogdet VJP elem {idx}: analytic={}, fd={num} (poison sign cotangent must be ignored)",
                 grad[idx]
             );
+        }
+    }
+
+    #[test]
+    fn complex_slogdet_pushforward_and_pullback_keep_phase_and_precision() {
+        let f = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1), VarId(2)],
+            vec![multi_ad_equation(Primitive::Slogdet, &[0], &[1, 2])],
+        );
+        for (dtype, real_dtype) in [(DType::Complex64, DType::F32), (DType::Complex128, DType::F64)] {
+            let matrix = |data: [(f64, f64); 4]| {
+                Value::Tensor(
+                    TensorValue::new_complex_values(dtype, Shape { dims: vec![2, 2] }, data.to_vec())
+                        .unwrap(),
+                )
+            };
+            let complex = |re: f64, im: f64| match dtype {
+                DType::Complex64 => Value::scalar_complex64(re as f32, im as f32),
+                _ => Value::scalar_complex128(re, im),
+            };
+            // det(A) = 2i, tr(A^{-1} dA) = 1+i, hence dphase = -1.
+            let a = matrix([(1.0, 1.0), (2.0, 0.0), (0.0, 0.0), (1.0, 1.0)]);
+            let da = matrix([(1.0, 1.0), (0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]);
+            let forward = jvp(&f, std::slice::from_ref(&a), &[da]).unwrap();
+            let phase = forward.tangents[0].as_scalar_literal().unwrap();
+            let (re, im) = phase.as_complex128().or_else(|| {
+                phase.as_complex64().map(|(r, i)| (f64::from(r), f64::from(i)))
+            }).unwrap();
+            assert_eq!(forward.tangents[0].dtype(), dtype);
+            assert!((re + 1.0).hypot(im) < 1e-6);
+            assert_eq!(forward.tangents[1].dtype(), real_dtype);
+            assert!((forward.tangents[1].as_f64_scalar().unwrap() - 1.0).abs() < 1e-6);
+
+            // g_sign=2+3i and g_log=-0.5 give weight -0.5+2i on A^{-T}.
+            let seeds = [
+                complex(2.0, 3.0),
+                Value::Scalar(literal_from_f64_for_dtype(real_dtype, -0.5)),
+            ];
+            let grads = vjp_jaxpr_multi(&f, &[a], &seeds).unwrap();
+            assert_eq!(grads[0].dtype(), dtype);
+            let expected = [(0.75, 1.25), (0.0, 0.0), (-2.0, -0.5), (0.75, 1.25)];
+            for ((re, im), (r, i)) in extract_complex_elems(&grads[0]).unwrap().into_iter().zip(expected) {
+                assert!((re - r).hypot(im - i) < 1e-6);
+            }
         }
     }
 
