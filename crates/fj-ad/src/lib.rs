@@ -6690,16 +6690,9 @@ pub fn vjp(
         // dA = L^{-T} tril(L^T G) L^{-1}, symmetrized.
         // We compute via triangular solves to avoid explicit inverse.
         Primitive::Cholesky => cholesky_vjp(inputs, g),
-        // ── TriangularSolve VJP ──
-        // A X = B => X = A^{-1} B
-        // dA = -(A^{-T} G) X^T  (for lower, left_side)
-        // dB = A^{-T} G
-        Primitive::TriangularSolve => triangular_solve_vjp(inputs, g, params),
-        // ── Solve VJP ──
-        // A X = B => X = A^{-1} B (general matrix, LU-based)
-        // dA = -g_x @ X^T
-        // dB = A^{-T} g_x
-        Primitive::Solve => solve_vjp(inputs, g, output_values, params),
+        Primitive::Solve | Primitive::TriangularSolve => {
+            solve_vjp(primitive, inputs, g, output_values, params)
+        }
         // ── Det VJP ──
         // det(A) is a scalar function
         // d det / d A = det(A) * A^{-T}
@@ -11218,83 +11211,48 @@ fn cholesky_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, AdError> {
     Ok(vec![build_matrix_f64(n, n, &da)?])
 }
 
-// ── TriangularSolve VJP ────────────────────────────────────────────
-
-/// TriangularSolve VJP: for A X = B (A lower/upper triangular),
-/// dA = -(A^{-T} G) X^T, dB = A^{-T} G.
-fn triangular_solve_vjp(
-    inputs: &[Value],
-    g: &Value,
-    params: &BTreeMap<String, String>,
-) -> Result<Vec<Value>, AdError> {
-    // Recompute X = A\B
-    let x = eval_primitive(Primitive::TriangularSolve, inputs, params)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let (n, nx, x_data) = extract_matrix_f64(&x)?;
-    let (gm, gn, _) = extract_matrix_f64(g)?;
-    if gm != n || gn != nx {
-        return Err(AdError::EvalFailed(
-            "gradient shape doesn't match triangular solve output".to_owned(),
-        ));
-    }
-
+fn triangular_mask_options(params: &BTreeMap<String, String>) -> (bool, bool) {
     let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-
-    // Solve A^T Z = G for Z (this gives dB = Z)
-    let mut transpose_params = params.clone();
-    // Toggle transpose: if was transposed, un-transpose; if not, transpose
-    let was_transposed = params
-        .get("transpose_a")
+    let unit_diagonal = params
+        .get("unit_diagonal")
         .is_some_and(|v| v.trim() == "true");
-    transpose_params.insert(
-        "transpose_a".to_owned(),
-        if was_transposed {
-            "false".to_owned()
-        } else {
-            "true".to_owned()
-        },
-    );
-    // When transposing, swap lower/upper
-    if !was_transposed {
-        transpose_params.insert(
-            "lower".to_owned(),
-            if lower {
-                "true".to_owned()
-            } else {
-                "false".to_owned()
-            },
-        );
-    }
+    (lower, unit_diagonal)
+}
 
-    let z = eval_primitive(
-        Primitive::TriangularSolve,
-        &[inputs[0].clone(), g.clone()],
-        &transpose_params,
-    )
-    .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let (_, _, z_data) = extract_matrix_f64(&z)?;
+fn solve_uses_transpose(params: &BTreeMap<String, String>) -> bool {
+    params.get("transpose_a").is_some_and(|v| v.trim() == "true")
+}
 
-    // dA = -Z @ X^T (or -(Z @ X^T)^T when transpose_a is true)
-    let xt = transpose_f64(n, nx, &x_data);
-    let z_xt = matmul_f64(n, nx, n, &z_data, &xt);
-    let raw_da = if was_transposed {
-        transpose_f64(n, n, &z_xt)
-    } else {
-        z_xt
+fn transposed_triangular_solve_params(params: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut transposed = params.clone();
+    transposed.insert("transpose_a".to_owned(), (!solve_uses_transpose(params)).to_string());
+    transposed
+}
+
+// Only stored coefficients used by the solve participate in the derivative.
+// Assign typed zeros so ignored nonfinite entries cannot contaminate the result.
+fn triangular_solve_projection(value: &Value, params: &BTreeMap<String, String>) -> Result<Value, AdError> {
+    let t = tensor_value(value, "triangular solve coefficient derivative")?;
+    let [n, m] = t.shape.dims.as_slice() else {
+        return Err(AdError::EvalFailed("expected a matrix coefficient derivative".into()));
     };
-    let da: Vec<f64> = raw_da.iter().map(|&v| -v).collect();
-
-    // Mask dA to match triangularity: if lower, keep lower triangle; if upper, keep upper
-    let mut da_masked = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            if (lower && j <= i) || (!lower && j >= i) {
-                da_masked[i * n + j] = da[i * n + j];
-            }
-        }
+    if n != m {
+        return Err(AdError::EvalFailed("expected a square coefficient derivative".into()));
     }
-
-    Ok(vec![build_matrix_f64(n, n, &da_masked)?, z])
+    let (lower, unit_diagonal) = triangular_mask_options(params);
+    let n = *n as usize;
+    let zero = zero_literal_for_dtype(t.dtype);
+    let elements = t.elements.iter().enumerate().map(|(i, lit)| {
+        let (row, col) = (i / n, i % n);
+        if (row == col && !unit_diagonal) || (row != col && (row > col) == lower) {
+            *lit
+        } else {
+            zero
+        }
+    }).collect();
+    TensorValue::new(t.dtype, t.shape.clone(), elements)
+        .map(Value::Tensor)
+        .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
 /// Z and X are both vectors, or matrices sharing a right-hand-side column axis.
@@ -11313,6 +11271,7 @@ fn solve_outer_product_dims(rhs_rank: usize) -> BTreeMap<String, String> {
 /// For A X = B, Z = solve(A^T, G), dB = Z and dA = -Z X^T.
 /// JAX pairs complex cotangents using Re(sum(g * dx)), hence ordinary transposes.
 fn solve_vjp(
+    primitive: Primitive,
     inputs: &[Value],
     g: &Value,
     output_values: &[Value],
@@ -11323,7 +11282,7 @@ fn solve_vjp(
     let x = match output_values.first() {
         Some(output) => output,
         None => {
-            recomputed = eval_primitive(Primitive::Solve, inputs, params)
+            recomputed = eval_primitive(primitive, inputs, params)
                 .map_err(|e| AdError::EvalFailed(e.to_string()))?;
             &recomputed
         }
@@ -11334,9 +11293,17 @@ fn solve_vjp(
             "gradient shape doesn't match solve output".to_owned(),
         ));
     }
-    let at = eval_primitive(Primitive::Transpose, &inputs[..1], &BTreeMap::new())
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let z = eval_primitive(Primitive::Solve, &[at, g.clone()], params)
+    let triangular = primitive == Primitive::TriangularSolve;
+    let transposed_params;
+    let (at, solve_params) = if triangular {
+        transposed_params = transposed_triangular_solve_params(params);
+        (inputs[0].clone(), &transposed_params)
+    } else {
+        let at = eval_primitive(Primitive::Transpose, &inputs[..1], &BTreeMap::new())
+            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+        (at, params)
+    };
+    let z = eval_primitive(primitive, &[at, g.clone()], solve_params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
     let zx = eval_primitive(
         Primitive::DotGeneral,
@@ -11344,6 +11311,14 @@ fn solve_vjp(
         &solve_outer_product_dims(x_shape.rank()),
     )
     .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+    let mut da = value_neg(&zx)?;
+    if triangular {
+        if solve_uses_transpose(params) {
+            da = eval_primitive(Primitive::Transpose, &[da], &BTreeMap::new())
+                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+        }
+        da = triangular_solve_projection(&da, params)?;
+    }
     let mut db = z;
     if inputs[1].as_tensor().is_none_or(|b| b.rank() == 0) {
         db = unbroadcast_cotangent_to(db, &Shape::scalar())?;
@@ -11361,7 +11336,7 @@ fn solve_vjp(
         }
     };
     Ok(vec![
-        project(value_neg(&zx)?, inputs[0].dtype())?,
+        project(da, inputs[0].dtype())?,
         project(db, inputs[1].dtype())?,
     ])
 }
@@ -11422,68 +11397,12 @@ fn cholesky_jvp(primals: &[Value], tangents: &[Value]) -> Result<Value, AdError>
     build_matrix_f64(n, n, &dl)
 }
 
-// ── TriangularSolve JVP ────────────────────────────────────────────
-
-/// TriangularSolve JVP: for X = A\B,
-/// dX = A \ (dB - dA @ X)
-fn triangular_solve_jvp(
-    primals: &[Value],
-    tangents: &[Value],
-    params: &BTreeMap<String, String>,
-) -> Result<Value, AdError> {
-    // X = A\B
-    let x = eval_primitive(Primitive::TriangularSolve, primals, params)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-    let (_, _, da_raw) = extract_matrix_f64(&tangents[0])?;
-    let (_, _, x_data) = extract_matrix_f64(&x)?;
-    let (n, nx, _) = extract_matrix_f64(&primals[1])?;
-    let (_, _, db_data) = extract_matrix_f64(&tangents[1])?;
-
-    let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-    let was_transposed = params
-        .get("transpose_a")
-        .is_some_and(|v| v.trim() == "true");
-    let mut da_masked = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            if (lower && j <= i) || (!lower && j >= i) {
-                da_masked[i * n + j] = da_raw[i * n + j];
-            }
-        }
-    }
-    let da_data = if was_transposed {
-        transpose_f64(n, n, &da_masked)
-    } else {
-        da_masked
-    };
-
-    // dA @ X
-    let da_x = matmul_f64(n, n, nx, &da_data, &x_data);
-
-    // rhs = dB - dA @ X
-    let rhs: Vec<f64> = db_data
-        .iter()
-        .zip(da_x.iter())
-        .map(|(&db, &dax)| db - dax)
-        .collect();
-
-    let rhs_val = build_matrix_f64(n, nx, &rhs)?;
-
-    // dX = A \ rhs
-    eval_primitive(
-        Primitive::TriangularSolve,
-        &[primals[0].clone(), rhs_val],
-        params,
-    )
-    .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
 // ── Solve JVP ──────────────────────────────────────────────────────
 
 /// Solve JVP: for X = A\B (general matrix via LU),
 /// dX = A \ (dB - dA @ X)
 fn solve_jvp(
+    primitive: Primitive,
     primals: &[Value],
     tangents: &[Value],
     params: &BTreeMap<String, String>,
@@ -11499,10 +11418,18 @@ fn solve_jvp(
             "solve tangent shape doesn't match primal".to_owned(),
         ));
     }
-    let x = eval_primitive(Primitive::Solve, primals, params)
+    let x = eval_primitive(primitive, primals, params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let rhs = value_sub(&tangents[1], &matrix_multiply(&tangents[0], &x)?)?;
-    eval_primitive(Primitive::Solve, &[primals[0].clone(), rhs], params)
+    let mut da = tangents[0].clone();
+    if primitive == Primitive::TriangularSolve {
+        da = triangular_solve_projection(&da, params)?;
+        if solve_uses_transpose(params) {
+            da = eval_primitive(Primitive::Transpose, &[da], &BTreeMap::new())
+                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
+        }
+    }
+    let rhs = value_sub(&tangents[1], &matrix_multiply(&da, &x)?)?;
+    eval_primitive(primitive, &[primals[0].clone(), rhs], params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
@@ -12879,12 +12806,9 @@ fn jvp_rule(
         // dL = L phi(L^{-1} dA L^{-T}) where phi extracts the lower triangle
         // with diagonal halved.
         Primitive::Cholesky => cholesky_jvp(primals, tangents),
-        // ── TriangularSolve JVP ──
-        // d(A\B) = A \ (dB - dA X) where X = A\B
-        Primitive::TriangularSolve => triangular_solve_jvp(primals, tangents, params),
-        // ── Solve JVP ──
-        // d(A\B) = A \ (dB - dA X) where X = A\B (general matrix)
-        Primitive::Solve => solve_jvp(primals, tangents, params),
+        Primitive::Solve | Primitive::TriangularSolve => {
+            solve_jvp(primitive, primals, tangents, params)
+        }
         // ── Det JVP ──
         // d det(A) = det(A) * tr(A^{-1} dA)
         Primitive::Det => {
@@ -14284,7 +14208,15 @@ impl SymbolicJaxprBuilder {
     }
 
     fn emit_row_col_indices(&mut self, mat: Atom) -> (VarId, VarId) {
-        let ones = self.emit_ones_like(mat);
+        // Integer index arithmetic remains exact for low-precision matrices and
+        // allows the coordinate comparisons on complex-valued factors as well.
+        let shape_mask = self.emit_binary(Primitive::Eq, mat.clone(), mat);
+        let ones = self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(shape_mask),
+            Atom::Lit(Literal::I64(1)),
+            Atom::Lit(Literal::I64(1)),
+        );
         let mut r_params = BTreeMap::new();
         r_params.insert("axis".to_owned(), "0".to_owned());
         let rows = self.emit_unary_params(Primitive::Cumsum, Atom::Var(ones), r_params);
@@ -14294,9 +14226,14 @@ impl SymbolicJaxprBuilder {
         (rows, cols)
     }
 
-    fn emit_triangular_mask(&mut self, mat: Atom, x: Atom, lower: bool) -> VarId {
+    fn emit_triangular_mask(&mut self, mat: Atom, x: Atom, params: &BTreeMap<String, String>) -> VarId {
         let (rows, cols) = self.emit_row_col_indices(mat);
-        let pred = if lower { Primitive::Ge } else { Primitive::Le };
+        let pred = match triangular_mask_options(params) {
+            (true, false) => Primitive::Ge,
+            (false, false) => Primitive::Le,
+            (true, true) => Primitive::Gt,
+            (false, true) => Primitive::Lt,
+        };
         let mask = self.emit_binary(pred, Atom::Var(rows), Atom::Var(cols));
         let zero = self.emit_zeros_like(x.clone());
         self.emit_ternary(Primitive::Select, Atom::Var(mask), x, Atom::Var(zero))
@@ -15863,12 +15800,8 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary_params(Primitive::Solve, p(0), Atom::Var(rhs), params.clone())
         }
         Primitive::TriangularSolve => {
-            let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-            let was_transposed = params
-                .get("transpose_a")
-                .is_some_and(|v| v.trim() == "true");
-            let da_masked = builder.emit_triangular_mask(p(0), t(0), lower);
-            let op_da = if was_transposed {
+            let da_masked = builder.emit_triangular_mask(p(0), t(0), params);
+            let op_da = if solve_uses_transpose(params) {
                 builder.emit_unary(Primitive::Transpose, Atom::Var(da_masked))
             } else {
                 da_masked
@@ -17159,29 +17092,8 @@ fn emit_symbolic_vjp_equation(
             Ok(vec![g0, g1])
         }
         Primitive::TriangularSolve => {
-            let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-            let was_transposed = params
-                .get("transpose_a")
-                .is_some_and(|v| v.trim() == "true");
-            let mut transpose_params = params.clone();
-            transpose_params.insert(
-                "transpose_a".to_owned(),
-                if was_transposed {
-                    "false".to_owned()
-                } else {
-                    "true".to_owned()
-                },
-            );
-            if !was_transposed {
-                transpose_params.insert(
-                    "lower".to_owned(),
-                    if lower {
-                        "true".to_owned()
-                    } else {
-                        "false".to_owned()
-                    },
-                );
-            }
+            let was_transposed = solve_uses_transpose(params);
+            let transpose_params = transposed_triangular_solve_params(params);
             let z =
                 builder.emit_binary_params(Primitive::TriangularSolve, p(0), g(), transpose_params);
             let g0 = need_input[0].then(|| {
@@ -17193,7 +17105,7 @@ fn emit_symbolic_vjp_equation(
                     z_xt
                 };
                 let neg_da = builder.emit_unary(Primitive::Neg, Atom::Var(raw_da));
-                builder.emit_triangular_mask(p(0), Atom::Var(neg_da), lower)
+                builder.emit_triangular_mask(p(0), Atom::Var(neg_da), params)
             });
             let g1 = need_input[1].then_some(z);
             Ok(vec![g0, g1])
@@ -18294,7 +18206,7 @@ fn build_reverse_jaxpr_internal(
                             in_dtype,
                             out_dtype,
                             !eqn.sub_jaxprs.is_empty(),
-                        ) || (eqn.primitive == Primitive::Solve
+                        ) || (matches!(eqn.primitive, Primitive::Solve | Primitive::TriangularSolve)
                             && is_real_float_dtype(in_dtype)
                             && out_dtype.is_some_and(is_complex_dtype)) =>
                     {
@@ -37162,6 +37074,56 @@ mod tests {
                 "slogdet VJP elem {idx}: analytic={}, fd={num} (poison sign cotangent must be ignored)",
                 grad[idx]
             );
+        }
+    }
+
+    #[test]
+    fn triangular_unit_solve_derivatives_preserve_complex_values_and_ignore_storage() {
+        let mut eq = multi_ad_equation(Primitive::TriangularSolve, &[0, 1], &[2]);
+        eq.params = BTreeMap::from([
+            ("lower".to_owned(), "false".to_owned()),
+            ("transpose_a".to_owned(), "true".to_owned()),
+            ("unit_diagonal".to_owned(), "true".to_owned()),
+        ]);
+        let f = Jaxpr::new(vec![VarId(0), VarId(1)], vec![], vec![VarId(2)], vec![eq]);
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let matrix = |cols: u32, entries: &[(f64, f64)]| {
+                Value::Tensor(TensorValue::new_complex_values(
+                    dtype, Shape { dims: vec![2, cols] }, entries.to_vec(),
+                ).unwrap())
+            };
+            let check = |value: &Value, expected: &[(f64, f64)]| {
+                assert_eq!(value.dtype(), dtype);
+                let data = extract_complex_elems(value).unwrap();
+                assert_eq!(data.len(), expected.len());
+                for ((re, im), &(r, i)) in data.into_iter().zip(expected) {
+                    assert!((re - r).hypot(im - i) < 1e-6);
+                }
+            };
+            // Stored upper triangle, transposed: x0=b0, x1=b1-a01*b0.
+            // NaNs mark entries that must be ignored even in derivative code.
+            let nan = (f64::NAN, f64::NAN);
+            let zero = (0.0, 0.0);
+            let a = matrix(2, &[nan, (1.0, 2.0), nan, nan]);
+            let b = matrix(1, &[(2.0, 1.0), (3.0, -2.0)]);
+            let da = matrix(2, &[nan, (3.0, -1.0), nan, nan]);
+            let db = matrix(1, &[zero, zero]);
+            let seed = matrix(1, &[(4.0, -2.0), (1.0, 1.0)]);
+            let primals = [a.clone(), b.clone()];
+            let avals = symbolic_input_avals(&primals);
+            let direct = jvp(&f, &primals, &[da.clone(), db.clone()]).unwrap();
+            let staged = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let forward = fj_interpreters::eval_jaxpr(&staged, &[a.clone(), b.clone(), da, db]).unwrap();
+            for out in [&direct.tangents[0], &forward[1]] {
+                check(out, &[zero, (-7.0, -1.0)]);
+            }
+            let direct = vjp_jaxpr_multi(&f, &primals, std::slice::from_ref(&seed)).unwrap();
+            let staged = build_vjp_jaxpr_with_avals(&f, &[0, 1], &avals).unwrap();
+            let reverse = fj_interpreters::eval_jaxpr(&staged, &[a, b, seed]).unwrap();
+            for grads in [&direct, &reverse] {
+                check(&grads[0], &[zero, (-1.0, -3.0), zero, zero]);
+                check(&grads[1], &[(5.0, -5.0), (1.0, 1.0)]);
+            }
         }
     }
 
