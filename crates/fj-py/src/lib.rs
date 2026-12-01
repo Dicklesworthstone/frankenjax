@@ -1390,6 +1390,14 @@ impl PyTracer {
     }
 
     #[pyo3(signature = (axis=None))]
+    fn mean(&self, py: Python<'_>, axis: Option<Py<PyAny>>) -> PyResult<Self> {
+        let axes = extract_optional_reduce_axes(py, axis)?;
+        trace_array_mean(&self.inner, axes.as_deref())
+            .map(Self::from_tracer)
+            .map_err(trace_error_to_py_err)
+    }
+
+    #[pyo3(signature = (axis=None))]
     fn max(&self, py: Python<'_>, axis: Option<Py<PyAny>>) -> PyResult<Self> {
         let axes = extract_optional_reduce_axes(py, axis)?;
         self.inner
@@ -2276,6 +2284,44 @@ impl PyValue {
 
     fn matmul(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         py_linalg_matmul(slf.py(), slf.as_any(), rhs)
+    }
+
+    #[pyo3(signature = (axis=None))]
+    fn sum(slf: &Bound<'_, Self>, axis: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        let axes = extract_optional_reduce_axes(slf.py(), axis)?;
+        dispatch_unary_op(slf.py(), slf.as_any(), |input| {
+            input.reduce_sum(axes.as_deref())
+        })
+    }
+
+    #[pyo3(signature = (axis=None))]
+    fn max(slf: &Bound<'_, Self>, axis: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        let axes = extract_optional_reduce_axes(slf.py(), axis)?;
+        dispatch_unary_op(slf.py(), slf.as_any(), |input| {
+            input.reduce_max(axes.as_deref())
+        })
+    }
+
+    #[pyo3(signature = (axis=None))]
+    fn min(slf: &Bound<'_, Self>, axis: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        let axes = extract_optional_reduce_axes(slf.py(), axis)?;
+        dispatch_unary_op(slf.py(), slf.as_any(), |input| {
+            input.reduce_min(axes.as_deref())
+        })
+    }
+
+    #[pyo3(signature = (axis=None))]
+    fn mean(slf: &Bound<'_, Self>, axis: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+        let axes = extract_optional_reduce_axes(slf.py(), axis)?;
+        dispatch_unary_op(slf.py(), slf.as_any(), |input| {
+            trace_array_mean(input, axes.as_deref())
+        })
+    }
+
+    fn square(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        dispatch_unary_op(slf.py(), slf.as_any(), |input| {
+            input.unary_op(fj_core::Primitive::Square)
+        })
     }
 
     #[staticmethod]
@@ -3321,6 +3367,58 @@ fn extract_optional_reduce_axes(
             "reduction axis must be None, an integer, or a sequence of integers",
         )
     })
+}
+
+/// Express mean entirely in ordinary traced primitives so eager execution,
+/// JIT, differentiation and batching share one implementation. Integer and
+/// boolean means use the Python frontend's default F64 floating dtype. Narrow
+/// floating inputs accumulate and divide in F32, then recover their dtype.
+fn trace_array_mean(
+    input: &fj_trace::TracerRef,
+    axes: Option<&[i64]>,
+) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+    let output_dtype = match input.aval().dtype {
+        DType::Bool | DType::I32 | DType::I64 | DType::U32 | DType::U64 => DType::F64,
+        dtype => dtype,
+    };
+    let accumulation_dtype = match output_dtype {
+        DType::BF16 | DType::F16 => DType::F32,
+        dtype => dtype,
+    };
+    let accumulator = if input.aval().dtype == accumulation_dtype {
+        input.clone()
+    } else {
+        input.convert_element_type(accumulation_dtype)?
+    };
+    // The existing reduction validates axes, including negative bounds and
+    // duplicates, before they are used to compute the normalization factor.
+    let total = accumulator.reduce_sum(axes)?;
+    let dims = &input.aval().shape.dims;
+    let count = if let Some(axes) = axes {
+        axes.iter()
+            .map(|&axis| {
+                let axis = if axis < 0 {
+                    dims.len() as i64 + axis
+                } else {
+                    axis
+                };
+                f64::from(dims[axis as usize])
+            })
+            .product::<f64>()
+    } else {
+        dims.iter().map(|&size| f64::from(size)).product::<f64>()
+    };
+    // A zero count intentionally computes 0/0, producing NaN with the correct
+    // result shape. Reducing no axes has count one and preserves each element.
+    let output = total.binary_op_with_literal(
+        fj_core::Primitive::Div,
+        python_float_literal(count, Some(accumulation_dtype)),
+    )?;
+    if accumulation_dtype == output_dtype {
+        Ok(output)
+    } else {
+        output.convert_element_type(output_dtype)
+    }
 }
 
 fn python_float_literal(value: f64, target_dtype: Option<DType>) -> Literal {
@@ -10006,6 +10104,151 @@ mod tests {
                 bad_trace.is_err(),
                 "invalid reshape inside Python callable must raise ValueError"
             );
+        });
+    }
+
+    #[test]
+    fn python_array_reductions_share_loss_with_jit_grad_and_vmap() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+features = fj.Array.vector_f64([1, 0, -1, 0, 0, 1, 0, -1]).reshape((4, 2))
+targets = fj.Array.vector_f64([3, -1, -2, 4])
+parameters = {"w": fj.Array.vector_f64([0, 0]), "b": fj.Array.scalar_f64(0)}
+
+def loss(p):
+    predictions = fj.einsum("ij,j->i", features, p["w"]) + p["b"]
+    return (predictions - targets).square().mean()
+
+assert loss(parameters).item() == 7.5
+assert fj.jit(loss)(parameters).item() == 7.5
+value, gradient = fj.jit(fj.value_and_grad(loss))(parameters)
+assert value.item() == 7.5
+assert gradient["w"].tolist() == [-2, 3]
+assert gradient["b"].item() == -2
+
+matrix = fj.Array.vector_f64([1, 2, 3, 4]).reshape((2, 2))
+row_loss = lambda row: row.square().mean()
+assert fj.jit(fj.vmap(row_loss))(matrix).tolist() == [2.5, 12.5]
+gradient = fj.jit(fj.grad(lambda x: fj.vmap(row_loss)(x).sum()))(matrix)
+assert gradient.ravel().tolist() == [1, 2, 3, 4]
+gradient = fj.jit(fj.grad(lambda x: x.square().mean()))(matrix)
+assert gradient.ravel().tolist() == [0.5, 1, 1.5, 2]
+assert fj.jit(fj.grad(fj.grad(lambda x: x.square().mean())))(3.0).item() == 2
+
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape((2, 3))
+def metrics(x):
+    return (x.sum(axis=0), x.sum(axis=-1), x.max(axis=-1), x.min(axis=0),
+            x.mean(), x.mean(axis=(0, 1)), x.mean(axis=-1), x.mean(axis=()))
+for function in (metrics, fj.jit(metrics)):
+    values = function(matrix)
+    assert values[0].tolist() == [5, 7, 9]
+    assert values[1].tolist() == [6, 15]
+    assert values[2].tolist() == [3, 6]
+    assert values[3].tolist() == [1, 2, 3]
+    assert values[4].item() == values[5].item() == 3.5
+    assert values[6].tolist() == [2, 5]
+    assert values[7].shape == (2, 3)
+    assert values[7].ravel().tolist() == [1, 2, 3, 4, 5, 6]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_array_mean_preserves_dtypes_precision_and_empty_axes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+
+for dtype in ("bfloat16", "float16", "float32", "float64", "complex64", "complex128"):
+    x = fj.Array.vector_f64([2, 4]).astype(dtype)
+    for function in (lambda x: x.mean(), fj.jit(lambda x: x.mean())):
+        result = function(x)
+        assert result.dtype == x.dtype and result.item() == 3
+# The half-precision sum would overflow; widening must precede reduction.
+large = fj.Array.vector_f64([65504, 65504]).astype("float16")
+assert large.mean().item() == 65504
+assert fj.jit(lambda x: x.mean())(large).item() == 65504
+
+for dtype in ("int32", "int64", "uint32", "uint64"):
+    x = fj.Array.vector_i64([1, 2]).astype(dtype)
+    for function in (lambda x: x.mean(), fj.jit(lambda x: x.mean())):
+        result = function(x)
+        assert result.dtype == "F64" and result.item() == 1.5
+booleans = fj.Array.vector_i64([0, 1]).astype("bool")
+assert booleans.mean().dtype == "F64" and booleans.mean().item() == 0.5
+assert fj.jit(lambda x: x.mean())(booleans).item() == 0.5
+complex_values = fj.Array.vector_f64([1, 3]) * (1 + 2j)
+for dtype in ("complex64", "complex128"):
+    x = complex_values.astype(dtype)
+    assert x.mean().item() == 2 + 4j
+    assert fj.jit(lambda x: x.mean())(x).item() == 2 + 4j
+
+empty = fj.Array.vector_f64([]).reshape((2, 0))
+assert empty.sum(axis=1).tolist() == [0, 0]
+for function in (
+    lambda x: (x.mean(), x.mean(axis=1), x.mean(axis=0), x.mean(axis=())),
+    fj.jit(lambda x: (x.mean(), x.mean(axis=1), x.mean(axis=0), x.mean(axis=()))),
+):
+    scalar, rows, columns, unchanged = function(empty)
+    assert math.isnan(scalar.item())
+    assert rows.shape == (2,) and all(math.isnan(v) for v in rows.tolist())
+    assert columns.shape == (0,) and columns.tolist() == []
+    assert unchanged.shape == (2, 0)
+assert fj.jit(fj.grad(lambda x: x.mean()))(empty).shape == (2, 0)
+with fj.debug_nans(True):
+    try:
+        empty.mean()
+    except FloatingPointError:
+        pass
+    else:
+        raise AssertionError("debug_nans must observe empty-mean NaN")
+
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape((2, 3))
+for axis in (2, -3, (0, 0), (0, -2)):
+    for function in (lambda x: x.mean(axis=axis), fj.jit(lambda x: x.mean(axis=axis))):
+        try:
+            function(matrix)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mean accepted invalid reduction axes")
+assert fj.jit(lambda x: x.mean())(matrix).item() == 3.5
+
+deleted = fj.Array.scalar_f64(1)
+deleted.delete()
+for function in (lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(),
+                 lambda x: x.mean(), lambda x: x.square()):
+    try:
+        function(deleted)
+    except RuntimeError as error:
+        assert "deleted" in str(error)
+    else:
+        raise AssertionError("reduction accepted a deleted array")
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
