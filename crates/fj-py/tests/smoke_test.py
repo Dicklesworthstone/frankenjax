@@ -1351,6 +1351,58 @@ def test_local_context_helpers():
     print("✓ config-style local context helpers preserve Python callables")
 
 
+def test_broadcast_matmul():
+    """Matmul pairs batch axes and contracts vectors without changing dot."""
+    def array(data):
+        return fj.Array.vector_f64(data.ravel().tolist()).reshape(data.shape)
+
+    def check(value, expected):
+        assert value.shape == expected.shape
+        np.testing.assert_array_equal(value.as_f64_list(), expected.ravel())
+
+    for left_shape, right_shape in [
+        ((3,), (3,)),
+        ((2, 4, 3), (2, 3, 5)),
+        ((2, 1, 4, 3), (1, 5, 3, 2)),
+        ((2, 3, 4, 3), (3, 3, 2)),
+        ((3,), (2, 3, 4)),
+        ((2, 4, 3), (3,)),
+        ((0, 2, 3), (1, 3, 4)),
+        ((2, 3, 0), (2, 0, 4)),
+    ]:
+        left = np.arange(np.prod(left_shape), dtype=float).reshape(left_shape)
+        right = np.arange(np.prod(right_shape), dtype=float).reshape(right_shape)
+        a, b = array(left), array(right)
+        expected = np.matmul(left, right)
+        check(a @ b, expected)
+        check(fj.linalg.matmul(a, b), expected)
+        (result,) = fj.jit(lambda x, y: x @ y, [a, b])
+        check(result, expected)
+
+    left = np.arange(12, dtype=float).reshape(2, 2, 3)
+    right = np.arange(6, dtype=float).reshape(1, 3, 2)
+    a, b = array(left), array(right)
+    (product,) = fj.jit(lambda y: a @ y, [b])
+    check(product, left @ right)
+    (stacked,) = fj.jit(lambda x, y: x.dot(y), [a, b])
+    check(stacked, np.dot(left, right))
+    (gradient,) = fj.grad(lambda weights: a.matmul(weights).sum(), [b])
+    check(gradient, (left.swapaxes(-2, -1) @ np.ones((2, 2, 2))).sum(0, keepdims=True))
+
+    for invalid in [
+        (fj.Array.scalar_f64(1.0), b),
+        (a, fj.Array.scalar_f64(1.0)),
+        (a, array(np.ones((3, 3, 2)))),
+        (a, array(np.ones((2, 4, 2)))),
+    ]:
+        try:
+            fj.make_jaxpr(lambda x, y: x @ y, list(invalid))
+        except ValueError as exc:
+            assert "matmul" in str(exc)
+        else:
+            raise AssertionError("invalid matmul shapes must fail during tracing")
+
+
 def test_callable_tensor_captures():
     weights = fj.Array.vector_f64([2.0, 3.0, 5.0])
     empty = fj.Array.vector_i64([])
@@ -1645,6 +1697,7 @@ if __name__ == "__main__":
     test_backend_cleanup_helpers()
     test_named_helpers()
     test_local_context_helpers()
+    test_broadcast_matmul()
     test_callable_tensor_captures()
     test_callable_tracer_concretization()
     test_callable_scalar_and_constant_types()

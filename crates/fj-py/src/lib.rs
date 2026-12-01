@@ -1068,7 +1068,14 @@ impl PyTracer {
     fn __matmul__(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
         let rhs_tracer = self.coerce_other(rhs)?;
         self.inner
-            .dot(&rhs_tracer)
+            .matmul(&rhs_tracer)
+            .map(Self::from_tracer)
+            .map_err(trace_error_to_py_err)
+    }
+
+    fn __rmatmul__(&self, lhs: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.coerce_other(lhs)?
+            .matmul(&self.inner)
             .map(Self::from_tracer)
             .map_err(trace_error_to_py_err)
     }
@@ -1287,7 +1294,7 @@ impl PyTracer {
     }
 
     fn dot(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
-        self.__matmul__(rhs)
+        self.binary_primitive(fj_core::Primitive::Dot, rhs)
     }
 
     fn matmul(&self, rhs: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -2095,6 +2102,14 @@ impl PyValue {
     #[classattr]
     fn __array_priority__() -> i32 {
         100
+    }
+
+    fn __matmul__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        py_linalg_matmul(slf.py(), slf.as_any(), rhs)
+    }
+
+    fn matmul(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        py_linalg_matmul(slf.py(), slf.as_any(), rhs)
     }
 
     #[staticmethod]
@@ -7464,7 +7479,7 @@ fn py_linalg_matmul(
     a: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    dispatch_binary_op(py, a, b, fj_trace::TracerRef::dot)
+    dispatch_binary_op(py, a, b, fj_trace::TracerRef::matmul)
 }
 
 #[pyfunction(name = "dot")]

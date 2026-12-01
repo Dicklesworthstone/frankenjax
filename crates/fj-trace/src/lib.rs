@@ -5976,9 +5976,102 @@ impl TracerRef {
         self.binary_op(Primitive::Dot, rhs)
     }
 
-    /// Alias for [`TracerRef::dot`].
+    /// Matrix multiplication with right-aligned, broadcast batch dimensions.
+    /// A vector supplies only the contracting axis on its side.
     pub fn matmul(&self, rhs: &TracerRef) -> Result<TracerRef, TraceError> {
-        self.dot(rhs)
+        let lhs_dims = &self.aval.shape.dims;
+        let rhs_dims = &rhs.aval.shape.dims;
+        let invalid_shape = |reason: &str| TraceError::ShapeInferenceFailed {
+            primitive: Primitive::DotGeneral,
+            detail: format!("matmul {reason}: lhs={lhs_dims:?}, rhs={rhs_dims:?}"),
+        };
+        if lhs_dims.is_empty() || rhs_dims.is_empty() {
+            return Err(invalid_shape("requires operands of rank at least one"));
+        }
+        let lhs_prefix = lhs_dims.len().saturating_sub(2);
+        let rhs_prefix = rhs_dims.len().saturating_sub(2);
+        if lhs_dims[lhs_dims.len() - 1] != rhs_dims[rhs_prefix] {
+            return Err(invalid_shape("contracting dimensions differ"));
+        }
+        if lhs_prefix == 0 && rhs_prefix == 0 {
+            return self.dot(rhs);
+        }
+
+        // Keep broadcast-only axes as free dimensions of the contraction.
+        // This avoids physically repeating a shared matrix for every batch.
+        let batch_rank = lhs_prefix.max(rhs_prefix);
+        let mut lhs_shape = Vec::new();
+        let mut rhs_shape = Vec::new();
+        let mut lhs_batch_axes = Vec::new();
+        let mut rhs_batch_axes = Vec::new();
+        let mut batch_output_axes = Vec::new();
+        let mut lhs_output_axes = Vec::new();
+        let mut rhs_output_axes = Vec::new();
+        for axis in 0..batch_rank {
+            let lhs = axis
+                .checked_sub(batch_rank - lhs_prefix)
+                .map(|i| lhs_dims[i]);
+            let rhs = axis
+                .checked_sub(batch_rank - rhs_prefix)
+                .map(|i| rhs_dims[i]);
+            match (lhs, rhs) {
+                (Some(l), Some(r)) if l == r => {
+                    lhs_batch_axes.push(lhs_shape.len());
+                    rhs_batch_axes.push(rhs_shape.len());
+                    lhs_shape.push(l);
+                    rhs_shape.push(r);
+                    batch_output_axes.push(axis);
+                }
+                (Some(l), None | Some(1)) => {
+                    lhs_shape.push(l);
+                    lhs_output_axes.push(axis);
+                }
+                (None | Some(1), Some(r)) => {
+                    rhs_shape.push(r);
+                    rhs_output_axes.push(axis);
+                }
+                _ => return Err(invalid_shape("batch dimensions do not broadcast")),
+            }
+        }
+        let rhs_contract = rhs_shape.len();
+        lhs_shape.extend_from_slice(&lhs_dims[lhs_prefix..]);
+        rhs_shape.extend_from_slice(&rhs_dims[rhs_prefix..]);
+        if lhs_dims.len() > 1 {
+            lhs_output_axes.push(batch_rank);
+        }
+        if rhs_dims.len() > 1 {
+            rhs_output_axes.push(batch_rank + usize::from(lhs_dims.len() > 1));
+        }
+        let lhs = if lhs_shape.len() == lhs_dims.len() {
+            self.clone()
+        } else {
+            self.reshape(&lhs_shape)?
+        };
+        let rhs = if rhs_shape.len() == rhs_dims.len() {
+            rhs.clone()
+        } else {
+            rhs.reshape(&rhs_shape)?
+        };
+        let result = lhs.dot_general(
+            &rhs,
+            &[lhs_shape.len() - 1],
+            &[rhs_contract],
+            &lhs_batch_axes,
+            &rhs_batch_axes,
+        )?;
+
+        // dot_general emits paired axes first, then the left and right free
+        // axes. Restore matmul's batch, row, column ordering when necessary.
+        batch_output_axes.extend(lhs_output_axes);
+        batch_output_axes.extend(rhs_output_axes);
+        if batch_output_axes.is_sorted() {
+            return Ok(result);
+        }
+        let mut permutation = vec![0; batch_output_axes.len()];
+        for (source, destination) in batch_output_axes.into_iter().enumerate() {
+            permutation[destination] = source;
+        }
+        result.transpose(Some(&permutation))
     }
 
     /// General tensor contraction (`Primitive::DotGeneral`).
@@ -14106,6 +14199,50 @@ mod tests {
         assert_eq!(
             outputs[2].as_tensor().expect("onehot tensor").shape,
             Shape { dims: vec![3, 4] }
+        );
+    }
+
+    #[test]
+    fn matmul_broadcasts_batch_axes_and_preserves_output_order() {
+        let lhs = Value::Tensor(
+            fj_core::TensorValue::new(
+                DType::F64,
+                Shape {
+                    dims: vec![2, 1, 2, 2],
+                },
+                (1..=8)
+                    .map(|n| fj_core::Literal::from_f64(f64::from(n)))
+                    .collect(),
+            )
+            .expect("lhs tensor"),
+        );
+        let rhs = Value::Tensor(
+            fj_core::TensorValue::new(
+                DType::F64,
+                Shape {
+                    dims: vec![1, 3, 2, 1],
+                },
+                (1..=6)
+                    .map(|n| fj_core::Literal::from_f64(f64::from(n)))
+                    .collect(),
+            )
+            .expect("rhs tensor"),
+        );
+        let traced = crate::make_jaxpr_fallible(
+            |inputs| {
+                let result = inputs[0].matmul(&inputs[1])?;
+                assert_eq!(result.aval().shape.dims, [2, 3, 2, 1]);
+                Ok(vec![result])
+            },
+            vec![ShapedArray::from_value(&lhs), ShapedArray::from_value(&rhs)],
+        )
+        .expect("trace batched matmul");
+        let outputs = fj_interpreters::eval_jaxpr(&traced.jaxpr, &[lhs, rhs]).expect("eval");
+        let output = outputs[0].as_tensor().expect("tensor result");
+        assert_eq!(output.shape.dims, [2, 3, 2, 1]);
+        assert_eq!(
+            output.to_f64_vec().expect("f64 values"),
+            [5., 11., 11., 25., 17., 39., 17., 23., 39., 53., 61., 83.]
         );
     }
 
