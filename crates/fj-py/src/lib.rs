@@ -47,6 +47,20 @@ struct PythonCallArgs {
     leaf_ranges: Vec<std::ops::Range<usize>>,
 }
 
+enum PythonGradientInput {
+    Value(Value),
+    Tracer(fj_trace::TracerRef),
+}
+
+impl PythonGradientInput {
+    fn aval(&self) -> fj_trace::ShapedArray {
+        match self {
+            Self::Value(value) => fj_trace::ShapedArray::from_value(value),
+            Self::Tracer(tracer) => tracer.aval().clone(),
+        }
+    }
+}
+
 #[pyclass]
 #[derive(Clone)]
 struct PyValue {
@@ -5156,6 +5170,23 @@ fn flatten_python_tree(
     Ok(tree)
 }
 
+fn python_argument_value(leaf: &Bound<'_, PyAny>) -> PyResult<PyValue> {
+    if let Ok(value) = leaf.extract::<PyRef<'_, PyValue>>() {
+        value.ensure_not_deleted()?;
+        Ok(value.clone())
+    } else if leaf.is_instance_of::<PyBool>()
+        || leaf.is_instance_of::<PyInt>()
+        || leaf.is_instance_of::<PyFloat>()
+        || leaf.is_instance_of::<PyComplex>()
+    {
+        Ok(PyValue::from_value(py_constant_value(leaf, None)?))
+    } else {
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "Python argument tree leaves must be FrankenJAX arrays (PyValue) or Python bool/int/float/complex scalars; supported containers are dict, list, tuple, and None",
+        ))
+    }
+}
+
 impl PythonCallArgs {
     fn from_python(args: &Bound<'_, PyAny>) -> PyResult<Self> {
         let positional: Vec<_> = if let Ok(list) = args.downcast::<PyList>() {
@@ -5173,21 +5204,7 @@ impl PythonCallArgs {
         for arg in positional {
             let start = leaves.len();
             trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
-                let value = if let Ok(value) = leaf.extract::<PyRef<'_, PyValue>>() {
-                    value.ensure_not_deleted()?;
-                    value.clone()
-                } else if leaf.is_instance_of::<PyBool>()
-                    || leaf.is_instance_of::<PyInt>()
-                    || leaf.is_instance_of::<PyFloat>()
-                    || leaf.is_instance_of::<PyComplex>()
-                {
-                    PyValue::from_value(py_constant_value(leaf, None)?)
-                } else {
-                    return Err(pyo3::exceptions::PyTypeError::new_err(
-                        "Python argument tree leaves must be FrankenJAX arrays (PyValue) or Python bool/int/float/complex scalars; supported containers are dict, list, tuple, and None",
-                    ));
-                };
-                leaves.push(value);
+                leaves.push(python_argument_value(leaf)?);
                 Ok(())
             })?);
             leaf_ranges.push(start..leaves.len());
@@ -5332,6 +5349,34 @@ fn resolve_target_with_avals(
     })
 }
 
+fn call_python_with_tracers<'py>(
+    py: Python<'py>,
+    target: &Bound<'py, PyAny>,
+    tracers: &[fj_trace::TracerRef],
+    input_trees: Option<&[PythonTree]>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let leaves = tracers
+        .iter()
+        .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer.clone())).map(Py::into_any))
+        .collect::<PyResult<Vec<_>>>()?;
+    let args = if let Some(trees) = input_trees {
+        let mut leaves = leaves.into_iter();
+        let args = trees
+            .iter()
+            .map(|tree| tree.rebuild(py, &mut leaves))
+            .collect::<PyResult<Vec<_>>>()?;
+        if leaves.next().is_some() {
+            return Err(value_error(
+                "tracer count does not match the input Python trees",
+            ));
+        }
+        args
+    } else {
+        leaves
+    };
+    target.call1(PyTuple::new(py, args)?)
+}
+
 fn resolve_target_outputs(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
@@ -5362,27 +5407,7 @@ fn resolve_target_outputs(
         let trace_result = fj_trace::make_jaxpr_fallible(
             |tracers| {
                 let run: PyResult<Vec<fj_trace::TracerRef>> = (|| {
-                    let mut py_tracers = Vec::with_capacity(tracers.len());
-                    for tr in tracers {
-                        py_tracers.push(Py::new(py, PyTracer::from_tracer(tr.clone()))?.into_any());
-                    }
-                    let py_tracers = if let Some(trees) = input_trees {
-                        let mut leaves = py_tracers.into_iter();
-                        let args = trees
-                            .iter()
-                            .map(|tree| tree.rebuild(py, &mut leaves))
-                            .collect::<PyResult<Vec<_>>>()?;
-                        if leaves.next().is_some() {
-                            return Err(value_error(
-                                "tracer count does not match the input Python trees",
-                            ));
-                        }
-                        args
-                    } else {
-                        py_tracers
-                    };
-                    let call_args = PyTuple::new(py, py_tracers)?;
-                    let ret = target.call1(call_args)?;
+                    let ret = call_python_with_tracers(py, target, tracers, input_trees)?;
                     output_tracers(&ret)
                 })();
                 match run {
@@ -6482,6 +6507,239 @@ fn normalize_tree_argnums(
         normalized.push(index);
     }
     Ok(normalized)
+}
+
+fn trace_python_gradient(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    input_trees: &[PythonTree],
+    input_avals: Vec<fj_trace::ShapedArray>,
+) -> PyResult<(Jaxpr, PythonTree, Vec<fj_trace::TracerRef>)> {
+    let mut output_tree = None;
+    let mut captured_py_err = None;
+    let traced = fj_trace::trace_with_captures(
+        |tracers| {
+            let result = (|| {
+                let ret = call_python_with_tracers(py, target, tracers, Some(input_trees))?;
+                let mut outputs = Vec::new();
+                output_tree = Some(flatten_python_tree(&ret, &mut Vec::new(), &mut |leaf| {
+                    outputs.push(py_output_to_tracer(leaf)?);
+                    Ok(())
+                })?);
+                Ok(outputs)
+            })();
+            result.map_err(|error| {
+                captured_py_err = Some(error);
+                fj_trace::TraceError::CompositionViolation
+            })
+        },
+        input_avals,
+    );
+    let (closed, captures) =
+        traced.map_err(|error| captured_py_err.unwrap_or_else(|| trace_error_to_py_err(error)))?;
+    let output_tree = output_tree.ok_or_else(|| value_error("missing gradient output tree"))?;
+    Ok((closed.into_executable_jaxpr(), output_tree, captures))
+}
+
+/// Trace and differentiate a callable before either evaluating its derivative
+/// or embedding it in the active transform. Captured outer tracers remain
+/// explicit graph inputs, so subsequent differentiation sees their dependence.
+#[pyfunction(signature = (target, positional, keywords, argnums, has_aux, include_value))]
+fn _grad_callable(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    positional: &Bound<'_, PyTuple>,
+    keywords: &Bound<'_, PyDict>,
+    argnums: Option<PyArgnums>,
+    has_aux: bool,
+    include_value: bool,
+) -> PyResult<Py<PyAny>> {
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let multiple = matches!(&argnums, Some(PyArgnums::Many(_)));
+    let selected = normalize_tree_argnums(argnums, positional.len(), false)?;
+    let mut inputs = Vec::new();
+    let mut trees = Vec::new();
+    let mut leaf_ranges = Vec::new();
+    // The Python adapter receives positional arguments followed by one keyword
+    // dictionary. Keyword leaves participate in tracing without changing argnums.
+    for arg in positional
+        .iter()
+        .chain(std::iter::once(keywords.as_any().clone()))
+    {
+        let start = inputs.len();
+        trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
+            let input = if let Ok(tracer) = leaf.extract::<PyRef<'_, PyTracer>>() {
+                PythonGradientInput::Tracer(tracer.inner.clone())
+            } else {
+                PythonGradientInput::Value(python_argument_value(leaf)?.inner)
+            };
+            inputs.push(input);
+            Ok(())
+        })?);
+        leaf_ranges.push(start..inputs.len());
+    }
+    let leaf_argnums = selected
+        .iter()
+        .flat_map(|&index| leaf_ranges[index].clone())
+        .collect::<Vec<_>>();
+    let mut avals = inputs
+        .iter()
+        .map(PythonGradientInput::aval)
+        .collect::<Vec<_>>();
+    for &index in &leaf_argnums {
+        if !matches!(
+            avals[index].dtype,
+            DType::BF16
+                | DType::F16
+                | DType::F32
+                | DType::F64
+                | DType::Complex64
+                | DType::Complex128
+        ) {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "grad requires floating-point or complex inputs for selected arguments",
+            ));
+        }
+    }
+    let (jaxpr, output_tree, captures) = trace_python_gradient(py, target, &trees, avals.clone())?;
+    match (&output_tree, has_aux) {
+        (PythonTree::Leaf, false) => {}
+        (PythonTree::List(children) | PythonTree::Tuple(children), true)
+            if children.len() == 2 && matches!(&children[0], PythonTree::Leaf) => {}
+        (_, true) => {
+            return Err(value_error(
+                "has_aux=True requires (scalar objective, auxiliary data)",
+            ));
+        }
+        (_, false) => {
+            return Err(value_error(
+                "grad requires a scalar objective; use has_aux=True for auxiliary outputs",
+            ));
+        }
+    }
+    avals.extend(captures.iter().map(|tracer| tracer.aval().clone()));
+    let var_avals =
+        fj_trace::infer_jaxpr_var_avals(&jaxpr, &avals).map_err(trace_error_to_py_err)?;
+    let objective = jaxpr
+        .outvars
+        .first()
+        .and_then(|var| var_avals.get(var))
+        .ok_or_else(|| value_error("missing scalar objective output"))?;
+    if objective.shape.rank() != 0 {
+        return Err(value_error("grad requires scalar output"));
+    }
+    if !matches!(
+        objective.dtype,
+        DType::BF16 | DType::F16 | DType::F32 | DType::F64
+    ) {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "grad requires a real floating-point scalar output",
+        ));
+    }
+    let include_primals = include_value || has_aux || leaf_argnums.is_empty();
+    let primal_count = if include_primals {
+        jaxpr.outvars.len()
+    } else {
+        0
+    };
+    let program = if leaf_argnums.is_empty() {
+        jaxpr
+    } else {
+        let input_avals = avals
+            .iter()
+            .map(|aval| fj_core::AbstractValue {
+                dtype: aval.dtype,
+                shape: aval.shape.clone(),
+            })
+            .collect::<Vec<_>>();
+        if include_primals {
+            fj_api::build_value_and_grad_jaxpr_with_avals(&jaxpr, &leaf_argnums, &input_avals)
+        } else {
+            fj_api::build_grad_jaxpr_with_avals(&jaxpr, &leaf_argnums, &input_avals)
+        }
+        .map_err(runtime_error)?
+    };
+    let outputs = if staged {
+        let mut operands = inputs
+            .into_iter()
+            .map(|input| match input {
+                PythonGradientInput::Value(value) => fj_trace::TracerRef::constant(value),
+                PythonGradientInput::Tracer(tracer) => Ok(tracer),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        operands.extend(captures);
+        fj_trace::inline_jaxpr(&program, &operands)
+            .map_err(trace_error_to_py_err)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        let values = inputs
+            .into_iter()
+            .map(|input| match input {
+                PythonGradientInput::Value(value) => Ok(value),
+                PythonGradientInput::Tracer(_) => Err(runtime_error(
+                    "a gradient argument escaped its originating trace",
+                )),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let outputs = execute_jaxpr_with_scopes(program, values)?;
+        python_value_leaves(py, py_values_from_rust(outputs))?
+    };
+    let mut outputs = outputs.into_iter();
+    let mut primals = outputs
+        .by_ref()
+        .take(primal_count)
+        .collect::<Vec<_>>()
+        .into_iter();
+    let gradients = selected
+        .iter()
+        .map(|&index| trees[index].rebuild(py, &mut outputs))
+        .collect::<PyResult<Vec<_>>>()?;
+    if outputs.next().is_some() {
+        return Err(value_error("unexpected gradient output leaves"));
+    }
+    let gradient = if multiple {
+        PyTuple::new(py, gradients)?.into_any().unbind()
+    } else {
+        gradients
+            .into_iter()
+            .next()
+            .ok_or_else(|| value_error("missing selected gradient tree"))?
+    };
+    if has_aux {
+        let value = primals
+            .next()
+            .ok_or_else(|| value_error("missing objective output"))?;
+        let (PythonTree::List(children) | PythonTree::Tuple(children)) = &output_tree else {
+            return Err(value_error("missing auxiliary output tree"));
+        };
+        let auxiliary = children[1].rebuild(py, &mut primals)?;
+        if include_value {
+            Ok(((value, auxiliary), gradient)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
+        } else {
+            Ok((gradient, auxiliary).into_pyobject(py)?.into_any().unbind())
+        }
+    } else if include_value {
+        let value = output_tree.rebuild(py, &mut primals)?;
+        Ok((value, gradient).into_pyobject(py)?.into_any().unbind())
+    } else {
+        Ok(gradient)
+    }
 }
 
 fn validate_gradient_output_tree(jaxpr: &PyJaxpr, has_aux: bool) -> PyResult<()> {
@@ -7881,6 +8139,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_submodules(m)?;
     m.add_function(wrap_pyfunction!(_jit_inline, m)?)?;
     m.add_function(wrap_pyfunction!(_jit_cached, m)?)?;
+    m.add_function(wrap_pyfunction!(_grad_callable, m)?)?;
     m.py().run(
         pyo3::ffi::c_str!(include_str!("jit.py")),
         Some(&m.dict()),
@@ -9326,6 +9585,221 @@ with fj.debug_nans(True):
     assert empty(nan) == {"aux": (None, [])}
     assert empty(nan) == {"aux": (None, [])}
     assert fj.jit(empty_result, [nan]) == {"aux": (None, [])}
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_grad_composes_with_jit_and_higher_derivatives() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+calls = []
+def loss(x):
+    calls.append(1)
+    return x*x*x*x + 3.0*x*x
+
+derivative = fj.jit(fj.grad(loss))
+assert derivative(2.0).item() == 44.0
+with fj.no_tracing(True):
+    assert derivative(3.0).item() == 126.0
+assert len(calls) == 1
+second = fj.jit(fj.grad(fj.grad(loss)))
+assert second(2.0).item() == 54.0
+assert second(3.0).item() == 114.0
+assert fj.grad(derivative)(2.0).item() == 54.0
+assert fj.grad(fj.grad(fj.grad(loss)))(2.0).item() == 48.0
+
+value, gradient = fj.value_and_grad(loss)(2.0)
+assert (value.item(), gradient.item()) == (28.0, 44.0)
+value, gradient = fj.jit(fj.value_and_grad(loss))(3.0)
+assert (value.item(), gradient.item()) == (108.0, 126.0)
+assert fj.grad(lambda x: fj.value_and_grad(loss)(x)[1])(2.0).item() == 54.0
+
+def captured_product(x):
+    return fj.grad(lambda y: x*y)(x)
+
+compiled_capture = fj.jit(captured_product)
+assert compiled_capture(3.0).item() == 3.0
+assert compiled_capture(7.0).item() == 7.0
+assert fj.grad(captured_product)(3.0).item() == 1.0
+assert fj.jit(fj.grad(captured_product))(7.0).item() == 1.0
+assert fj.grad(lambda x: fj.grad(lambda y: (x*y).square())(x))(3.0).item() == 54.0
+
+# A call with concrete explicit inputs must still bind its outer captures.
+assert fj.jit(lambda x: fj.grad(lambda y: x*y)(2.0))(5.0).item() == 5.0
+assert fj.grad(lambda x: fj.grad(lambda y: x*y)(2.0))(5.0).item() == 1.0
+
+weights = fj.Array.vector_f64([2.0, 4.0])
+weighted = fj.grad(lambda x: (weights*x).square().sum())
+point = fj.Array.vector_f64([3.0, 5.0])
+assert weighted(point).tolist() == [24.0, 160.0]
+assert fj.jit(weighted)(point).tolist() == [24.0, 160.0]
+assert fj.jit(fj.grad(lambda x: weighted(x).sum()))(point).tolist() == [8.0, 32.0]
+
+@fj.grad
+def decorated(x):
+    return x*x
+assert decorated.__name__ == "decorated" and decorated(4.0).item() == 8.0
+assert fj.grad(loss, [fj.Array.scalar_f64(2.0)])[0].item() == 44.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_grad_preserves_parameter_and_auxiliary_trees() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def objective(params, target, /, *, scale=1.0):
+    residual = params["w"]*scale + params["b"][0] - target
+    return residual.square().sum(), {"prediction": residual, "empty": (None, [])}
+
+params = {"w": fj.Array.vector_f64([1.0, 2.0]), "b": (0.5, None)}
+target = fj.Array.vector_f64([0.0, 1.0])
+gradient_fn = fj.jit(fj.grad(objective, has_aux=True))
+gradient, aux = gradient_fn(params, target, scale=2.0)
+assert gradient["w"].tolist() == [10.0, 14.0]
+assert gradient["b"][0].item() == 12.0 and gradient["b"][1] is None
+assert aux["prediction"].tolist() == [2.5, 3.5] and aux["empty"] == (None, [])
+gradient, aux = gradient_fn(params, target, scale=3.0)
+assert gradient["w"].tolist() == [21.0, 33.0]
+assert gradient["b"][0].item() == 18.0
+
+combined = fj.jit(fj.value_and_grad(objective, argnums=(-1, 0), has_aux=True))
+(value, aux), gradients = combined(params, target, scale=2.0)
+assert value.item() == 18.5 and isinstance(gradients, tuple)
+target_gradient, parameter_gradient = gradients
+assert target_gradient.tolist() == [-5.0, -7.0]
+assert parameter_gradient["w"].tolist() == [10.0, 14.0]
+assert parameter_gradient["b"][0].item() == 12.0
+
+# Auxiliary results remain differentiable when a surrounding function uses them.
+def auxiliary_loss(x):
+    _, aux = fj.grad(lambda y: (y*y, {"cube": y*y*y}), has_aux=True)(x)
+    return aux["cube"]
+assert fj.jit(fj.grad(auxiliary_loss))(2.0).item() == 12.0
+
+# Keyword operands and closed-over scalar tracers both contribute to outer AD.
+def scaled(x):
+    return fj.grad(lambda y, *, scale: y*y*scale)(x, scale=x)
+assert fj.jit(fj.grad(scaled))(3.0).item() == 12.0
+
+empty = {"empty": [], "none": None}
+assert fj.jit(fj.grad(lambda params, x: x*x))(empty, 3.0) == empty
+assert fj.grad(lambda x: x*x, argnums=())(3.0) == ()
+(value, aux), gradients = fj.jit(fj.value_and_grad(
+    lambda params: (5.0, {"empty": []}), has_aux=True
+))(empty)
+assert value.item() == 5.0 and aux == {"empty": []} and gradients == empty
+
+for dtype in ("float32", "float64"):
+    vector = fj.Array.vector_f64([1.0, 2.0, 3.0]).astype(dtype)
+    gradient = fj.jit(fj.grad(lambda x: x.square().sum()))(vector)
+    assert gradient.dtype == vector.dtype and gradient.tolist() == [2.0, 4.0, 6.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_grad_rejects_invalid_outputs_and_restores_tracing() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+for transform in (fj.grad, fj.value_and_grad):
+    for invalid in (lambda x: x, lambda x: (x.sum(), x.sum())):
+        try:
+            transform(invalid)(fj.Array.vector_f64([1.0, 2.0]))
+        except (ValueError, RuntimeError) as exc:
+            assert "scalar" in str(exc)
+        else:
+            raise AssertionError("a gradient requires one scalar objective")
+    try:
+        transform(lambda x: x*x, has_aux=True)(2.0)
+    except ValueError as exc:
+        assert "has_aux" in str(exc)
+    else:
+        raise AssertionError("has_aux requires an objective/auxiliary pair")
+    for value in (True, 2, fj.Array.vector_f64([1.0]).astype("int64")):
+        try:
+            fj.jit(transform(lambda x: x*x))(value)
+        except TypeError as exc:
+            assert "selected arguments" in str(exc)
+        else:
+            raise AssertionError("selected gradient inputs must have inexact dtype")
+    for invalid in (lambda x: 3, lambda x: True, lambda x: 1.0 + 2.0j):
+        try:
+            fj.jit(transform(invalid))(2.0)
+        except TypeError as exc:
+            assert "real floating-point scalar output" in str(exc)
+        else:
+            raise AssertionError("grad requires a real floating-point objective")
+
+# Integer operands are supported when differentiation selects other arguments.
+assert fj.grad(lambda x, scale: x*scale)(2.0, 3).item() == 3.0
+assert fj.grad(lambda x: 2.0)(1.0 + 2.0j).item() == 0.0j
+
+for indices in (1, -2, (0, 0)):
+    try:
+        fj.grad(lambda x: x*x, argnums=indices)(2.0)
+    except ValueError as exc:
+        assert "argnums" in str(exc)
+    else:
+        raise AssertionError("invalid argnums must be rejected")
+
+def failure(x):
+    raise ValueError("objective failed")
+
+@fj.jit
+def recover(x):
+    try:
+        fj.grad(failure)(x)
+    except ValueError as exc:
+        assert str(exc) == "objective failed"
+    return fj.grad(lambda y: x*y)(x) + x
+
+assert recover(2.0).item() == 4.0
+assert fj.grad(recover)(3.0).item() == 2.0
+with fj.no_execution(True):
+    try:
+        fj.grad(lambda x: x*x)(2.0)
+    except RuntimeError as exc:
+        assert "execution is disabled" in str(exc)
+    else:
+        raise AssertionError("no_execution must reject eager gradients")
 "#
                 ),
                 Some(&globals),

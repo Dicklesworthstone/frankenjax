@@ -1,4 +1,4 @@
-"""Python call semantics for the native JIT. Embedded in the extension module."""
+"""Python call semantics for native transforms. Embedded in the extension module."""
 
 from collections import OrderedDict as _OrderedDict
 from functools import wraps as _wraps
@@ -8,6 +8,8 @@ from weakref import WeakSet as _WeakSet
 _jit_missing = object()
 _jit_immediate = jit
 _jit_cache_clearers = _WeakSet()
+_grad_immediate = grad
+_value_and_grad_immediate = value_and_grad
 
 
 def jit(target, args=_jit_missing):
@@ -41,6 +43,53 @@ def jit(target, args=_jit_missing):
     compiled.clear_cache = clear_cache
     _jit_cache_clearers.add(clear_cache)
     return compiled
+
+
+def _gradient_transform(target, argnums, has_aux, include_value):
+    if not callable(target):
+        raise TypeError("a gradient transform requires a callable")
+    if isinstance(argnums, (list, tuple)):
+        argnums = tuple(argnums)
+
+    def trace(*packed):
+        return target(*packed[:-1], **packed[-1])
+
+    @_wraps(target)
+    def differentiated(*positional, **keywords):
+        return _grad_callable(
+            trace, positional, keywords, argnums, has_aux, include_value
+        )
+
+    return differentiated
+
+
+def grad(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Differentiate a scalar-valued callable, or execute grad(target, args).
+
+    The callable form selects positional argument zero by default. An integer
+    argnums returns that argument's gradient tree; a sequence returns a tuple
+    of gradient trees in the requested order. Keyword arguments are passed to
+    target and may contain arrays. Selected inputs must be floating-point or
+    complex, and the objective must be a real floating-point scalar.
+    With has_aux=True, target returns (loss, aux) and the gradient callable
+    returns (gradient, aux).
+    """
+    if args is not _jit_missing:
+        return _grad_immediate(target, args, argnums=argnums, has_aux=has_aux)
+    return _gradient_transform(target, argnums, has_aux, False)
+
+
+def value_and_grad(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Return a callable computing (value, gradient), or execute immediately.
+
+    The callable form has the same argument selection and tree semantics as
+    grad(target). With has_aux=True it returns ((loss, aux), gradient).
+    """
+    if args is not _jit_missing:
+        return _value_and_grad_immediate(
+            target, args, argnums=argnums, has_aux=has_aux
+        )
+    return _gradient_transform(target, argnums, has_aux, True)
 
 
 def _with_jit_cache_reset(reset):
