@@ -487,6 +487,26 @@ struct TraceFrame {
     effects: Vec<String>,
 }
 
+fn collect_jaxpr_effects(jaxpr: &Jaxpr, effects: &mut Vec<String>) {
+    for effect in jaxpr.effects.iter().chain(
+        jaxpr
+            .equations
+            .iter()
+            .flat_map(|equation| &equation.effects),
+    ) {
+        if !effects.contains(effect) {
+            effects.push(effect.clone());
+        }
+    }
+    for sub_jaxpr in jaxpr
+        .equations
+        .iter()
+        .flat_map(|equation| &equation.sub_jaxprs)
+    {
+        collect_jaxpr_effects(sub_jaxpr, effects);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NestedTraceFrameSummary {
     pub transform: Transform,
@@ -738,19 +758,28 @@ impl SimpleTraceContext {
             params.insert("num_branches".to_owned(), sub_jaxprs.len().to_string());
         }
 
+        let mut effects = Vec::new();
+        for sub_jaxpr in &sub_jaxprs {
+            collect_jaxpr_effects(sub_jaxpr, &mut effects);
+        }
         let output_ids = output_avals
             .into_iter()
             .map(|aval| self.allocate_tracer(aval))
             .collect::<Vec<_>>();
 
         let frame = self.active_frame_mut()?;
+        for effect in &effects {
+            if !frame.effects.contains(effect) {
+                frame.effects.push(effect.clone());
+            }
+        }
         frame.equations.push(TraceEquation {
             primitive,
             inputs: input_ids.iter().copied().collect(),
             outputs: output_ids.iter().copied().collect(),
             params,
             sub_jaxprs,
-            effects: Vec::new(),
+            effects,
         });
         frame.last_output_ids = Some(output_ids.clone());
 
@@ -7295,12 +7324,6 @@ where
     let (false_jaxpr, false_captures, false_out_avals) =
         trace_branch_with_captures(&predicate.ctx, false_fn, operand_avals)?;
 
-    if true_out_avals.is_empty() {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive: Primitive::Cond,
-            detail: "cond branches must return at least 1 output".to_owned(),
-        });
-    }
     if true_out_avals != false_out_avals {
         return Err(TraceError::ShapeInferenceFailed {
             primitive: Primitive::Cond,
@@ -7388,12 +7411,6 @@ where
     for (branch_idx, branch_fn) in branches.into_iter().enumerate() {
         let (jaxpr, captures, out_avals) =
             trace_branch_with_captures(&index.ctx, branch_fn, operand_avals.clone())?;
-        if out_avals.is_empty() {
-            return Err(TraceError::ShapeInferenceFailed {
-                primitive: Primitive::Switch,
-                detail: format!("switch branch {branch_idx} returned 0 outputs"),
-            });
-        }
         if let Some(ref exp_avals) = expected_out_avals {
             if &out_avals != exp_avals {
                 return Err(TraceError::ShapeInferenceFailed {
@@ -8424,6 +8441,119 @@ mod tests {
         )
         .unwrap();
         assert!(graph.jaxpr.equations.is_empty());
+    }
+
+    #[test]
+    fn empty_conditional_results_preserve_branch_execution_and_effects() {
+        // The selected branch invokes a callback even though the callable has
+        // no result leaves. An absent FFI registry makes its execution observable.
+        let callback = Jaxpr::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![Equation {
+                primitive: Primitive::CustomCall,
+                inputs: smallvec::smallvec![],
+                outputs: smallvec::smallvec![VarId(1)],
+                params: BTreeMap::from([
+                    ("target".into(), "trace_empty_branch_callback".into()),
+                    ("out_dtype".into(), "f64".into()),
+                    ("out_shape".into(), String::new()),
+                ]),
+                effects: vec!["callback".into()],
+                sub_jaxprs: vec![],
+            }],
+        );
+        for use_switch in [false, true] {
+            let selector = ShapedArray {
+                dtype: if use_switch { DType::I64 } else { DType::Bool },
+                shape: Shape::scalar(),
+            };
+            let closed = super::make_jaxpr_fallible(
+                |inputs| {
+                    if use_switch {
+                        type Branch<'a> = Box<
+                            dyn FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError> + 'a,
+                        >;
+                        let branches: [Branch<'_>; 2] = [
+                            Box::new(|_| super::inline_jaxpr(&callback, &[])),
+                            Box::new(|_| Ok(vec![])),
+                        ];
+                        super::trace_switch(&inputs[0], &[], branches)
+                    } else {
+                        super::trace_cond(
+                            &inputs[0],
+                            &[],
+                            |_| super::inline_jaxpr(&callback, &[]),
+                            |_| Ok(vec![]),
+                        )
+                    }
+                },
+                vec![selector.clone()],
+            )
+            .unwrap();
+            closed.jaxpr.validate_well_formed().unwrap();
+            assert!(closed.jaxpr.outvars.is_empty());
+            assert!(closed.jaxpr.equations[0].outputs.is_empty());
+            assert_eq!(closed.jaxpr.effects, ["callback"]);
+            assert_eq!(closed.jaxpr.equations[0].effects, ["callback"]);
+            super::infer_jaxpr_var_avals(&closed.jaxpr, &[selector]).unwrap();
+            let empty_branch = if use_switch {
+                Value::scalar_i64(1)
+            } else {
+                Value::Scalar(Literal::Bool(false))
+            };
+            assert!(
+                fj_interpreters::eval_jaxpr(&closed.jaxpr, &[empty_branch])
+                    .unwrap()
+                    .is_empty()
+            );
+            let effect_branch = if use_switch {
+                Value::scalar_i64(0)
+            } else {
+                Value::Scalar(Literal::Bool(true))
+            };
+            let error = fj_interpreters::eval_jaxpr(&closed.jaxpr, &[effect_branch]).unwrap_err();
+            assert!(error.to_string().contains("custom_call"));
+        }
+    }
+
+    #[test]
+    fn empty_conditional_results_still_require_matching_branch_arity() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        for use_switch in [false, true] {
+            let result = super::make_jaxpr_fallible(
+                |inputs| {
+                    if use_switch {
+                        type Branch = fn(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>;
+                        let branches: [Branch; 2] =
+                            [|_| Ok(vec![]), |args| Ok(vec![args[0].clone()])];
+                        super::trace_switch(&inputs[0], &[&inputs[1]], branches)
+                    } else {
+                        super::trace_cond(
+                            &inputs[0],
+                            &[&inputs[1]],
+                            |_| Ok(vec![]),
+                            |args| Ok(vec![args[0].clone()]),
+                        )
+                    }
+                },
+                vec![
+                    ShapedArray {
+                        dtype: if use_switch { DType::I64 } else { DType::Bool },
+                        shape: Shape::scalar(),
+                    },
+                    scalar.clone(),
+                ],
+            );
+            assert!(matches!(
+                result,
+                Err(TraceError::ShapeInferenceFailed { .. })
+            ));
+        }
     }
 
     #[test]

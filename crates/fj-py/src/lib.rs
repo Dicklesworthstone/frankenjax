@@ -47,16 +47,38 @@ struct PythonCallArgs {
     leaf_ranges: Vec<std::ops::Range<usize>>,
 }
 
-enum PythonGradientInput {
+enum PythonTraceInput {
     Value(Value),
     Tracer(fj_trace::TracerRef),
 }
 
-impl PythonGradientInput {
+impl PythonTraceInput {
+    fn from_python(leaf: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(tracer) = leaf.extract::<PyRef<'_, PyTracer>>() {
+            Ok(Self::Tracer(tracer.inner.clone()))
+        } else {
+            Ok(Self::Value(python_argument_value(leaf)?.inner))
+        }
+    }
+
     fn aval(&self) -> fj_trace::ShapedArray {
         match self {
             Self::Value(value) => fj_trace::ShapedArray::from_value(value),
             Self::Tracer(tracer) => tracer.aval().clone(),
+        }
+    }
+
+    fn into_tracer(self) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+        match self {
+            Self::Value(value) => fj_trace::TracerRef::constant(value),
+            Self::Tracer(tracer) => Ok(tracer),
+        }
+    }
+
+    fn into_value(self) -> PyResult<Value> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Tracer(_) => Err(runtime_error("an argument escaped its originating trace")),
         }
     }
 }
@@ -6578,12 +6600,7 @@ fn _grad_callable(
     {
         let start = inputs.len();
         trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
-            let input = if let Ok(tracer) = leaf.extract::<PyRef<'_, PyTracer>>() {
-                PythonGradientInput::Tracer(tracer.inner.clone())
-            } else {
-                PythonGradientInput::Value(python_argument_value(leaf)?.inner)
-            };
-            inputs.push(input);
+            inputs.push(PythonTraceInput::from_python(leaf)?);
             Ok(())
         })?);
         leaf_ranges.push(start..inputs.len());
@@ -6594,7 +6611,7 @@ fn _grad_callable(
         .collect::<Vec<_>>();
     let mut avals = inputs
         .iter()
-        .map(PythonGradientInput::aval)
+        .map(PythonTraceInput::aval)
         .collect::<Vec<_>>();
     for &index in &leaf_argnums {
         if !matches!(
@@ -6672,10 +6689,7 @@ fn _grad_callable(
     let outputs = if staged {
         let mut operands = inputs
             .into_iter()
-            .map(|input| match input {
-                PythonGradientInput::Value(value) => fj_trace::TracerRef::constant(value),
-                PythonGradientInput::Tracer(tracer) => Ok(tracer),
-            })
+            .map(PythonTraceInput::into_tracer)
             .collect::<Result<Vec<_>, _>>()
             .map_err(trace_error_to_py_err)?;
         operands.extend(captures);
@@ -6687,12 +6701,7 @@ fn _grad_callable(
     } else {
         let values = inputs
             .into_iter()
-            .map(|input| match input {
-                PythonGradientInput::Value(value) => Ok(value),
-                PythonGradientInput::Tracer(_) => Err(runtime_error(
-                    "a gradient argument escaped its originating trace",
-                )),
-            })
+            .map(PythonTraceInput::into_value)
             .collect::<PyResult<Vec<_>>>()?;
         let outputs = execute_jaxpr_with_scopes(program, values)?;
         python_value_leaves(py, py_values_from_rust(outputs))?
@@ -7922,8 +7931,167 @@ fn py_fft_irfft(py: Python<'_>, x: &Bound<'_, PyAny>, n: Option<u32>) -> PyResul
     dispatch_unary_op(py, x, |t| t.irfft(n))
 }
 
+fn dispatch_python_branches<'py>(
+    py: Python<'py>,
+    selector: &Bound<'py, PyAny>,
+    branches: &[Bound<'py, PyAny>],
+    operands: &Bound<'py, PyTuple>,
+    is_switch: bool,
+) -> PyResult<Py<PyAny>> {
+    if branches.is_empty() {
+        return Err(value_error("switch requires at least one branch"));
+    }
+    for branch in branches {
+        if !branch.is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "control-flow branches must be callable",
+            ));
+        }
+    }
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let mut inputs = vec![PythonTraceInput::from_python(selector)?];
+    let input_trees = operands
+        .iter()
+        .map(|operand| {
+            flatten_python_tree(&operand, &mut Vec::new(), &mut |leaf| {
+                inputs.push(PythonTraceInput::from_python(leaf)?);
+                Ok(())
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let output_tree = std::cell::RefCell::new(None::<PythonTree>);
+    let captured_py_err = std::cell::RefCell::new(None);
+    let call_branch = |branch: &Bound<'py, PyAny>, tracers: &[fj_trace::TracerRef]| {
+        let result: PyResult<Vec<fj_trace::TracerRef>> = (|| {
+            let ret = call_python_with_tracers(py, branch, tracers, Some(&input_trees))?;
+            let mut outputs = Vec::new();
+            let tree = flatten_python_tree(&ret, &mut Vec::new(), &mut |leaf| {
+                outputs.push(py_output_to_tracer(leaf)?);
+                Ok(())
+            })?;
+            let mut expected = output_tree.borrow_mut();
+            if let Some(expected) = expected.as_ref() {
+                if !expected.same_structure(&tree, py)? {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "control-flow branches must return the same Python tree structure",
+                    ));
+                }
+            } else {
+                *expected = Some(tree);
+            }
+            Ok(outputs)
+        })();
+        result.map_err(|error| {
+            *captured_py_err.borrow_mut() = Some(error);
+            fj_trace::TraceError::CompositionViolation
+        })
+    };
+    let trace_branches = |tracers: &[fj_trace::TracerRef]| {
+        let operands = tracers[1..].iter().collect::<Vec<_>>();
+        if is_switch {
+            let call_branch = &call_branch;
+            fj_trace::trace_switch(
+                &tracers[0],
+                &operands,
+                branches
+                    .iter()
+                    .map(|branch| move |args: &[fj_trace::TracerRef]| call_branch(branch, args)),
+            )
+        } else {
+            fj_trace::trace_cond(
+                &tracers[0],
+                &operands,
+                |args| call_branch(&branches[0], args),
+                |args| call_branch(&branches[1], args),
+            )
+        }
+    };
+    let map_error = |error| {
+        captured_py_err
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| trace_error_to_py_err(error))
+    };
+    let outputs = if staged {
+        let tracers = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        trace_branches(&tracers)
+            .map_err(map_error)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        let avals = inputs.iter().map(PythonTraceInput::aval).collect();
+        let values = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        let closed = fj_trace::make_jaxpr_fallible(trace_branches, avals).map_err(map_error)?;
+        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        python_value_leaves(py, py_values_from_rust(outputs))?
+    };
+    let tree = output_tree
+        .into_inner()
+        .ok_or_else(|| value_error("missing control-flow output tree"))?;
+    let mut leaves = outputs.into_iter();
+    let result = tree.rebuild(py, &mut leaves)?;
+    if leaves.next().is_some() {
+        return Err(value_error("unexpected control-flow output leaves"));
+    }
+    Ok(result)
+}
+
+/// Select between two callable branches with matching result trees and arrays.
+/// Both branches are traced. Operands and results may be nested Python trees.
+#[pyfunction(name = "cond", signature = (predicate, true_fn, false_fn, *operands))]
+fn py_lax_cond<'py>(
+    py: Python<'py>,
+    predicate: &Bound<'py, PyAny>,
+    true_fn: &Bound<'py, PyAny>,
+    false_fn: &Bound<'py, PyAny>,
+    operands: &Bound<'py, PyTuple>,
+) -> PyResult<Py<PyAny>> {
+    dispatch_python_branches(
+        py,
+        predicate,
+        &[true_fn.clone(), false_fn.clone()],
+        operands,
+        false,
+    )
+}
+
+/// Select a callable branch by scalar integer index, clamped to the branch range.
+/// Every branch must return matching Python tree structures, shapes, and dtypes.
+#[pyfunction(name = "switch", signature = (index, branches, *operands))]
+fn py_lax_switch<'py>(
+    py: Python<'py>,
+    index: &Bound<'py, PyAny>,
+    branches: Vec<Bound<'py, PyAny>>,
+    operands: &Bound<'py, PyTuple>,
+) -> PyResult<Py<PyAny>> {
+    dispatch_python_branches(py, index, &branches, operands, true)
+}
+
 fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+
+    let lax_mod = PyModule::new(py, "lax")?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_cond, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_switch, &lax_mod)?)?;
+    m.add_submodule(&lax_mod)?;
 
     let nn_mod = PyModule::new(py, "nn")?;
     nn_mod.add_function(wrap_pyfunction!(py_nn_relu, &nn_mod)?)?;
@@ -9663,6 +9831,63 @@ assert fj.grad(loss, [fj.Array.scalar_f64(2.0)])[0].item() == 44.0
     }
 
     #[test]
+    fn python_callable_grad_trains_linear_regression_in_one_jit_trace() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+features = fj.Array.vector_f64([1, 0, -1, 0, 0, 1, 0, -1]).reshape(4, 2)
+targets = fj.Array.vector_f64([3, -1, -2, 4])
+step_traces, loss_traces = [], []
+
+def loss(params):
+    loss_traces.append(1)
+    prediction = fj.einsum("bi,i->b", features, params["w"]) + params["b"]
+    return (prediction - targets).square().sum() / 4.0
+
+loss_and_gradient = fj.value_and_grad(loss)
+
+@fj.jit
+def training_step(params, learning_rate):
+    step_traces.append(1)
+    value, gradient = loss_and_gradient(params)
+    updated = {
+        "w": params["w"] - learning_rate * gradient["w"],
+        "b": params["b"] - learning_rate * gradient["b"],
+    }
+    return updated, value, gradient
+
+params = {"w": fj.Array.vector_f64([0.0, 0.0]), "b": 0.0}
+weight_error, bias_error = 1.0, 1.0
+for _ in range(6):
+    params, value, gradient = training_step(params, 0.25)
+    # The exact minimizer is w=[2,-3], b=1. Its orthogonal feature columns
+    # give weight errors scaled by 3/4 and bias error scaled by 1/2 per step.
+    assert gradient["w"].tolist() == [-2.0*weight_error, 3.0*weight_error]
+    assert gradient["b"].item() == -2.0*bias_error
+    assert value.item() == 6.5*weight_error**2 + bias_error**2
+    weight_error *= 0.75
+    bias_error *= 0.5
+    assert params["w"].tolist() == [2.0*(1.0-weight_error), -3.0*(1.0-weight_error)]
+    assert params["b"].item() == 1.0 - bias_error
+
+assert step_traces == [1] and loss_traces == [1]
+assert value.item() < 0.5
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn python_callable_grad_preserves_parameter_and_auxiliary_trees() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
@@ -9800,6 +10025,134 @@ with fj.no_execution(True):
         assert "execution is disabled" in str(exc)
     else:
         raise AssertionError("no_execution must reject eager gradients")
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_branches_compose_with_captured_gradients() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def piecewise(x, scale):
+    return fj.lax.cond(
+        x > 0.0,
+        lambda: scale*x*x,
+        lambda: scale*x*x*x,
+    )
+
+assert piecewise(2.0, 3.0).item() == 12.0
+assert piecewise(-2.0, 3.0).item() == -24.0
+derivative = fj.jit(fj.grad(piecewise, argnums=(0, 1)))
+assert tuple(v.item() for v in derivative(2.0, 3.0)) == (12.0, 4.0)
+assert tuple(v.item() for v in derivative(-2.0, 3.0)) == (36.0, -8.0)
+second = fj.jit(fj.grad(lambda x: fj.grad(piecewise)(x, 3.0)))
+assert second(2.0).item() == 6.0
+assert second(-2.0).item() == -36.0
+
+def switched(index, x, scale):
+    return fj.lax.switch(index, (
+        lambda: scale*x,
+        lambda: x*x + scale,
+        lambda: scale*x*x*x,
+    ))
+
+combined = fj.jit(fj.value_and_grad(switched, argnums=(1, 2)))
+for index, expected_value, expected_gradient in (
+    (-9, 6.0, (3.0, 2.0)),
+    (1, 7.0, (4.0, 1.0)),
+    (9, 24.0, (36.0, 8.0)),
+):
+    value, gradient = combined(index, 2.0, 3.0)
+    assert value.item() == expected_value
+    assert tuple(v.item() for v in gradient) == expected_gradient
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_branches_preserve_trees_and_original_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def positive(params, shift):
+    return {"values": params["x"] + params["offset"][0] + shift, "aux": (None, [])}
+
+def negative(params, shift):
+    return {"values": params["x"] - params["offset"][0] - shift, "aux": (None, [])}
+
+params = {"x": fj.Array.vector_f64([1.0, 2.0]), "offset": (3.0, None)}
+choose = fj.jit(lambda pred, params, shift: fj.lax.cond(pred, positive, negative, params, shift))
+assert choose(True, params, 2.0)["values"].tolist() == [6.0, 7.0]
+negative_result = choose(False, params, 2.0)
+assert negative_result["values"].tolist() == [-4.0, -3.0]
+assert negative_result["aux"] == (None, [])
+assert fj.lax.switch(1, (positive, negative), params, 2.0)["values"].tolist() == [-4.0, -3.0]
+empty = {"none": None, "empty": ([], {})}
+assert fj.lax.cond(False, lambda x: x, lambda x: x, empty) == empty
+assert fj.jit(lambda index: fj.lax.switch(index, (lambda: [], lambda: [])))(1) == []
+
+for invalid in (
+    lambda: fj.lax.cond(True, lambda: (1.0,), lambda: [1.0]),
+    lambda: fj.lax.switch(0, (lambda: {"x": 1.0}, lambda: {"y": 1.0})),
+):
+    try:
+        invalid()
+    except TypeError as exc:
+        assert "tree structure" in str(exc)
+    else:
+        raise AssertionError("branches must agree on their output trees")
+
+for invalid in (
+    lambda: fj.lax.cond(True, lambda: 1.0, lambda: fj.Array.vector_f64([1.0])),
+    lambda: fj.lax.switch(0, (lambda: 1.0, lambda: 1)),
+    lambda: fj.lax.switch(0, ()),
+):
+    try:
+        invalid()
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError("invalid branch signatures must be rejected")
+
+class BranchFailure(Exception):
+    pass
+
+def failure():
+    raise BranchFailure("branch failed")
+
+@fj.jit
+def recover(x):
+    try:
+        fj.lax.cond(x > 0.0, lambda: x*x, failure)
+    except BranchFailure as exc:
+        assert str(exc) == "branch failed"
+    return fj.lax.cond(x > 0.0, lambda: x*x, lambda: x*x*x)
+
+assert recover(2.0).item() == 4.0
+assert fj.jit(fj.grad(recover))(-2.0).item() == 12.0
 "#
                 ),
                 Some(&globals),
