@@ -1311,75 +1311,6 @@ fn infer_complex_aval(input_avals: &[AbstractValue]) -> AbstractValue {
     }
 }
 
-/// DotGeneral output aval, mirroring fj-trace's `infer_dot_general`: the output
-/// shape is `[lhs batch dims] ++ [lhs free dims] ++ [rhs free dims]` and the
-/// dtype is the promotion of the two operand dtypes. DotGeneral needs BOTH
-/// operands, so it lives in the multi-input dispatcher (like Complex/Solve);
-/// the single-input catch-all previously typed a residual matmul with the LHS
-/// shape, one rank-pair too wide. Falls back to the first input aval when the
-/// arity is wrong (best-effort: staging must not panic on a malformed residual).
-fn infer_dot_general_aval(
-    eqn: &Equation,
-    input_avals: &[AbstractValue],
-) -> Result<AbstractValue, PartialEvalError> {
-    let (Some(lhs), Some(rhs)) = (input_avals.first(), input_avals.get(1)) else {
-        return Ok(input_avals.first().cloned().unwrap_or(AbstractValue {
-            dtype: DType::F64,
-            shape: Shape::scalar(),
-        }));
-    };
-
-    // Strict-parse the dimension_numbers: the previous filter_map silently dropped
-    // malformed tokens (e.g. "0,bad" -> [0]), staging a wrong residual matmul shape.
-    // Valid dot_general never reaches this fallback (fj-trace handles it), so this only
-    // changes malformed-residual behavior to fail closed.
-    let parse_dims = |key: &str| -> Result<Vec<usize>, PartialEvalError> {
-        match eqn.params.get(key) {
-            Some(s) => s
-                .trim_matches(|c| c == '[' || c == ']')
-                .split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(|x| {
-                    x.parse::<usize>()
-                        .map_err(|_| PartialEvalError::ShapeInference {
-                            primitive: eqn.primitive,
-                            detail: format!("invalid {key} token: '{x}'"),
-                        })
-                })
-                .collect(),
-            None => Ok(Vec::new()),
-        }
-    };
-    let lhs_contracting = parse_dims("lhs_contracting_dims")?;
-    let rhs_contracting = parse_dims("rhs_contracting_dims")?;
-    let lhs_batch = parse_dims("lhs_batch_dims")?;
-    let rhs_batch = parse_dims("rhs_batch_dims")?;
-
-    let mut out_dims: Vec<u32> = Vec::new();
-    for &b in &lhs_batch {
-        if let Some(&d) = lhs.shape.dims.get(b) {
-            out_dims.push(d);
-        }
-    }
-    for (i, &d) in lhs.shape.dims.iter().enumerate() {
-        if !lhs_contracting.contains(&i) && !lhs_batch.contains(&i) {
-            out_dims.push(d);
-        }
-    }
-    for (i, &d) in rhs.shape.dims.iter().enumerate() {
-        if !rhs_contracting.contains(&i) && !rhs_batch.contains(&i) {
-            out_dims.push(d);
-        }
-    }
-
-    let dtype = fj_lax::promote_dtype_public(lhs.dtype, rhs.dtype);
-    Ok(AbstractValue {
-        dtype,
-        shape: Shape { dims: out_dims },
-    })
-}
-
 fn infer_equation_output_avals(
     eqn: &Equation,
     input_avals: &[AbstractValue],
@@ -1402,8 +1333,12 @@ fn infer_equation_output_avals(
     // The local arms below are now only a best-effort FALLBACK for residuals
     // fj-trace validates and REJECTS (it is stricter than the lenient staging
     // path, which must never fail). Covers BroadcastedIota (0 inputs) as well.
-    if let Some(avals) = delegate_infer_to_trace(eqn, input_avals) {
-        return Ok(avals);
+    match delegate_infer_to_trace(eqn, input_avals) {
+        Ok(avals) => return Ok(avals),
+        // A rejected contraction has no residual shape. Preserve the dimension
+        // error from tracing instead of manufacturing a shape for staging.
+        Err(err) if eqn.primitive == DotGeneral => return Err(err),
+        Err(_) => {}
     }
 
     // Zero-input primitives must be typed before the first-input guard below
@@ -1457,13 +1392,6 @@ fn infer_equation_output_avals(
         // Complex is binary — the dtype/shape depend on BOTH inputs, which the
         // single-input infer_equation_output_aval can't see.
         Complex => Ok(vec![infer_complex_aval(input_avals); eqn.outputs.len()]),
-        // DotGeneral's output shape/dtype depend on BOTH operands (and the
-        // contracting/batch dimension_numbers params), so it likewise needs the
-        // multi-input path. The catch-all typed a residual matmul as the LHS.
-        DotGeneral => Ok(vec![
-            infer_dot_general_aval(eqn, input_avals)?;
-            eqn.outputs.len()
-        ]),
         Reshape
             if input_avals.len() == 2 && eqn.params.get("like").is_some_and(|s| s == "true") =>
         {
@@ -1627,12 +1555,12 @@ fn infer_control_flow_sub_jaxpr_avals(
 /// Delegate a residual equation's aval inference to fj-trace's authoritative
 /// `infer_output_avals` (the single source of truth that tracing uses), bridging
 /// `fj_core::AbstractValue` ↔ `fj_trace::ShapedArray` (both are `{dtype, shape}`).
-/// Returns `None` on any inference error or output-arity mismatch so the caller
-/// can fall back to local best-effort typing — residual staging must never fail.
+/// Preserve errors so callers can reject invalid dimension contracts or apply
+/// the primitive-specific fallback for partially typed inputs.
 fn delegate_infer_to_trace(
     eqn: &Equation,
     input_avals: &[AbstractValue],
-) -> Option<Vec<AbstractValue>> {
+) -> Result<Vec<AbstractValue>, PartialEvalError> {
     let trace_inputs: Vec<fj_trace::ShapedArray> = input_avals
         .iter()
         .map(|av| fj_trace::ShapedArray {
@@ -1646,18 +1574,23 @@ fn delegate_infer_to_trace(
         &eqn.params,
         eqn.outputs.len(),
     )
-    .ok()?;
+    .map_err(|err| PartialEvalError::ShapeInference {
+        primitive: eqn.primitive,
+        detail: err.to_string(),
+    })?;
     if out.len() != eqn.outputs.len() {
-        return None;
+        return Err(PartialEvalError::ShapeInference {
+            primitive: eqn.primitive,
+            detail: format!("expected {} outputs, got {}", eqn.outputs.len(), out.len()),
+        });
     }
-    Some(
-        out.into_iter()
-            .map(|sa| AbstractValue {
-                dtype: sa.dtype,
-                shape: sa.shape,
-            })
-            .collect(),
-    )
+    Ok(out
+        .into_iter()
+        .map(|sa| AbstractValue {
+            dtype: sa.dtype,
+            shape: sa.shape,
+        })
+        .collect())
 }
 
 /// Parse a `new_dtype`/`dtype` param string into a `DType`, mirroring
@@ -4656,6 +4589,15 @@ mod tests {
                     "dot_general [2,3]·[3,4] contracting (1,0) should produce [2,4]"
                 );
                 assert_eq!(result.residual_avals[0].dtype, DType::F64);
+                let mut incompatible = in_avals;
+                incompatible[1].shape.dims[0] = 5;
+                let err = partial_eval_jaxpr_typed(
+                    &jaxpr,
+                    &[false, false, true],
+                    Some(&incompatible),
+                )
+                .expect_err("cannot stage a mismatched contraction as a residual");
+                assert!(err.to_string().contains("contracting dim size mismatch"));
                 Ok(vec![])
             },
         );
@@ -4845,7 +4787,7 @@ mod tests {
         ];
         for (label, equation, avals) in &cases {
             assert!(
-                delegate_infer_to_trace(equation, avals).is_some(),
+                delegate_infer_to_trace(equation, avals).is_ok(),
                 "delegation to fj-trace must stay live for '{label}' (silent fallback = drift risk)"
             );
         }

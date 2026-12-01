@@ -3301,59 +3301,13 @@ fn infer_dot_general(
     let lhs = &inputs[0];
     let rhs = &inputs[1];
 
-    // Strict-parse the dimension_numbers: the previous filter_map silently dropped
-    // malformed tokens (e.g. "0,bad" -> [0]), inferring a wrong matmul shape instead of
-    // failing closed. Valid dimension_numbers parse identically.
-    fn parse_dims_str(primitive: Primitive, key: &str, s: &str) -> Result<Vec<usize>, TraceError> {
-        if s.is_empty() || s == "[]" {
-            Ok(vec![])
-        } else {
-            s.trim_matches(|c| c == '[' || c == ']')
-                .split(',')
-                .filter(|s| !s.trim().is_empty())
-                .map(|x| {
-                    x.trim()
-                        .parse::<usize>()
-                        .map_err(|_| TraceError::ShapeInferenceFailed {
-                            primitive,
-                            detail: format!("invalid {key} token: '{}'", x.trim()),
-                        })
-                })
-                .collect()
-        }
-    }
-
-    let parse_key = |key: &str| -> Result<Vec<usize>, TraceError> {
-        match params.get(key) {
-            Some(s) => parse_dims_str(primitive, key, s),
-            None => Ok(vec![]),
-        }
-    };
-    let lhs_contracting = parse_key("lhs_contracting_dims")?;
-    let rhs_contracting = parse_key("rhs_contracting_dims")?;
-    let lhs_batch = parse_key("lhs_batch_dims")?;
-    let rhs_batch = parse_key("rhs_batch_dims")?;
-
-    let mut out_dims = Vec::new();
-    for &b in &lhs_batch {
-        if b < lhs.shape.rank() {
-            out_dims.push(lhs.shape.dims[b]);
-        }
-    }
-    for (i, &d) in lhs.shape.dims.iter().enumerate() {
-        if !lhs_contracting.contains(&i) && !lhs_batch.contains(&i) {
-            out_dims.push(d);
-        }
-    }
-    for (i, &d) in rhs.shape.dims.iter().enumerate() {
-        if !rhs_contracting.contains(&i) && !rhs_batch.contains(&i) {
-            out_dims.push(d);
-        }
-    }
-
+    let dimensions = fj_core::DotGeneralDimensions::from_params(&lhs.shape, &rhs.shape, params)
+        .map_err(|detail| TraceError::ShapeInferenceFailed { primitive, detail })?;
     Ok(vec![ShapedArray {
         dtype: promote_dtype(lhs.dtype, rhs.dtype),
-        shape: Shape { dims: out_dims },
+        shape: Shape {
+            dims: dimensions.output_dims,
+        },
     }])
 }
 

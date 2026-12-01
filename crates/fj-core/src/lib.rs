@@ -175,6 +175,100 @@ impl Shape {
     }
 }
 
+/// Validated dimension numbers and output layout of a dot_general contraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotGeneralDimensions {
+    pub lhs_contracting: Vec<usize>,
+    pub rhs_contracting: Vec<usize>,
+    pub lhs_batch: Vec<usize>,
+    pub rhs_batch: Vec<usize>,
+    pub lhs_free_dims: Vec<usize>,
+    pub rhs_free_dims: Vec<usize>,
+    pub output_dims: Vec<u32>,
+}
+
+impl DotGeneralDimensions {
+    /// Pair batch and contraction axes in the supplied order. Free axes retain
+    /// operand order, with the left operand's free axes preceding the right's.
+    pub fn from_params(
+        lhs: &Shape,
+        rhs: &Shape,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let parse = |key: &str| -> Result<Vec<usize>, String> {
+            let raw = params.get(key).map_or("", |s| s.trim());
+            let raw = raw
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw);
+            if raw.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            raw.split(',')
+                .map(str::trim)
+                .map(|s| s.parse().map_err(|_| format!("invalid {key} token: '{s}'")))
+                .collect()
+        };
+        let lhs_contracting = parse("lhs_contracting_dims")?;
+        let rhs_contracting = parse("rhs_contracting_dims")?;
+        let lhs_batch = parse("lhs_batch_dims")?;
+        let rhs_batch = parse("rhs_batch_dims")?;
+
+        let mut lhs_used: SmallVec<[bool; 8]> = smallvec![false; lhs.rank()];
+        let mut rhs_used: SmallVec<[bool; 8]> = smallvec![false; rhs.rank()];
+        for (kind, left, right) in [
+            ("contracting", &lhs_contracting, &rhs_contracting),
+            ("batch", &lhs_batch, &rhs_batch),
+        ] {
+            if left.len() != right.len() {
+                return Err(format!("lhs and rhs must have same number of {kind} dims"));
+            }
+            for (i, (&ld, &rd)) in left.iter().zip(right).enumerate() {
+                let Some(&l) = lhs.dims.get(ld) else {
+                    return Err(format!(
+                        "lhs {kind} dim {ld} out of range for rank {}",
+                        lhs.rank()
+                    ));
+                };
+                let Some(&r) = rhs.dims.get(rd) else {
+                    return Err(format!(
+                        "rhs {kind} dim {rd} out of range for rank {}",
+                        rhs.rank()
+                    ));
+                };
+                if lhs_used[ld] || rhs_used[rd] {
+                    return Err(format!("duplicate or overlapping {kind} dim at pair {i}"));
+                }
+                if l != r {
+                    return Err(format!(
+                        "{kind} dim size mismatch at pair {i}: lhs[{ld}]={l} != rhs[{rd}]={r}"
+                    ));
+                }
+                lhs_used[ld] = true;
+                rhs_used[rd] = true;
+            }
+        }
+
+        let lhs_free_dims: Vec<_> = (0..lhs.rank()).filter(|&axis| !lhs_used[axis]).collect();
+        let rhs_free_dims: Vec<_> = (0..rhs.rank()).filter(|&axis| !rhs_used[axis]).collect();
+        let output_dims = lhs_batch
+            .iter()
+            .chain(&lhs_free_dims)
+            .map(|&axis| lhs.dims[axis])
+            .chain(rhs_free_dims.iter().map(|&axis| rhs.dims[axis]))
+            .collect();
+        Ok(Self {
+            lhs_contracting,
+            rhs_contracting,
+            lhs_batch,
+            rhs_batch,
+            lhs_free_dims,
+            rhs_free_dims,
+            output_dims,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbstractValue {
     pub dtype: DType,

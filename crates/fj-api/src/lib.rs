@@ -2033,6 +2033,85 @@ mod tests {
     }
 
     #[test]
+    fn eval_shape_and_execution_agree_on_dot_general_dimensions() {
+        let contraction = |axes: [&str; 4]| {
+            let params = [
+                "lhs_contracting_dims",
+                "rhs_contracting_dims",
+                "lhs_batch_dims",
+                "rhs_batch_dims",
+            ]
+            .into_iter()
+            .zip(axes)
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+            Jaxpr::new(
+                vec![VarId(1), VarId(2)],
+                vec![],
+                vec![VarId(3)],
+                vec![Equation {
+                    primitive: Primitive::DotGeneral,
+                    inputs: vec![Atom::Var(VarId(1)), Atom::Var(VarId(2))].into(),
+                    outputs: vec![VarId(3)].into(),
+                    params,
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                }],
+            )
+        };
+        let ones = |dims: Vec<u32>| {
+            let n = dims.iter().map(|&dim| dim as usize).product();
+            Value::Tensor(
+                fj_core::TensorValue::new_f64_values(Shape { dims }, vec![1.0; n]).unwrap(),
+            )
+        };
+        // Batch axes are deliberately non-leading and ordered differently per operand.
+        let valid = contraction(["3", "2", "[1,0]", "0,3"]);
+        for (batch, free, contracted) in [(2, 1, 4), (0, 1, 4), (2, 0, 4), (2, 1, 0)] {
+            let inputs = [
+                ones(vec![3, batch, free, contracted]),
+                ones(vec![batch, 5, contracted, 3]),
+            ];
+            let expected = Shape {
+                dims: vec![batch, 3, free, 5],
+            };
+            assert_eq!(eval_shape(&valid, &inputs).unwrap()[0].shape, expected);
+            let values = fj_interpreters::eval_jaxpr(&valid, &inputs).unwrap();
+            let output = values[0].as_tensor().unwrap();
+            assert_eq!(output.shape, expected);
+            assert_eq!(output.len(), expected.element_count().unwrap() as usize);
+            assert!(
+                output
+                    .elements
+                    .iter()
+                    .all(|lit| lit.as_f64() == Some(f64::from(contracted)))
+            );
+        }
+
+        let inputs = [ones(vec![2, 3, 2]), ones(vec![2, 3, 2])];
+        for axes in [
+            ["0", "", "", ""],
+            ["", "", "1", ""],
+            ["3", "0", "", ""],
+            ["", "", "0", "3"],
+            ["1", "0", "", ""],
+            ["", "", "1", "2"],
+            ["0,0", "0,2", "", ""],
+            ["", "", "0,2", "0,0"],
+            ["0", "2", "0", "0"],
+            ["0", "2", "2", "2"],
+            ["0,", "2", "", ""],
+        ] {
+            let invalid = contraction(axes);
+            assert!(eval_shape(&invalid, &inputs).is_err(), "{axes:?}");
+            assert!(
+                fj_interpreters::eval_jaxpr(&invalid, &inputs).is_err(),
+                "{axes:?}"
+            );
+        }
+    }
+
+    #[test]
     fn eval_shape_dot_slice_concatenate_multi_output_linalg_and_rfft() {
         // 1. Dot: [2, 3] x [3, 4] -> [2, 4]
         let dot_jaxpr = Jaxpr::new(

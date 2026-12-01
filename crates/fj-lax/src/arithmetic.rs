@@ -16983,25 +16983,6 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
     }
 }
 
-// Strict: malformed dimension_numbers tokens were silently dropped by the old filter_map
-// (e.g. "0,bad" -> [0]), computing a wrong contraction instead of failing closed. Valid
-// dimension lists parse identically.
-fn parse_dim_list(primitive: Primitive, key: &str, s: &str) -> Result<Vec<usize>, EvalError> {
-    if s.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    s.split(',')
-        .map(|x| {
-            x.trim()
-                .parse::<usize>()
-                .map_err(|_| EvalError::Unsupported {
-                    primitive,
-                    detail: format!("invalid {key} token: '{}'", x.trim()),
-                })
-        })
-        .collect()
-}
-
 pub(crate) fn eval_dot_general(
     inputs: &[Value],
     params: &BTreeMap<String, String>,
@@ -17012,40 +16993,6 @@ pub(crate) fn eval_dot_general(
             primitive,
             expected: 2,
             actual: inputs.len(),
-        });
-    }
-
-    let lhs_contracting = parse_dim_list(
-        primitive,
-        "lhs_contracting_dims",
-        params.get("lhs_contracting_dims").map_or("", |s| s),
-    )?;
-    let rhs_contracting = parse_dim_list(
-        primitive,
-        "rhs_contracting_dims",
-        params.get("rhs_contracting_dims").map_or("", |s| s),
-    )?;
-    let lhs_batch = parse_dim_list(
-        primitive,
-        "lhs_batch_dims",
-        params.get("lhs_batch_dims").map_or("", |s| s),
-    )?;
-    let rhs_batch = parse_dim_list(
-        primitive,
-        "rhs_batch_dims",
-        params.get("rhs_batch_dims").map_or("", |s| s),
-    )?;
-
-    if lhs_contracting.len() != rhs_contracting.len() {
-        return Err(EvalError::Unsupported {
-            primitive,
-            detail: "lhs and rhs must have same number of contracting dims".into(),
-        });
-    }
-    if lhs_batch.len() != rhs_batch.len() {
-        return Err(EvalError::Unsupported {
-            primitive,
-            detail: "lhs and rhs must have same number of batch dims".into(),
         });
     }
 
@@ -17062,98 +17009,31 @@ pub(crate) fn eval_dot_general(
     let lhs_rank = lhs.rank();
     let rhs_rank = rhs.rank();
 
-    for &d in &lhs_contracting {
-        if d >= lhs_rank {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!("lhs contracting dim {d} out of range for rank {lhs_rank}"),
-            });
-        }
-    }
-    for &d in &rhs_contracting {
-        if d >= rhs_rank {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!("rhs contracting dim {d} out of range for rank {rhs_rank}"),
-            });
-        }
-    }
-    for &d in &lhs_batch {
-        if d >= lhs_rank {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!("lhs batch dim {d} out of range for rank {lhs_rank}"),
-            });
-        }
-    }
-    for &d in &rhs_batch {
-        if d >= rhs_rank {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!("rhs batch dim {d} out of range for rank {rhs_rank}"),
-            });
-        }
-    }
+    let fj_core::DotGeneralDimensions {
+        lhs_contracting,
+        rhs_contracting,
+        lhs_batch,
+        rhs_batch,
+        lhs_free_dims,
+        rhs_free_dims,
+        output_dims,
+    } = fj_core::DotGeneralDimensions::from_params(&lhs.shape, &rhs.shape, params)
+        .map_err(|detail| EvalError::Unsupported { primitive, detail })?;
+    let output_kind = dot_output_kind(lhs, rhs);
+    let dtype = output_kind.tensor_dtype();
 
-    for (i, (&ld, &rd)) in lhs_contracting
+    // An empty free or batch axis means there are no output coordinates.
+    if output_dims.contains(&0) {
+        return dot_output_value(dtype, output_dims, Vec::new());
+    }
+    let output_count = output_dims
         .iter()
-        .zip(rhs_contracting.iter())
-        .enumerate()
-    {
-        if lhs.shape.dims[ld] != rhs.shape.dims[rd] {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!(
-                    "contracting dim size mismatch at pair {i}: lhs[{ld}]={} != rhs[{rd}]={}",
-                    lhs.shape.dims[ld], rhs.shape.dims[rd]
-                ),
-            });
-        }
-    }
-    for (i, (&ld, &rd)) in lhs_batch.iter().zip(rhs_batch.iter()).enumerate() {
-        if lhs.shape.dims[ld] != rhs.shape.dims[rd] {
-            return Err(EvalError::Unsupported {
-                primitive,
-                detail: format!(
-                    "batch dim size mismatch at pair {i}: lhs[{ld}]={} != rhs[{rd}]={}",
-                    lhs.shape.dims[ld], rhs.shape.dims[rd]
-                ),
-            });
-        }
-    }
-
-    let mut lhs_free_dims = Vec::new();
-    for d in 0..lhs_rank {
-        if !lhs_contracting.contains(&d) && !lhs_batch.contains(&d) {
-            lhs_free_dims.push(d);
-        }
-    }
-    let mut rhs_free_dims = Vec::new();
-    for d in 0..rhs_rank {
-        if !rhs_contracting.contains(&d) && !rhs_batch.contains(&d) {
-            rhs_free_dims.push(d);
-        }
-    }
-
-    let mut output_dims = Vec::new();
-    for &d in &lhs_batch {
-        output_dims.push(lhs.shape.dims[d]);
-    }
-    for &d in &lhs_free_dims {
-        output_dims.push(lhs.shape.dims[d]);
-    }
-    for &d in &rhs_free_dims {
-        output_dims.push(rhs.shape.dims[d]);
-    }
-
-    let contracting_size: usize = lhs_contracting
-        .iter()
-        .map(|&d| lhs.shape.dims[d] as usize)
-        .product();
-    if contracting_size == 0 && !lhs_contracting.is_empty() {
-        let output_count = output_dims.iter().map(|&d| d as usize).product::<usize>();
-        let output_kind = dot_output_kind(lhs, rhs);
-        let dtype = output_kind.tensor_dtype();
+        .try_fold(1_usize, |n, &dim| n.checked_mul(dim as usize))
+        .ok_or_else(|| EvalError::Unsupported {
+            primitive,
+            detail: "dot_general output size overflow".to_owned(),
+        })?;
+    if lhs_contracting.iter().any(|&d| lhs.shape.dims[d] == 0) {
         let zero = match output_kind {
             DotOutputKind::Real(dt) => real_literal_from_f64(dt, 0.0),
             DotOutputKind::Complex(dt) => match dt {
@@ -17182,9 +17062,10 @@ pub(crate) fn eval_dot_general(
         .map(|&d| rhs.shape.dims[d] as usize)
         .product();
 
-    let output_kind = dot_output_kind(lhs, rhs);
-    let dtype = output_kind.tensor_dtype();
-    let output_count = batch_size.max(1) * lhs_free_size.max(1) * rhs_free_size.max(1);
+    let contracting_size: usize = lhs_contracting
+        .iter()
+        .map(|&d| lhs.shape.dims[d] as usize)
+        .product();
 
     let standard_rank2_matmul = lhs_rank == 2
         && rhs_rank == 2
