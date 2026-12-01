@@ -472,6 +472,7 @@ struct TraceEquation {
     outputs: SmallVec<[TracerId; 2]>,
     params: BTreeMap<String, String>,
     sub_jaxprs: Vec<Jaxpr>,
+    effects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +484,7 @@ struct TraceFrame {
     // An untouched low-level frame defaults to identity. An explicit zero-result
     // primitive or closure has an empty output list of its own.
     last_output_ids: Option<Vec<TracerId>>,
+    effects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,6 +560,7 @@ pub struct SimpleTraceContext {
     next_trace_id: u64,
     fast_binary_elementwise_ops: bool,
     tracer_avals: Vec<ShapedArray>,
+    tracer_scopes: Vec<u64>,
     const_values: BTreeMap<TracerId, Value>,
     literal_values: BTreeMap<TracerId, fj_core::Literal>,
     frame_stack: Vec<TraceFrame>,
@@ -578,6 +581,7 @@ impl SimpleTraceContext {
             const_ids: Vec::new(),
             equations: Vec::new(),
             last_output_ids: None,
+            effects: Vec::new(),
         }
     }
 
@@ -592,6 +596,7 @@ impl SimpleTraceContext {
             next_trace_id: 2,
             fast_binary_elementwise_ops,
             tracer_avals: Vec::new(),
+            tracer_scopes: Vec::new(),
             const_values: BTreeMap::new(),
             literal_values: BTreeMap::new(),
             frame_stack: vec![Self::root_frame()],
@@ -673,20 +678,21 @@ impl SimpleTraceContext {
         let trace_id = self.next_trace_id;
         self.next_trace_id += 1;
 
-        let mut frame = TraceFrame {
+        let frame = TraceFrame {
             trace_id,
             in_ids: Vec::with_capacity(in_avals.len()),
             const_ids: Vec::new(),
             equations: Vec::new(),
             last_output_ids: None,
+            effects: Vec::new(),
         };
-
+        self.frame_stack.push(frame);
         for aval in in_avals {
             let tracer_id = self.allocate_tracer(aval);
-            frame.in_ids.push(tracer_id);
+            if let Some(frame) = self.frame_stack.last_mut() {
+                frame.in_ids.push(tracer_id);
+            }
         }
-
-        self.frame_stack.push(frame);
         trace_id
     }
 
@@ -744,6 +750,7 @@ impl SimpleTraceContext {
             outputs: output_ids.iter().copied().collect(),
             params,
             sub_jaxprs,
+            effects: Vec::new(),
         });
         frame.last_output_ids = Some(output_ids.clone());
 
@@ -780,6 +787,7 @@ impl SimpleTraceContext {
             outputs,
             params: BTreeMap::new(),
             sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
         });
         let output_ids = frame.last_output_ids.get_or_insert_with(Vec::new);
         output_ids.clear();
@@ -804,10 +812,21 @@ impl SimpleTraceContext {
         let tracer_id = TracerId(self.next_tracer_id);
         self.next_tracer_id += 1;
         self.tracer_avals.push(aval);
+        self.tracer_scopes.push(self.active_trace_id());
         tracer_id
     }
 
     fn tracer_aval(&self, tracer_id: TracerId) -> Result<&ShapedArray, TraceError> {
+        let scope = tracer_aval_slot(tracer_id)
+            .and_then(|slot| self.tracer_scopes.get(slot))
+            .ok_or(TraceError::UnboundTracerInput { tracer_id })?;
+        if !self
+            .frame_stack
+            .iter()
+            .any(|frame| frame.trace_id == *scope)
+        {
+            return Err(TraceError::UnboundTracerInput { tracer_id });
+        }
         dense_tracer_aval(&self.tracer_avals, tracer_id)
     }
 
@@ -3001,6 +3020,7 @@ impl SimpleTraceContext {
             const_ids,
             equations: trace_equations,
             last_output_ids,
+            effects,
         } = frame;
 
         let dense_var_len =
@@ -3023,6 +3043,7 @@ impl SimpleTraceContext {
                 outputs,
                 params,
                 sub_jaxprs,
+                effects,
             } = eqn;
 
             let mut in_atoms: SmallVec<[Atom; 4]> = SmallVec::with_capacity(inputs.len());
@@ -3060,7 +3081,7 @@ impl SimpleTraceContext {
                 inputs: in_atoms,
                 outputs: out_vars,
                 params,
-                effects: vec![],
+                effects,
                 sub_jaxprs: finalized_sub_jaxprs,
             });
         }
@@ -3130,15 +3151,18 @@ impl SimpleTraceContext {
             .iter()
             .map(|tracer_id| {
                 self.const_values
-                    .remove(tracer_id)
+                    .get(tracer_id)
+                    .cloned()
                     .ok_or(TraceError::UnboundTracerInput {
                         tracer_id: *tracer_id,
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut jaxpr = Jaxpr::new(invars, constvars, outvars, equations);
+        jaxpr.effects = effects;
         Ok(ClosedJaxpr {
-            jaxpr: Jaxpr::new(invars, constvars, outvars, equations),
+            jaxpr,
             const_values,
         })
     }
@@ -3173,6 +3197,7 @@ impl TraceContext for SimpleTraceContext {
             outputs: output_ids.iter().copied().collect(),
             params,
             sub_jaxprs: vec![],
+            effects: Vec::new(),
         });
         frame.last_output_ids = Some(output_ids.clone());
 
@@ -6847,6 +6872,208 @@ where
     ctx_inner.finalize()
 }
 
+struct CapturedTraceGuard {
+    ctx: Rc<RefCell<SimpleTraceContext>>,
+    parent_depth: usize,
+    first_tracer_id: TracerId,
+    parent_operator_error: Option<TraceOperatorFailure>,
+}
+
+impl Drop for CapturedTraceGuard {
+    fn drop(&mut self) {
+        let mut ctx = self.ctx.borrow_mut();
+        ctx.frame_stack.truncate(self.parent_depth);
+        ctx.const_values.retain(|id, _| *id < self.first_tracer_id);
+        ctx.literal_values.retain(|id, _| *id < self.first_tracer_id);
+        ctx.deferred_operator_error = self.parent_operator_error.take();
+    }
+}
+
+/// Trace a callable while retaining references to dynamic values in the outer trace.
+///
+/// The resulting program takes explicit inputs followed by unique captured tracers,
+/// in first-use order. Concrete captures remain in `const_values`. Repeated explicit
+/// operands and lexical captures occupy distinct input positions, allowing a
+/// transform to differentiate the callable's explicit arguments independently.
+/// The returned captures supply the trailing arguments when replaying the graph.
+///
+/// A nested frame is discarded on success, error, or unwinding. Tracers allocated
+/// inside it are valid only while that frame is active.
+pub fn trace_with_captures<F>(
+    f: F,
+    in_avals: Vec<ShapedArray>,
+) -> Result<(ClosedJaxpr, Vec<TracerRef>), TraceError>
+where
+    F: FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>,
+{
+    let ctx = match active_trace_ctx() {
+        Ok(ctx) => ctx,
+        Err(_) => return make_jaxpr_fallible(f, in_avals).map(|closed| (closed, Vec::new())),
+    };
+    let guard = {
+        let mut state = ctx.borrow_mut();
+        CapturedTraceGuard {
+            ctx: Rc::clone(&ctx),
+            parent_depth: state.nesting_depth(),
+            first_tracer_id: TracerId(state.next_tracer_id),
+            parent_operator_error: state.deferred_operator_error.take(),
+        }
+    };
+    let (trace_id, input_refs) = {
+        let mut state = ctx.borrow_mut();
+        let trace_id = state.push_subtrace(in_avals);
+        let inputs = state
+            .active_frame()?
+            .in_ids
+            .iter()
+            .map(|&id| {
+                Ok(TracerRef {
+                    id,
+                    aval: state.tracer_aval(id)?.clone(),
+                    ctx: Rc::clone(&ctx),
+                })
+            })
+            .collect::<Result<Vec<_>, TraceError>>()?;
+        (trace_id, inputs)
+    };
+    let outputs = f(&input_refs)?;
+    for output in &outputs {
+        output.validate_against_ctx(&ctx)?;
+    }
+    let mut state = ctx.borrow_mut();
+    if state.nesting_depth() != guard.parent_depth + 1 || state.active_trace_id() != trace_id {
+        return Err(TraceError::CompositionViolation);
+    }
+    state.active_frame_mut()?.last_output_ids = Some(outputs.iter().map(|v| v.id).collect());
+
+    let frame = state.active_frame()?;
+    let locals: BTreeSet<_> = frame
+        .in_ids
+        .iter()
+        .chain(&frame.const_ids)
+        .chain(frame.equations.iter().flat_map(|equation| &equation.outputs))
+        .copied()
+        .collect();
+    let references: Vec<_> = frame
+        .equations
+        .iter()
+        .flat_map(|equation| &equation.inputs)
+        .chain(frame.last_output_ids.iter().flatten())
+        .copied()
+        .collect();
+    let mut seen = locals;
+    let mut captures = Vec::new();
+    for id in references {
+        if !seen.insert(id) || state.literal_values.contains_key(&id) {
+            continue;
+        }
+        let aval = state.tracer_aval(id)?.clone();
+        if state.const_values.contains_key(&id) {
+            state.active_frame_mut()?.const_ids.push(id);
+        } else {
+            state.active_frame_mut()?.in_ids.push(id);
+            captures.push(TracerRef {
+                id,
+                aval,
+                ctx: Rc::clone(&ctx),
+            });
+        }
+    }
+    let frame = state
+        .frame_stack
+        .pop()
+        .ok_or(TraceError::CompositionViolation)?;
+    let closed = state.build_closed_jaxpr(frame);
+    drop(state);
+    drop(guard);
+    Ok((closed?, captures))
+}
+
+/// Replay a self-contained program into the active trace, preserving its scopes.
+///
+/// Use `ClosedJaxpr::to_executable_jaxpr` to materialize concrete captures first.
+/// Literal operands, multiple results, control-flow programs, and effects retain
+/// their graph representation. Input tracers may alias each other. Programs are
+/// fully checked before their equations are appended to the surrounding trace.
+/// With no active trace, a supplied input provides the destination context.
+pub fn inline_jaxpr(jaxpr: &Jaxpr, args: &[TracerRef]) -> Result<Vec<TracerRef>, TraceError> {
+    if !jaxpr.constvars.is_empty() || jaxpr.invars.len() != args.len() {
+        return Err(TraceError::InvalidAbstractValue);
+    }
+    let ctx = active_trace_ctx()
+        .or_else(|error| args.first().map(TracerRef::context).ok_or(error))?;
+    for arg in args {
+        arg.validate_against_ctx(&ctx)?;
+    }
+    let input_avals: Vec<_> = args.iter().map(|arg| arg.aval.clone()).collect();
+    let avals = infer_jaxpr_var_avals(jaxpr, &input_avals)?;
+    let mut bindings: BTreeMap<_, _> = jaxpr
+        .invars
+        .iter()
+        .copied()
+        .zip(args.iter().map(|arg| arg.id))
+        .collect();
+    let mut state = ctx.borrow_mut();
+    let mut equations = Vec::with_capacity(jaxpr.equations.len());
+    for equation in &jaxpr.equations {
+        let inputs = equation
+            .inputs
+            .iter()
+            .map(|atom| match atom {
+                Atom::Var(var) => bindings.get(var).copied().ok_or(
+                    TraceError::UnboundTracerInput {
+                        tracer_id: TracerId(var.0),
+                    },
+                ),
+                Atom::Lit(literal) => state.bind_literal(*literal),
+            })
+            .collect::<Result<SmallVec<[TracerId; 4]>, TraceError>>()?;
+        let outputs = equation
+            .outputs
+            .iter()
+            .map(|var| {
+                let aval = avals.get(var).ok_or(TraceError::UnboundTracerInput {
+                    tracer_id: TracerId(var.0),
+                })?;
+                let id = state.allocate_tracer(aval.clone());
+                bindings.insert(*var, id);
+                Ok(id)
+            })
+            .collect::<Result<SmallVec<[TracerId; 2]>, TraceError>>()?;
+        equations.push(TraceEquation {
+            primitive: equation.primitive,
+            inputs,
+            outputs,
+            params: equation.params.clone(),
+            sub_jaxprs: equation.sub_jaxprs.clone(),
+            effects: equation.effects.clone(),
+        });
+    }
+    let outputs = jaxpr
+        .outvars
+        .iter()
+        .map(|var| {
+            let id = bindings.get(var).copied().ok_or(TraceError::UnresolvedOutvar {
+                tracer_id: TracerId(var.0),
+            })?;
+            Ok(TracerRef {
+                id,
+                aval: state.tracer_aval(id)?.clone(),
+                ctx: Rc::clone(&ctx),
+            })
+        })
+        .collect::<Result<Vec<_>, TraceError>>()?;
+    let frame = state.active_frame_mut()?;
+    frame.equations.extend(equations);
+    frame.last_output_ids = Some(outputs.iter().map(|output| output.id).collect());
+    for effect in &jaxpr.effects {
+        if !frame.effects.contains(effect) {
+            frame.effects.push(effect.clone());
+        }
+    }
+    Ok(outputs)
+}
+
 fn trace_sub_jaxpr_with_avals<F>(
     f: F,
     in_avals: Vec<ShapedArray>,
@@ -7707,12 +7934,20 @@ pub fn infer_equation_output_avals(
         )));
     }
     if equation.sub_jaxprs.is_empty() {
-        return infer_output_avals_with_arity(
+        let outputs = infer_output_avals_with_arity(
             primitive,
             inputs,
             &equation.params,
             equation.outputs.len(),
-        );
+        )?;
+        if outputs.len() != equation.outputs.len() {
+            return Err(invalid(format!(
+                "inferred {} outputs for {} bindings",
+                outputs.len(),
+                equation.outputs.len()
+            )));
+        }
+        return Ok(outputs);
     }
     let outputs = match primitive {
         Primitive::Cond | Primitive::Switch => {
@@ -7846,6 +8081,242 @@ mod tests {
 
     const PACKET_ID: &str = "FJ-P2C-001";
     const SUITE_ID: &str = "fj-trace";
+
+    #[test]
+    fn nested_capture_inputs_preserve_aliases_order_and_concrete_constants() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let weights = Value::vector_f64(&[2.0, 3.0]).unwrap();
+        let graph = super::make_jaxpr_fallible(
+            |outer| {
+                let constant = TracerRef::constant(weights.clone())?;
+                let (closed, captures) = super::trace_with_captures(
+                    |inner| {
+                        let product = inner[0].binary_op(Primitive::Mul, &outer[1])?;
+                        let sum = product.binary_op(Primitive::Add, &outer[1])?;
+                        Ok(vec![
+                            sum.binary_op(Primitive::Add, &constant)?,
+                            outer[0].clone(),
+                        ])
+                    },
+                    vec![scalar.clone()],
+                )?;
+                assert_eq!(
+                    captures.iter().map(TracerRef::id).collect::<Vec<_>>(),
+                    [outer[1].id(), outer[0].id()]
+                );
+                assert_eq!(closed.jaxpr.invars.len(), 3);
+                assert_eq!(closed.const_values, [weights.clone()]);
+                let args = [
+                    outer[0].clone(),
+                    captures[0].clone(),
+                    captures[1].clone(),
+                ];
+                let mut outputs = super::inline_jaxpr(&closed.into_executable_jaxpr(), &args)?;
+                // Finalizing the child must retain the parent's concrete binding.
+                outputs.push(constant);
+                Ok(outputs)
+            },
+            vec![scalar.clone(), scalar.clone()],
+        )
+        .unwrap();
+        let result = fj_interpreters::eval_jaxpr(
+            &graph.into_executable_jaxpr(),
+            &[Value::scalar_f64(4.0), Value::scalar_f64(5.0)],
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            [
+                Value::vector_f64(&[27.0, 28.0]).unwrap(),
+                Value::scalar_f64(4.0),
+                weights
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_capture_only_and_empty_calls_keep_their_output_arity() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = super::make_jaxpr_fallible(
+            |outer| {
+                let (closed, captures) = super::trace_with_captures(
+                    |_| Ok(vec![outer[0].clone(), outer[0].clone()]),
+                    vec![],
+                )?;
+                assert_eq!(captures.len(), 1);
+                let outputs = super::inline_jaxpr(&closed.into_executable_jaxpr(), &captures)?;
+                assert_eq!(outputs.len(), 2);
+                let (empty, captures) = super::trace_with_captures(|_| Ok(vec![]), vec![])?;
+                assert!(captures.is_empty());
+                assert!(empty.jaxpr.outvars.is_empty());
+                assert!(super::inline_jaxpr(&empty.jaxpr, &[])?.is_empty());
+                Ok(outputs)
+            },
+            vec![scalar],
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&graph.jaxpr, &[Value::scalar_f64(7.0)]).unwrap(),
+            [Value::scalar_f64(7.0), Value::scalar_f64(7.0)]
+        );
+    }
+
+    #[test]
+    fn inline_jaxpr_preserves_subgraphs_multi_outputs_and_effects() {
+        let branch = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![Equation {
+                primitive: Primitive::Split,
+                inputs: smallvec::smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec::smallvec![VarId(2), VarId(3)],
+                params: BTreeMap::from([
+                    ("sizes".into(), "1,3".into()),
+                    ("axis".into(), "0".into()),
+                ]),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let mut program = Jaxpr::new(
+            vec![VarId(8), VarId(9)],
+            vec![],
+            vec![VarId(10), VarId(11)],
+            vec![Equation {
+                primitive: Primitive::Cond,
+                inputs: smallvec::smallvec![Atom::Var(VarId(8)), Atom::Var(VarId(9))],
+                outputs: smallvec::smallvec![VarId(10), VarId(11)],
+                params: BTreeMap::new(),
+                effects: vec!["trace_test_effect".into()],
+                sub_jaxprs: vec![branch.clone(), branch],
+            }],
+        );
+        program.effects.push("trace_test_effect".into());
+        let graph = super::make_jaxpr_fallible(
+            |inputs| super::inline_jaxpr(&program, inputs),
+            vec![
+                ShapedArray {
+                    dtype: DType::Bool,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(4),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(graph.jaxpr.effects, program.effects);
+        assert_eq!(graph.jaxpr.equations[0].effects, program.equations[0].effects);
+        assert_eq!(
+            graph.jaxpr.equations[0].sub_jaxprs,
+            program.equations[0].sub_jaxprs
+        );
+        let result = fj_interpreters::eval_jaxpr(
+            &graph.jaxpr,
+            &[
+                Value::Scalar(Literal::Bool(true)),
+                Value::vector_f64(&[2.0, 3.0, 5.0, 7.0]).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            [
+                Value::vector_f64(&[2.0]).unwrap(),
+                Value::vector_f64(&[3.0, 5.0, 7.0]).unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_capture_failure_and_unwind_restore_parent_scope() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = super::make_jaxpr_fallible(
+            |outer| {
+                let mut escaped = None;
+                let failed = super::trace_with_captures(
+                    |inner| {
+                        escaped = Some(inner[0].clone());
+                        Err(TraceError::InvalidAbstractValue)
+                    },
+                    vec![scalar.clone()],
+                );
+                assert!(matches!(failed, Err(TraceError::InvalidAbstractValue)));
+                assert!(matches!(
+                    escaped.unwrap().unary_op(Primitive::Neg),
+                    Err(TraceError::UnboundTracerInput { .. })
+                ));
+                let panicked = catch_unwind(AssertUnwindSafe(|| {
+                    super::trace_with_captures(|_| panic!("nested trace unwind"), vec![])
+                }));
+                assert!(panicked.is_err());
+                let failure = super::trace_with_captures(
+                    |inner| Ok(vec![&inner[0] + &inner[1]]),
+                    vec![
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape::vector(2),
+                        },
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape::vector(3),
+                        },
+                    ],
+                );
+                assert!(failure.is_err());
+                assert_eq!(outer[0].context().borrow().nesting_depth(), 1);
+                Ok(vec![outer[0].binary_op(Primitive::Mul, &outer[0])?])
+            },
+            vec![scalar.clone()],
+        )
+        .unwrap();
+        assert_eq!(graph.jaxpr.equations.len(), 1);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&graph.jaxpr, &[Value::scalar_f64(3.0)]).unwrap(),
+            [Value::scalar_f64(9.0)]
+        );
+    }
+
+    #[test]
+    fn inline_jaxpr_validates_entire_graph_before_appending_equations() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let malformed = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![],
+            vec![Equation {
+                primitive: Primitive::Neg,
+                inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+                outputs: smallvec::smallvec![],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        let graph = super::make_jaxpr_fallible(
+            |inputs| {
+                assert!(super::inline_jaxpr(&malformed, inputs).is_err());
+                Ok(vec![inputs[0].clone()])
+            },
+            vec![scalar],
+        )
+        .unwrap();
+        assert!(graph.jaxpr.equations.is_empty());
+    }
 
     #[test]
     fn recursive_inference_binds_cond_captures_and_rejects_branch_shape_mismatch() {
