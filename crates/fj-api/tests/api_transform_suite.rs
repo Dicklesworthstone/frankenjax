@@ -2110,3 +2110,68 @@ fn api_multi_output_split_vmap_preserves_each_section() {
         [3.0, 4.0, 7.0, 8.0]
     );
 }
+
+#[test]
+fn grouped_attention_keeps_batches_heads_and_masks_independent() {
+    let tensor = |dims: Vec<u32>, data: Vec<f64>| {
+        Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape { dims },
+                data.into_iter().map(fj_core::Literal::from_f64).collect(),
+            )
+            .unwrap(),
+        )
+    };
+    // Two KV heads each serve two adjacent query heads. The two sequence
+    // elements have opposite preferences, and batch 1 has distinct values.
+    let query_row = [0.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0];
+    let log_three = 3.0_f64.ln();
+    let key_row = [0.0, log_three, log_three, 0.0];
+    for batched in [false, true] {
+        let batch: usize = if batched { 2 } else { 1 };
+        let shape = |heads| {
+            if batched {
+                vec![batch as u32, 2, heads, 1]
+            } else {
+                vec![2, heads, 1]
+            }
+        };
+        let q = tensor(shape(4), query_row.repeat(batch));
+        let k = tensor(shape(2), key_row.repeat(batch));
+        let mut values = vec![0.0, 10.0, 4.0, 14.0];
+        if batched {
+            values.extend([100.0, 110.0, 104.0, 114.0]);
+        }
+        let v = tensor(shape(2), values);
+        let mask = Value::Tensor(
+            TensorValue::new(
+                DType::Bool,
+                Shape { dims: vec![2, 2] },
+                [true, true, true, false]
+                    .into_iter()
+                    .map(fj_core::Literal::Bool)
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let out = fj_api::jit_fn(
+            |xs| {
+                Ok(vec![fj_api::nn::dot_product_attention(
+                    &xs[0], &xs[1], &xs[2], Some(&xs[3]),
+                )?])
+            },
+            vec![q, k, v, mask],
+        )
+        .unwrap();
+        let out = out[0].as_tensor().unwrap();
+        assert_eq!(out.shape.dims, shape(4));
+        let data = out.to_f64_vec().unwrap();
+        let expected = [2.0, 3.0, 13.0, 12.0, 0.0, 0.0, 10.0, 10.0];
+        for (batch_id, row) in data.chunks_exact(8).enumerate() {
+            for (&actual, reference) in row.iter().zip(expected) {
+                assert!((actual - (reference + 100.0 * batch_id as f64)).abs() < 1e-10);
+            }
+        }
+    }
+}

@@ -635,23 +635,117 @@ pub mod nn {
         Ok(out)
     }
 
-    /// Scaled dot-product attention (`softmax(Q @ K^T / sqrt(d_k) + mask, axis=-1) @ V`)
-    /// for 2-D `query` (`[T_q, d_k]`), `key` (`[T_k, d_k]`), and `value` (`[T_k, d_v]`).
+    /// Scaled dot-product attention for matrices `[T, H]`, multi-head inputs
+    /// `[T, N, H]`, or batched inputs `[B, T, N, H]`. Key and value may have
+    /// fewer heads than query when the query head count is a multiple of theirs.
+    /// A numeric mask is an additive bias. A boolean mask selects allowed keys.
     pub fn dot_product_attention(
         query: &TracerRef,
         key: &TracerRef,
         value: &TracerRef,
         mask: Option<&TracerRef>,
     ) -> Result<TracerRef, TraceError> {
-        let d_k = query.aval().shape.dims.last().copied().unwrap_or(1).max(1) as f64;
-        let key_t = key.transpose(None)?;
-        let scale = scalar_like(query, 1.0 / d_k.sqrt())?;
-        let mut scores = query.dot(&key_t)?.mul_op(&scale)?;
-        if let Some(m) = mask {
-            scores = scores.add_op(m)?;
+        let invalid = |detail: &str| TraceError::ShapeInferenceFailed {
+            primitive: fj_core::Primitive::DotGeneral,
+            detail: format!("dot_product_attention: {detail}"),
+        };
+        let axes = |tensor: &TracerRef| match tensor.aval().shape.dims.as_slice() {
+            &[t, h] => Ok([1, t, 1, h]),
+            &[t, n, h] => Ok([1, t, n, h]),
+            &[b, t, n, h] => Ok([b, t, n, h]),
+            _ => Err(invalid("expected rank 2, 3 or 4")),
+        };
+        let rank = query.aval().shape.rank();
+        if key.aval().shape.rank() != rank || value.aval().shape.rank() != rank {
+            return Err(invalid("query, key and value must have the same rank"));
+        }
+        if rank == 2 && mask.is_none_or(|m| m.aval().dtype != DType::Bool) {
+            // Preserve the existing matrix fast path and additive-bias behavior.
+            let depth = query.aval().shape.dims[1].max(1);
+            let scale = scalar_like(query, 1.0 / f64::from(depth).sqrt())?;
+            let mut scores = query.dot(&key.transpose(None)?)?.mul_op(&scale)?;
+            if let Some(bias) = mask {
+                scores = scores.add_op(bias)?;
+            }
+            return softmax(&scores, -1)?.dot(value);
+        }
+        let [b, t, n, h] = axes(query)?;
+        let [bk, s, k, hk] = axes(key)?;
+        let [bv, sv, kv, v] = axes(value)?;
+        if b != bk || b != bv || h != hk || s != sv || k != kv {
+            return Err(invalid(
+                "incompatible batch, sequence, head or feature dimensions",
+            ));
+        }
+        if k == 0 || n == 0 || h == 0 || !n.is_multiple_of(k) {
+            return Err(invalid(
+                "expected positive head counts and depth, with query heads divisible by key heads",
+            ));
+        }
+        let dtype = query.aval().dtype;
+        if !matches!(dtype, DType::F64 | DType::F32 | DType::F16 | DType::BF16)
+            || key.aval().dtype != dtype
+            || value.aval().dtype != dtype
+        {
+            return Err(invalid("query, key and value must share a floating dtype"));
+        }
+        let groups = n / k;
+        // Group query heads next to their KV head. Keep K and V at their native
+        // head count for both contractions, without repeating either tensor.
+        let q = query.reshape(&[b, t, k, groups, h])?;
+        let key = key.reshape(&[b, s, k, h])?;
+        let value = value.reshape(&[b, s, k, v])?;
+        let (q, key) = if matches!(dtype, DType::F16 | DType::BF16) {
+            (
+                q.convert_element_type(DType::F32)?,
+                key.convert_element_type(DType::F32)?,
+            )
+        } else {
+            (q, key)
+        };
+        let score_dtype = q.aval().dtype;
+        let mut scores = q
+            .dot_general(&key, &[4], &[3], &[0, 2], &[0, 2])?
+            .transpose(Some(&[0, 1, 3, 2, 4]))?
+            .reshape(&[b, n, t, s])?;
+        scores = scores.mul_op(&scalar_like(&scores, 1.0 / f64::from(h).sqrt())?)?;
+        if let Some(mask) = mask {
+            let shape = &mask.aval().shape.dims;
+            let target = [b, n, t, s];
+            let start = target
+                .len()
+                .checked_sub(shape.len())
+                .ok_or_else(|| invalid("mask has more axes than the attention scores"))?;
+            let dims: Vec<_> = (start..target.len()).collect();
+            let mask = mask.broadcast_in_dim(&target, &dims)?;
+            scores = if mask.aval().dtype == DType::Bool {
+                // A fully masked row has equal finite logits and uniform weights.
+                let limit = if score_dtype == DType::F64 {
+                    f64::MAX
+                } else {
+                    f64::from(f32::MAX)
+                };
+                let fill = scalar_like(&scores, -0.7 * limit)?.broadcast_in_dim(&target, &[])?;
+                mask.select(&scores, &fill)?
+            } else {
+                scores.add_op(&mask.convert_element_type(score_dtype)?)?
+            };
         }
         let weights = softmax(&scores, -1)?;
-        weights.dot(value)
+        let weights = if dtype == score_dtype {
+            weights
+        } else {
+            weights.convert_element_type(dtype)?
+        };
+        let weights = weights.reshape(&[b, k, groups, t, s])?;
+        let result = weights
+            .dot_general(&value, &[4], &[1], &[0, 1], &[0, 2])?
+            .transpose(Some(&[0, 3, 1, 2, 4]))?;
+        let mut out_shape = query.aval().shape.dims.clone();
+        if let Some(depth) = out_shape.last_mut() {
+            *depth = v;
+        }
+        result.reshape(&out_shape)
     }
 
     /// One-hot encoding wrapper on [`TracerRef`].
