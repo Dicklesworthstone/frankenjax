@@ -758,9 +758,10 @@ impl DispatchCompilationCache {
     ) {
         let key = plan.cache_key.clone();
         self.plans.insert(key.clone(), plan);
-        self.lru_store.put_with_evictions(&key, artifact, |evicted| {
-            self.plans.remove(evicted);
-        });
+        self.lru_store
+            .put_with_evictions(&key, artifact, |evicted| {
+                self.plans.remove(evicted);
+            });
     }
 }
 
@@ -3033,7 +3034,11 @@ fn execute_symbolic_grad_vmap(
     }
     let include_value = wants_value_and_grad(compile_options);
     let tail_grads = vmap_tail.iter().filter(|&&t| t == Transform::Grad).count();
-    let primal_count = if tail_grads == 0 { root_jaxpr.outvars.len() } else { 1 };
+    let primal_count = if tail_grads == 0 {
+        root_jaxpr.outvars.len()
+    } else {
+        1
+    };
     if primal_count == 0 || (!include_value && primal_count != 1) {
         return Err(TransformExecutionError::NonScalarGradientOutput.into());
     }

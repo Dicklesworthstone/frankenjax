@@ -582,8 +582,10 @@ mod tests {
                 vec![Atom::Lit(Literal::I64(1))],
                 vec![VarId(output)],
             );
-            call.params
-                .insert("target".to_owned(), "unregistered_empty_cond_test".to_owned());
+            call.params.insert(
+                "target".to_owned(),
+                "unregistered_empty_cond_test".to_owned(),
+            );
             call
         };
         let jaxpr = Jaxpr::new(

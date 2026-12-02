@@ -7578,13 +7578,16 @@ fn batch_jaxpr_with_avals_internal(
         .outvars
         .iter()
         .map(|var| {
-            env.get(var).map(|value| value.mapped).ok_or_else(|| {
-                symbolic_batch_error(format!("unbound output variable v{}", var.0))
-            })
+            env.get(var)
+                .map(|value| value.mapped)
+                .ok_or_else(|| symbolic_batch_error(format!("unbound output variable v{}", var.0)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let output_axes = out_axes.map(<[_]>::to_vec).unwrap_or_else(|| {
-        mapped_outputs.iter().map(|&mapped| mapped.then_some(0)).collect()
+        mapped_outputs
+            .iter()
+            .map(|&mapped| mapped.then_some(0))
+            .collect()
     });
     let mut outputs = Vec::with_capacity(jaxpr.outvars.len());
     for (index, (var, axis)) in jaxpr.outvars.iter().zip(&output_axes).enumerate() {
@@ -8137,14 +8140,21 @@ impl SymbolicBatchBuilder {
             }
         }
         if matches!(selector.aval.dtype, DType::Complex64 | DType::Complex128) {
-            return Err(symbolic_batch_error("conditional selector cannot be complex"));
+            return Err(symbolic_batch_error(
+                "conditional selector cannot be complex",
+            ));
         }
         let programs: Vec<_> = equation
             .sub_jaxprs
             .iter()
             .map(|branch| {
                 let mut program = Jaxpr::new(
-                    branch.constvars.iter().chain(&branch.invars).copied().collect(),
+                    branch
+                        .constvars
+                        .iter()
+                        .chain(&branch.invars)
+                        .copied()
+                        .collect(),
                     Vec::new(),
                     branch.outvars.clone(),
                     branch.equations.clone(),
@@ -8269,6 +8279,161 @@ impl SymbolicBatchBuilder {
         Ok(selected)
     }
 
+    fn scan(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let [body] = equation.sub_jaxprs.as_slice() else {
+            return Err(symbolic_batch_error("scan requires exactly one body"));
+        };
+        let carry_count = body
+            .invars
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| symbolic_batch_error("scan body requires a scanned input"))?;
+        let const_count = body.constvars.len();
+        if inputs.len() != const_count + carry_count + 1
+            || body.outvars.len() < carry_count
+            || equation.outputs.len() != body.outvars.len()
+        {
+            return Err(symbolic_batch_error(
+                "scan input/output binding arity mismatch",
+            ));
+        }
+        if let Some(raw) = equation.params.get("num_carry") {
+            let declared = raw.trim().parse::<usize>().map_err(symbolic_batch_error)?;
+            if declared != carry_count {
+                return Err(symbolic_batch_error(
+                    "scan num_carry does not match the body inputs",
+                ));
+            }
+        }
+        let (captures, state) = inputs.split_at(const_count);
+        let (carries, scanned) = state.split_at(carry_count);
+        let xs = &scanned[0];
+        let mut slice_aval = xs.aval.clone();
+        let time_axis = usize::from(xs.mapped);
+        if slice_aval.shape.rank() <= time_axis {
+            return Err(symbolic_batch_error("scan input requires a time axis"));
+        }
+        slice_aval.shape.dims.remove(time_axis);
+
+        // Captures are ordinary inputs during body transformation, then regain
+        // their constant bindings on the emitted scan. Carry layouts must be
+        // stable across iterations: dependence on a mapped sequence or capture
+        // can reach another carry only after traversing several body steps.
+        let mut program = Jaxpr::new(
+            body.constvars.iter().chain(&body.invars).copied().collect(),
+            Vec::new(),
+            body.outvars.clone(),
+            body.equations.clone(),
+        );
+        program.effects = body.effects.clone();
+        let mut carry_mapped: Vec<_> = carries.iter().map(|value| value.mapped).collect();
+        for _ in 0..=carry_count {
+            let mut body_avals: Vec<_> = captures.iter().map(|value| value.aval.clone()).collect();
+            let mut body_axes: Vec<_> = captures
+                .iter()
+                .map(|value| value.mapped.then_some(0))
+                .collect();
+            for (value, &mapped) in carries.iter().zip(&carry_mapped) {
+                let mut aval = value.aval.clone();
+                if mapped && !value.mapped {
+                    aval.shape.dims.insert(0, self.axis_size);
+                }
+                body_avals.push(aval);
+                body_axes.push(mapped.then_some(0));
+            }
+            body_avals.push(slice_aval.clone());
+            body_axes.push(xs.mapped.then_some(0));
+            let body_avals: Vec<_> = body_avals
+                .into_iter()
+                .map(|aval| fj_core::AbstractValue {
+                    dtype: aval.dtype,
+                    shape: aval.shape,
+                })
+                .collect();
+            let (mut batched_body, mut mapped_outputs) = batch_jaxpr_with_avals_internal(
+                &program,
+                &body_avals,
+                &body_axes,
+                None,
+                self.axis_size as usize,
+            )?;
+            let mut promoted = false;
+            for (mapped, &output_mapped) in carry_mapped.iter_mut().zip(&mapped_outputs) {
+                promoted |= output_mapped && !*mapped;
+                *mapped |= output_mapped;
+            }
+            if promoted {
+                continue;
+            }
+
+            // A mapped carry may be replaced by a shared constant. Broadcast
+            // that result inside the body to retain its loop-carried type;
+            // independent emitted outputs keep their natural shared layout.
+            if mapped_outputs[..carry_count] != carry_mapped {
+                mapped_outputs[..carry_count].copy_from_slice(&carry_mapped);
+                let out_axes: Vec<_> = mapped_outputs
+                    .iter()
+                    .map(|&mapped| mapped.then_some(0))
+                    .collect();
+                batched_body = batch_jaxpr_with_avals(
+                    &program,
+                    &body_avals,
+                    &body_axes,
+                    &out_axes,
+                    self.axis_size as usize,
+                )?;
+            }
+            batched_body.constvars = batched_body.invars.drain(..const_count).collect();
+
+            let mut scan_inputs = captures.to_vec();
+            for (value, &mapped) in carries.iter().zip(&carry_mapped) {
+                if mapped && !value.mapped {
+                    let mut shape = value.aval.shape.dims.clone();
+                    shape.insert(0, self.axis_size);
+                    let dimensions: Vec<_> = (1..shape.len()).collect();
+                    scan_inputs.push(self.broadcast(value, &shape, &dimensions, true)?);
+                } else {
+                    scan_inputs.push(value.clone());
+                }
+            }
+            let mut scan_xs = if xs.mapped {
+                let permutation: Vec<_> =
+                    [1, 0].into_iter().chain(2..xs.aval.shape.rank()).collect();
+                self.transpose(xs, &permutation)?
+            } else {
+                xs.clone()
+            };
+            // This operand has the scan's physical [time, batch, ...] layout.
+            // Pass it directly to the already-batched body without rebatching.
+            scan_xs.mapped = false;
+            scan_inputs.push(scan_xs);
+            let mut adjusted = equation.clone();
+            adjusted.sub_jaxprs = vec![batched_body];
+            let outputs = self.emit_equation(&adjusted, &scan_inputs, false)?;
+            return outputs
+                .into_iter()
+                .zip(mapped_outputs)
+                .enumerate()
+                .map(|(index, (mut value, mapped))| {
+                    if mapped && index >= carry_count {
+                        let permutation: Vec<_> = [1, 0]
+                            .into_iter()
+                            .chain(2..value.aval.shape.rank())
+                            .collect();
+                        value = self.transpose(&value, &permutation)?;
+                    }
+                    value.mapped = mapped;
+                    Ok(value)
+                })
+                .collect();
+        }
+        Err(symbolic_batch_error("scan carry layout did not converge"))
+    }
+
     fn batch_equation(
         &mut self,
         equation: &Equation,
@@ -8301,6 +8466,9 @@ impl SymbolicBatchBuilder {
         if !equation.sub_jaxprs.is_empty() {
             if matches!(equation.primitive, Primitive::Cond | Primitive::Switch) {
                 return self.conditional(equation, inputs, outputs);
+            }
+            if equation.primitive == Primitive::Scan {
+                return self.scan(equation, inputs);
             }
             return Err(BatchError::NoBatchRule(equation.primitive));
         }
@@ -8389,6 +8557,49 @@ impl SymbolicBatchBuilder {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.emit_equation(&adjusted, &promoted, true)
+            }
+            Primitive::Split => {
+                let raw_axis = equation.params.get("axis").map_or(Ok(0), |raw| {
+                    raw.trim().parse::<i64>().map_err(symbolic_batch_error)
+                })?;
+                let axis = symbolic_batch_axis(raw_axis, input.logical_shape()?.rank())?;
+                adjusted
+                    .params
+                    .insert("axis".to_owned(), (axis + 1).to_string());
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::DynamicSlice => {
+                if !input.mapped || inputs[1..].iter().any(|value| value.mapped) {
+                    return Err(BatchError::NoBatchRule(equation.primitive));
+                }
+                let mut sizes = output.shape.dims.clone();
+                sizes.insert(0, self.axis_size);
+                adjusted
+                    .params
+                    .insert("slice_sizes".to_owned(), format_csv(&sizes));
+                let mut arguments =
+                    vec![input.clone(), SymbolicBatchValue::literal(Literal::I64(0))];
+                arguments.extend_from_slice(&inputs[1..]);
+                self.emit_equation(&adjusted, &arguments, true)
+            }
+            Primitive::DynamicUpdateSlice => {
+                if inputs.len() < 2 || inputs[2..].iter().any(|value| value.mapped) {
+                    return Err(BatchError::NoBatchRule(equation.primitive));
+                }
+                let mut arguments = Vec::with_capacity(inputs.len() + 1);
+                for value in &inputs[..2] {
+                    if value.mapped {
+                        arguments.push(value.clone());
+                    } else {
+                        let mut shape = value.aval.shape.dims.clone();
+                        shape.insert(0, self.axis_size);
+                        let dimensions: Vec<_> = (1..shape.len()).collect();
+                        arguments.push(self.broadcast(value, &shape, &dimensions, true)?);
+                    }
+                }
+                arguments.push(SymbolicBatchValue::literal(Literal::I64(0)));
+                arguments.extend_from_slice(&inputs[2..]);
+                self.emit_equation(&adjusted, &arguments, true)
             }
             Primitive::Slice => {
                 let rank = input.logical_shape()?.rank();
@@ -9458,6 +9669,413 @@ mod tests {
         );
     }
 
+    fn symbolic_scan_program(reverse: bool, length: u32) -> Jaxpr {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_scan};
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        make_jaxpr_fallible(
+            |args| {
+                let (mut carries, ys) = trace_scan(
+                    &[&args[0], &args[1], &args[2]],
+                    &args[4],
+                    |carry, x| {
+                        let scaled = x.mul_op(&args[3])?;
+                        let next_a = carry[0].add_op(&scaled)?;
+                        let next_b = carry[1].add_op(&carry[0])?;
+                        let one = TracerRef::literal(Literal::from_f64(1.0))?;
+                        let next_shared = carry[2].add_op(&one)?;
+                        Ok((
+                            vec![next_a.clone(), next_b.clone(), next_shared.clone()],
+                            vec![next_a, next_b, next_shared, args[3].clone()],
+                        ))
+                    },
+                    reverse,
+                )?;
+                carries.extend(ys);
+                Ok(carries)
+            },
+            vec![
+                scalar.clone(),
+                scalar.clone(),
+                scalar.clone(),
+                scalar,
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(length),
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr()
+    }
+
+    #[test]
+    fn symbolic_batch_scan_carry_fixed_point_preserves_captures_and_shared_outputs() {
+        for reverse in [false, true] {
+            let graph = symbolic_scan_program(reverse, 3);
+            for axes in [
+                [None, None, None, Some(0), None],
+                [None, None, None, None, Some(1)],
+                [None, None, None, Some(0), Some(1)],
+            ] {
+                let args = vec![
+                    Value::scalar_f64(1.0),
+                    Value::scalar_f64(2.0),
+                    Value::scalar_f64(10.0),
+                    if axes[3].is_some() {
+                        make_f64_tensor(&[2], &[2.0, 3.0])
+                    } else {
+                        Value::scalar_f64(2.0)
+                    },
+                    if axes[4].is_some() {
+                        make_f64_tensor(&[3, 2], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0])
+                    } else {
+                        make_f64_tensor(&[3], &[1.0, 2.0, 3.0])
+                    },
+                ];
+                let out_axes = [
+                    Some(0),
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(0),
+                    None,
+                    axes[3].is_some().then_some(1),
+                ];
+                let batched = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &axes,
+                    &out_axes,
+                    2,
+                )
+                .unwrap();
+                let actual = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+                let lanes: Vec<_> = (0..2)
+                    .map(|lane| {
+                        let sliced: Vec<_> = args
+                            .iter()
+                            .zip(axes)
+                            .map(|(value, axis)| match axis {
+                                Some(axis) => slice_batched_value(
+                                    &move_batch_dim_to_front(value, axis).unwrap(),
+                                    lane,
+                                )
+                                .unwrap(),
+                                None => value.clone(),
+                            })
+                            .collect();
+                        fj_interpreters::eval_jaxpr(&graph, &sliced).unwrap()
+                    })
+                    .collect();
+                for (index, axis) in out_axes.into_iter().enumerate() {
+                    let expected = match axis {
+                        Some(axis) => {
+                            let values: Vec<_> =
+                                lanes.iter().map(|outputs| outputs[index].clone()).collect();
+                            let stacked = Value::Tensor(TensorValue::stack_axis0(&values).unwrap());
+                            move_batch_dim_from_front(&stacked, axis).unwrap()
+                        }
+                        None => {
+                            assert_eq!(lanes[0][index], lanes[1][index]);
+                            lanes[0][index].clone()
+                        }
+                    };
+                    assert_eq!(actual[index], expected, "reverse={reverse}, output={index}");
+                }
+                assert_eq!(
+                    batched
+                        .equations
+                        .iter()
+                        .filter(|eq| eq.primitive == Primitive::Scan)
+                        .count(),
+                    1,
+                    "batching must retain one compact scan rather than expand its time steps"
+                );
+                if !reverse && axes[3].is_some() && axes[4].is_some() {
+                    assert_eq!(actual[0], make_f64_tensor(&[2], &[13.0, 46.0]));
+                    assert_eq!(actual[1], make_f64_tensor(&[2], &[13.0, 44.0]));
+                    assert_eq!(actual[2], Value::scalar_f64(13.0));
+                    assert_eq!(
+                        actual[3],
+                        make_f64_tensor(&[3, 2], &[3.0, 13.0, 7.0, 28.0, 13.0, 46.0])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_scan_handles_zero_time_and_batch_dimensions() {
+        for reverse in [false, true] {
+            for (length, batch) in [(0, 2), (3, 0)] {
+                let graph = symbolic_scan_program(reverse, length);
+                let args = vec![
+                    Value::scalar_f64(1.0),
+                    Value::scalar_f64(2.0),
+                    Value::scalar_f64(10.0),
+                    make_f64_tensor(&[batch], &vec![2.0; batch as usize]),
+                    make_f64_tensor(&[length, batch], &[]),
+                ];
+                let batched = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &[None, None, None, Some(0), Some(1)],
+                    &[Some(0), Some(0), None, Some(1), Some(0), None, Some(1)],
+                    batch as usize,
+                )
+                .unwrap();
+                let actual = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+                let shared_ys: Vec<_> = if reverse {
+                    (1..=length)
+                        .rev()
+                        .map(|step| 10.0 + f64::from(step))
+                        .collect()
+                } else {
+                    (1..=length).map(|step| 10.0 + f64::from(step)).collect()
+                };
+                assert_eq!(
+                    actual,
+                    vec![
+                        make_f64_tensor(&[batch], &vec![1.0; batch as usize]),
+                        make_f64_tensor(&[batch], &vec![2.0; batch as usize]),
+                        Value::scalar_f64(10.0 + f64::from(length)),
+                        make_f64_tensor(&[length, batch], &[]),
+                        make_f64_tensor(&[batch, length], &[]),
+                        make_f64_tensor(&[length], &shared_ys),
+                        make_f64_tensor(&[length, batch], &[]),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_scan_broadcasts_shared_replacements_of_mapped_carries() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_scan};
+        let graph = make_jaxpr_fallible(
+            |args| {
+                let (mut carries, ys) = trace_scan(
+                    &[&args[0]],
+                    &args[1],
+                    |carry, x| {
+                        let seven = TracerRef::literal(Literal::from_f64(7.0))?;
+                        Ok((vec![seven], vec![carry[0].clone(), x.clone()]))
+                    },
+                    false,
+                )?;
+                carries.extend(ys);
+                Ok(carries)
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(3),
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            make_f64_tensor(&[2], &[3.0, 4.0]),
+            make_f64_tensor(&[3], &[1.0, 2.0, 3.0]),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(0), None],
+            &[Some(0), Some(1), None],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![
+                make_f64_tensor(&[2], &[7.0, 7.0]),
+                make_f64_tensor(&[3, 2], &[3.0, 4.0, 7.0, 7.0, 7.0, 7.0]),
+                args[1].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_shared_dynamic_indices_and_split_preserve_each_lane() {
+        let graph = Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4), VarId(5), VarId(6), VarId(7)],
+            vec![
+                Equation {
+                    primitive: Primitive::DynamicSlice,
+                    inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(3))],
+                    outputs: smallvec![VarId(4)],
+                    params: BTreeMap::from([("slice_sizes".to_owned(), "2".to_owned())]),
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                },
+                Equation {
+                    primitive: Primitive::DynamicUpdateSlice,
+                    inputs: smallvec![
+                        Atom::Var(VarId(1)),
+                        Atom::Var(VarId(2)),
+                        Atom::Var(VarId(3)),
+                    ],
+                    outputs: smallvec![VarId(5)],
+                    params: BTreeMap::new(),
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                },
+                Equation {
+                    primitive: Primitive::Split,
+                    inputs: smallvec![Atom::Var(VarId(5))],
+                    outputs: smallvec![VarId(6), VarId(7)],
+                    params: BTreeMap::from([
+                        ("axis".to_owned(), "-1".to_owned()),
+                        ("sizes".to_owned(), "1,3".to_owned()),
+                    ]),
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                },
+            ],
+        );
+        for axes in [
+            [Some(0), None, None],
+            [None, Some(0), None],
+            [Some(0), Some(0), None],
+        ] {
+            for index in [-1, 1, 9] {
+                let args = vec![
+                    if axes[0].is_some() {
+                        make_f64_tensor(&[2, 4], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+                    } else {
+                        make_f64_tensor(&[4], &[1.0, 2.0, 3.0, 4.0])
+                    },
+                    if axes[1].is_some() {
+                        make_f64_tensor(&[2, 2], &[9.0, 10.0, 11.0, 12.0])
+                    } else {
+                        make_f64_tensor(&[2], &[9.0, 10.0])
+                    },
+                    Value::scalar_i64(index),
+                ];
+                let out_axes = [axes[0], Some(0), Some(0), Some(0)];
+                let batched = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &axes,
+                    &out_axes,
+                    2,
+                )
+                .unwrap();
+                let actual = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+                let lanes: Vec<_> = (0..2)
+                    .map(|lane| {
+                        let sliced: Vec<_> = args
+                            .iter()
+                            .zip(axes)
+                            .map(|(value, axis)| match axis {
+                                Some(_) => slice_batched_value(value, lane).unwrap(),
+                                None => value.clone(),
+                            })
+                            .collect();
+                        fj_interpreters::eval_jaxpr(&graph, &sliced).unwrap()
+                    })
+                    .collect();
+                for (output, axis) in out_axes.into_iter().enumerate() {
+                    let expected = if axis.is_some() {
+                        let values: Vec<_> =
+                            lanes.iter().map(|lane| lane[output].clone()).collect();
+                        Value::Tensor(TensorValue::stack_axis0(&values).unwrap())
+                    } else {
+                        assert_eq!(lanes[0][output], lanes[1][output]);
+                        lanes[0][output].clone()
+                    };
+                    assert_eq!(actual[output], expected);
+                }
+            }
+        }
+
+        let indexed_args = vec![
+            make_f64_tensor(&[2, 4], &[1.0; 8]),
+            make_f64_tensor(&[2, 2], &[2.0; 4]),
+            make_i64_vector(&[0, 1]),
+        ];
+        assert!(matches!(
+            batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&indexed_args),
+                &[Some(0), Some(0), Some(0)],
+                &[Some(0); 4],
+                2,
+            ),
+            Err(BatchError::NoBatchRule(Primitive::DynamicSlice))
+        ));
+    }
+
+    #[test]
+    fn symbolic_batch_scan_gradient_graph_remains_vectorizable() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible, trace_scan};
+        let graph = make_jaxpr_fallible(
+            |args| {
+                let (carries, _) = trace_scan(
+                    &[&args[0]],
+                    &args[1],
+                    |carry, x| Ok((vec![carry[0].add_op(&x.square()?)?], vec![])),
+                    false,
+                )?;
+                Ok(carries)
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(3),
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let gradient = fj_ad::build_grad_jaxpr_with_avals(
+            &graph,
+            &[1],
+            &symbolic_batch_input_avals(&[
+                Value::scalar_f64(0.0),
+                make_f64_tensor(&[3], &[0.0; 3]),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            gradient
+                .equations
+                .iter()
+                .any(|eq| eq.primitive == Primitive::Split)
+        );
+        let args = vec![
+            Value::scalar_f64(0.0),
+            make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &gradient,
+            &symbolic_batch_input_avals(&args),
+            &[None, Some(0)],
+            &[Some(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(&[2, 3], &[2.0, 4.0, 6.0, 8.0, 10.0, 12.0])]
+        );
+    }
+
     #[test]
     fn symbolic_batch_rejects_invalid_axes_effects_and_unsupported_mapped_rules() {
         let identity = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
@@ -9537,7 +10155,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            batched.equations.iter().filter(|eq| eq.primitive == Primitive::Cond).count(),
+            batched
+                .equations
+                .iter()
+                .filter(|eq| eq.primitive == Primitive::Cond)
+                .count(),
             1,
         );
         assert_eq!(
@@ -9580,7 +10202,9 @@ mod tests {
     fn symbolic_batch_switch_retains_shared_selector_and_batches_nested_captures() {
         use fj_trace::{ShapedArray, make_jaxpr_fallible, trace_cond, trace_switch};
         type Branch<'a> = Box<
-            dyn FnOnce(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>
+            dyn FnOnce(
+                    &[fj_trace::TracerRef],
+                ) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>
                 + 'a,
         >;
         let scalar = ShapedArray {
@@ -9638,7 +10262,12 @@ mod tests {
             2,
         )
         .unwrap();
-        assert!(batched.equations.iter().any(|eq| eq.primitive == Primitive::Switch));
+        assert!(
+            batched
+                .equations
+                .iter()
+                .any(|eq| eq.primitive == Primitive::Switch)
+        );
         assert_eq!(
             fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
             vec![make_f64_tensor(&[2], &[7.0, -2.0])],
@@ -9755,7 +10384,11 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(fj_interpreters::eval_jaxpr(&empty, &[indices]).unwrap().is_empty());
+        assert!(
+            fj_interpreters::eval_jaxpr(&empty, &[indices])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn make_switch_branch_identity_jaxpr() -> Jaxpr {
