@@ -2,6 +2,8 @@
 
 from collections import OrderedDict as _OrderedDict
 from functools import wraps as _wraps
+from inspect import Parameter as _Parameter, signature as _signature
+from operator import index as _index
 from weakref import WeakSet as _WeakSet
 
 
@@ -13,18 +15,105 @@ _value_and_grad_immediate = value_and_grad
 _vmap_immediate = vmap
 
 
-def jit(target, args=_jit_missing):
+def _jit_static_parameters(target, argnums, argnames):
+    """Resolve static selectors once, before tracing any calls."""
+    if argnums is None:
+        numbers = ()
+    else:
+        try:
+            numbers = (_index(argnums),)
+        except TypeError:
+            numbers = tuple(_index(number) for number in argnums)
+    names = () if argnames is None else (argnames,) if isinstance(argnames, str) else tuple(argnames)
+    if any(not isinstance(name, str) for name in names):
+        raise TypeError("static_argnames must be a string or an iterable of strings")
+    if not numbers and not names:
+        return (), frozenset(), ()
+    try:
+        parameters = tuple(_signature(target).parameters.values())
+    except (TypeError, ValueError):
+        # Some native callables have no inspectable signature. Their explicit
+        # selectors still work, but names and positions cannot be inferred.
+        return numbers, frozenset(names), numbers
+
+    positions = tuple(
+        parameter for parameter in parameters
+        if parameter.kind in (_Parameter.POSITIONAL_ONLY, _Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    variadic = any(parameter.kind == _Parameter.VAR_POSITIONAL for parameter in parameters)
+    required_positions = tuple(
+        number for number in numbers if variadic and (number < 0 or number >= len(positions))
+    )
+    if not variadic:
+        if any(number < -len(positions) or number >= len(positions) for number in numbers):
+            raise ValueError(
+                f"static_argnums={numbers} is invalid for {len(positions)} positional parameters"
+            )
+        numbers = tuple(number % len(positions) for number in numbers)
+
+    if argnums is None:
+        numbers = tuple(
+            index for index, parameter in enumerate(positions)
+            if parameter.kind == _Parameter.POSITIONAL_OR_KEYWORD and parameter.name in names
+        )
+    elif argnames is None:
+        names = tuple(
+            parameter.name for index, parameter in enumerate(positions)
+            if parameter.kind == _Parameter.POSITIONAL_OR_KEYWORD and index in numbers
+        )
+
+    by_name = {parameter.name: parameter for parameter in parameters}
+    accepts_keywords = any(parameter.kind == _Parameter.VAR_KEYWORD for parameter in parameters)
+    for name in names:
+        parameter = by_name.get(name)
+        if parameter is None and accepts_keywords:
+            continue
+        if parameter is None or parameter.kind not in (
+            _Parameter.POSITIONAL_OR_KEYWORD, _Parameter.KEYWORD_ONLY, _Parameter.VAR_KEYWORD
+        ):
+            raise ValueError(f"invalid static_argnames entry {name!r} for this callable")
+    return numbers, frozenset(names), required_positions
+
+
+def _jit_static_value(value, argument):
+    if isinstance(value, Tracer):
+        raise ValueError(f"static argument {argument} must be concrete, got a Tracer")
+    try:
+        hash(value)
+    except TypeError as error:
+        raise ValueError(f"static argument {argument} must be hashable and immutable") from error
+    # Python considers 1 == True == 1.0. Those values can choose different
+    # Python branches while tracing, so their types belong in the key too.
+    return type(value), value
+
+
+def jit(target=_jit_missing, args=_jit_missing, *, static_argnums=None, static_argnames=None):
     """Compile a callable lazily, or execute the existing jit(target, args) form.
 
     The callable form supports positional and keyword argument trees, specializes
     on their structure, leaf shapes and dtypes, and preserves the output tree.
-    Each wrapper retains its 128 most recently used specializations.
+    static_argnums and static_argnames keep selected arguments as concrete
+    Python values during tracing. They must be immutable and hashable; changing
+    them creates a new specialization. If only one selector is supplied, names
+    and positions are inferred from the callable's signature. Each wrapper
+    retains its 128 most recently used specializations across all static values.
     """
+    if target is _jit_missing:
+        if args is not _jit_missing:
+            raise TypeError("jit requires a target when args are provided")
+        return lambda function: jit(
+            function, static_argnums=static_argnums, static_argnames=static_argnames
+        )
     if args is not _jit_missing:
+        if static_argnums is not None or static_argnames is not None:
+            raise TypeError("static arguments require the jit(callable, ...)(...) form")
         return _jit_immediate(target, args)
     if not callable(target):
         raise TypeError("jit(target) requires a callable")
 
+    numbers, names, required_positions = _jit_static_parameters(
+        target, static_argnums, static_argnames
+    )
     cache = _OrderedDict()
 
     def trace(positional, keywords):
@@ -32,9 +121,41 @@ def jit(target, args=_jit_missing):
 
     @_wraps(target)
     def compiled(*positional, **keywords):
-        if _jit_inline():
+        inline = _jit_inline()
+        if not numbers and not names:
+            if inline:
+                return target(*positional, **keywords)
+            return _jit_cached(trace, (positional, keywords), cache)
+
+        if any(number < -len(positional) or number >= len(positional) for number in required_positions):
+            raise ValueError("static_argnums refers to a missing positional argument")
+        static_positions = {
+            number % len(positional) for number in numbers
+            if -len(positional) <= number < len(positional)
+        }
+        fixed_positions = {index: positional[index] for index in sorted(static_positions)}
+        fixed_keywords = {name: keywords[name] for name in sorted(names & keywords.keys())}
+        key = (
+            tuple((index, _jit_static_value(value, index)) for index, value in fixed_positions.items()),
+            tuple((name, _jit_static_value(value, name)) for name, value in fixed_keywords.items()),
+        )
+        if inline:
             return target(*positional, **keywords)
-        return _jit_cached(trace, (positional, keywords), cache)
+        dynamic_positions = tuple(
+            value for index, value in enumerate(positional) if index not in static_positions
+        )
+        dynamic_keywords = {name: value for name, value in keywords.items() if name not in names}
+        positional_count = len(positional)
+
+        def specialized(dynamic_args, dynamic_kwargs):
+            leaves = iter(dynamic_args)
+            full_args = tuple(
+                fixed_positions[index] if index in fixed_positions else next(leaves)
+                for index in range(positional_count)
+            )
+            return target(*full_args, **dynamic_kwargs, **fixed_keywords)
+
+        return _jit_cached(specialized, (dynamic_positions, dynamic_keywords), cache, key)
 
     def clear_cache():
         # A trace already in progress may finish against its old cache.

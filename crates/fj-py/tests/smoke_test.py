@@ -497,6 +497,139 @@ def test_jit_add():
     print("✓ jit(add2)(3, 4) = 7")
 
 
+def test_callable_jit_static_arguments():
+    traces = []
+
+    @fj.jit(static_argnames="mode")
+    def choose(x, mode):
+        traces.append(mode)
+        return {"value": x * x if mode == "square" else x + 1.0, "aux": None}
+
+    assert choose(2.0, "square")["value"].item() == 4.0
+    assert choose(3.0, "square")["value"].item() == 9.0
+    assert traces == ["square"]
+    assert choose(3.0, "linear")["value"].item() == 4.0
+    assert choose(4.0, "square")["value"].item() == 16.0
+    assert traces == ["square", "linear"]
+    assert choose(3.0, mode="square")["value"].item() == 9.0
+    assert choose(3.0, mode="square")["aux"] is None
+
+    shaped = fj.jit(lambda x, shape: x.reshape(shape), static_argnums=1)
+    x = fj.PyValue.vector_f64([1.0, 2.0, 3.0, 4.0])
+    assert shaped(x, (2, 2)).shape == (2, 2)
+    assert shaped(x, shape=(4, 1)).shape == (4, 1)
+
+    def repeat(x, n=2):
+        result = x
+        for _ in range(1, n):
+            result = result + x
+        return result
+
+    repeated = fj.jit(repeat, static_argnums=-1)
+    assert repeated(3.0).item() == 6.0
+    assert repeated(3.0, 3).item() == 9.0
+    assert repeated(3.0, n=4).item() == 12.0
+    assert fj.grad(lambda x: repeated(x, n=4))(3.0).item() == 4.0
+    assert fj.jit(lambda x: choose(x, "square")["value"])(5.0).item() == 25.0
+
+    @fj.jit(static_argnames="mode")
+    def keyword_only(x, *, mode):
+        return x * x if mode else -x
+
+    assert keyword_only(2.0, mode=True).item() == 4.0
+    assert keyword_only(2.0, mode=False).item() == -2.0
+    print("✓ callable jit specializes shapes, modes, defaults and nested transforms")
+
+
+def test_callable_jit_static_cache_identity_and_lifetime():
+    traces = []
+
+    def typed(x, mode):
+        traces.append(type(mode))
+        offset = 1.0 if type(mode) is int else 2.0 if type(mode) is bool else 3.0
+        return x + offset
+
+    compiled = fj.jit(typed, static_argnums=1)
+    for mode, expected in [(1, 3.0), (True, 4.0), (1.0, 5.0)]:
+        assert compiled(2.0, mode).item() == expected
+        assert compiled(3.0, mode).item() == expected + 1.0
+    assert traces == [int, bool, float]
+    compiled.clear_cache()
+    assert compiled(2.0, 1).item() == 3.0
+    assert len(traces) == 4
+    fj.clear_caches()
+    assert compiled(2.0, 1).item() == 3.0
+    assert len(traces) == 5
+
+    # Supplying both selectors suppresses name/position inference. Positional
+    # n stays dynamic here, even though the keyword form would be static.
+    dynamic_traces = []
+
+    def multiply(x, n):
+        dynamic_traces.append(None)
+        return x * n
+
+    dynamic = fj.jit(multiply, static_argnums=(), static_argnames="n")
+    assert dynamic(2.0, 2.0).item() == 4.0
+    assert dynamic(2.0, 3.0).item() == 6.0
+    assert len(dynamic_traces) == 1
+
+    bounded_traces = []
+
+    def scaled(x, n):
+        bounded_traces.append(n)
+        return x * (n + 1)
+
+    bounded = fj.jit(scaled, static_argnums=1)
+    for n in range(129):
+        assert bounded(2.0, n).item() == 2.0 * (n + 1)
+    assert len(bounded_traces) == 129
+    assert bounded(3.0, 128).item() == 387.0
+    assert len(bounded_traces) == 129
+    assert bounded(2.0, 0).item() == 2.0
+    assert len(bounded_traces) == 130  # Oldest specialization was evicted.
+    print("✓ static JIT cache distinguishes types and remains bounded and resettable")
+
+
+def test_callable_jit_static_argument_errors():
+    def function(x, n):
+        return x * n
+
+    for options in [
+        {"static_argnums": 2}, {"static_argnums": -3},
+        {"static_argnames": "missing"}, {"static_argnames": [1]},
+    ]:
+        try:
+            fj.jit(function, **options)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"invalid static selectors accepted: {options}")
+
+    compiled = fj.jit(function, static_argnums=1)
+    try:
+        fj.jit(lambda *xs: xs[0], static_argnums=10)(2.0)
+    except ValueError as exc:
+        assert "positional" in str(exc)
+    else:
+        raise AssertionError("missing variadic static argument accepted")
+    for unhashable in [[1], {"n": 1}, np.array(1), fj.PyValue.scalar_i64(1)]:
+        try:
+            compiled(2.0, unhashable)
+        except ValueError as exc:
+            assert "hashable" in str(exc)
+        else:
+            raise AssertionError("mutable static argument accepted")
+
+    try:
+        fj.jit(lambda x: compiled(2.0, x))(3.0)
+    except (ValueError, RuntimeError) as exc:
+        assert "concrete" in str(exc)
+    else:
+        raise AssertionError("outer tracer accepted as a static argument")
+    print("✓ static JIT rejects invalid selectors and non-concrete or mutable values")
+
+
 def test_make_jaxpr_generic():
     """Test generic ProgramSpec-backed make_jaxpr entrypoint."""
     square = fj.make_jaxpr("square")
@@ -1680,6 +1813,9 @@ if __name__ == "__main__":
     test_environment_info()
     test_value_scalar()
     test_jit_add()
+    test_callable_jit_static_arguments()
+    test_callable_jit_static_cache_identity_and_lifetime()
+    test_callable_jit_static_argument_errors()
     test_make_jaxpr_generic()
     test_grad_square()
     test_jvp_square()

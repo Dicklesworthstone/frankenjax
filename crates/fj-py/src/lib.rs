@@ -5876,16 +5876,17 @@ fn _jit_inline() -> PyResult<bool> {
     Ok(active_scope_bool("disable_jit", false))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (trace, packed, cache, static_key=None))]
 fn _jit_cached(
     py: Python<'_>,
     trace: &Bound<'_, PyAny>,
     packed: &Bound<'_, PyTuple>,
     cache: &Bound<'_, PyDict>,
+    static_key: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let args = PythonCallArgs::from_python(packed.as_any())?;
     let mut leaves = args.leaves.iter();
-    let mut parts = Vec::new();
+    let mut parts = vec![static_key.unwrap_or_else(|| py.None())];
     for tree in args.trees.iter() {
         tree.append_jit_signature(py, &mut leaves, &mut parts)?;
     }
@@ -10329,6 +10330,120 @@ for function in (lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(),
         assert "deleted" in str(error)
     else:
         raise AssertionError("reduction accepted a deleted array")
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_jit_static_arguments_preserve_cache_and_transform_semantics() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+@fj.jit(static_argnames="mode")
+def choose(x, mode):
+    traces.append(mode)
+    return {"value": x * x if mode == "square" else x + 1.0, "aux": None}
+assert choose(2.0, "square")["value"].item() == 4.0
+with fj.no_tracing(True):
+    assert choose(3.0, "square")["value"].item() == 9.0
+assert traces == ["square"]
+assert choose(3.0, "linear")["value"].item() == 4.0
+assert choose(4.0, "square")["value"].item() == 16.0
+assert traces == ["square", "linear"]
+assert choose(3.0, mode="square")["value"].item() == 9.0
+assert choose(3.0, mode="square")["aux"] is None
+assert fj.grad(lambda x: choose(x, "square")["value"])(3.0).item() == 6.0
+
+shaped = fj.jit(lambda x, shape: x.reshape(shape), static_argnums=1)
+x = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0])
+assert shaped(x, (2, 2)).shape == (2, 2)
+assert shaped(x, shape=(4, 1)).shape == (4, 1)
+
+def repeat(x, n=2):
+    result = x
+    for _ in range(1, n):
+        result = result + x
+    return result
+repeated = fj.jit(repeat, static_argnums=-1)
+assert repeated(3.0).item() == 6.0
+assert repeated(3.0, 3).item() == 9.0
+assert repeated(3.0, n=4).item() == 12.0
+assert fj.jit(lambda x: repeated(x, n=4))(3.0).item() == 12.0
+assert fj.grad(lambda x: repeated(x, n=4))(3.0).item() == 4.0
+
+typed_traces = []
+def typed(x, mode):
+    typed_traces.append(type(mode))
+    return x + (1.0 if type(mode) is int else 2.0 if type(mode) is bool else 3.0)
+compiled = fj.jit(typed, static_argnums=1)
+for mode, expected in [(1, 3.0), (True, 4.0), (1.0, 5.0)]:
+    assert compiled(2.0, mode).item() == expected
+    assert compiled(3.0, mode).item() == expected + 1.0
+assert typed_traces == [int, bool, float]
+compiled.clear_cache()
+assert compiled(2.0, 1).item() == 3.0
+assert len(typed_traces) == 4
+
+dynamic_traces = []
+def multiply(x, n):
+    dynamic_traces.append(None)
+    return x * n
+dynamic = fj.jit(multiply, static_argnums=(), static_argnames="n")
+assert dynamic(2.0, 2.0).item() == 4.0
+assert dynamic(2.0, 3.0).item() == 6.0
+assert len(dynamic_traces) == 1
+
+bounded_traces = []
+def scaled(x, n):
+    bounded_traces.append(n)
+    return x * (n + 1)
+bounded = fj.jit(scaled, static_argnums=1)
+for n in range(129):
+    assert bounded(2.0, n).item() == 2.0 * (n + 1)
+assert bounded(3.0, 128).item() == 387.0
+assert len(bounded_traces) == 129
+assert bounded(2.0, 0).item() == 2.0
+assert len(bounded_traces) == 130
+
+for options in [{"static_argnums": 2}, {"static_argnums": -3},
+                {"static_argnames": "missing"}, {"static_argnames": [1]}]:
+    try:
+        fj.jit(multiply, **options)
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError("invalid static selectors accepted")
+try:
+    fj.jit(lambda *xs: xs[0], static_argnums=10)(2.0)
+except ValueError as error:
+    assert "positional" in str(error)
+else:
+    raise AssertionError("missing variadic static argument accepted")
+for unhashable in [[1], {"n": 1}, fj.Array.scalar_i64(1)]:
+    try:
+        compiled(2.0, unhashable)
+    except ValueError as error:
+        assert "hashable" in str(error)
+    else:
+        raise AssertionError("mutable static argument accepted")
+try:
+    fj.jit(lambda x: compiled(2.0, x))(3.0)
+except (ValueError, RuntimeError) as error:
+    assert "concrete" in str(error)
+else:
+    raise AssertionError("outer tracer accepted as a static argument")
 "#
                 ),
                 Some(&globals),
