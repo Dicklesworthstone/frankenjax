@@ -688,10 +688,10 @@ pub mod nn {
             primitive: fj_core::Primitive::DotGeneral,
             detail: format!("dot_product_attention: {detail}"),
         };
-        let axes = |tensor: &TracerRef| match tensor.aval().shape.dims.as_slice() {
-            &[t, h] => Ok([1, t, 1, h]),
-            &[t, n, h] => Ok([1, t, n, h]),
-            &[b, t, n, h] => Ok([b, t, n, h]),
+        let axes = |tensor: &TracerRef| match *tensor.aval().shape.dims.as_slice() {
+            [t, h] => Ok([1, t, 1, h]),
+            [t, n, h] => Ok([1, t, n, h]),
+            [b, t, n, h] => Ok([b, t, n, h]),
             _ => Err(invalid("expected rank 2, 3 or 4")),
         };
         let rank = query.aval().shape.rank();

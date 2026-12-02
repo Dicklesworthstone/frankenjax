@@ -15328,9 +15328,9 @@ fn dot_accumulate_contiguous(
     rhs: &[Literal],
 ) -> Result<Literal, EvalError> {
     match output_kind {
-        DotOutputKind::Bool => dot_accumulate(primitive, output_kind, lhs.len(), |i| {
-            (lhs[i], rhs[i])
-        }),
+        DotOutputKind::Bool => {
+            dot_accumulate(primitive, output_kind, lhs.len(), |i| (lhs[i], rhs[i]))
+        }
         DotOutputKind::Integral(dtype) => {
             if matches!(dtype, DType::U32 | DType::U64) {
                 let mut sum = 0_u64;
@@ -16984,8 +16984,7 @@ fn promote_bool_dot_inputs(inputs: &[Value]) -> Result<Cow<'_, [Value]>, EvalErr
         _ => return Ok(Cow::Borrowed(inputs)),
     };
     let params = BTreeMap::from([("new_dtype".to_owned(), format!("{target:?}"))]);
-    let converted =
-        crate::eval_convert_element_type(std::slice::from_ref(&inputs[mask]), &params)?;
+    let converted = crate::eval_convert_element_type(std::slice::from_ref(&inputs[mask]), &params)?;
     let mut promoted = inputs.to_vec();
     promoted[mask] = converted;
     Ok(Cow::Owned(promoted))
@@ -17004,7 +17003,8 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
 
     let inputs = promote_bool_dot_inputs(inputs)?;
     if let (Value::Tensor(lhs), Value::Tensor(rhs)) = (&inputs[0], &inputs[1])
-        && lhs.rank() > 0 && rhs.rank() > 0
+        && lhs.rank() > 0
+        && rhs.rank() > 0
     {
         return eval_tensor_dot(primitive, lhs, rhs);
     }
@@ -17016,7 +17016,9 @@ pub(crate) fn eval_dot(inputs: &[Value]) -> Result<Value, EvalError> {
         crate::eval_primitive(Primitive::Mul, &inputs, &BTreeMap::new())?
     };
     match product {
-        Value::Tensor(t) if t.rank() == 0 => dot_output_value(t.dtype, Vec::new(), vec![t.elements[0]]),
+        Value::Tensor(t) if t.rank() == 0 => {
+            dot_output_value(t.dtype, Vec::new(), vec![t.elements[0]])
+        }
         other => Ok(other),
     }
 }
@@ -30297,11 +30299,14 @@ mod tests {
             }
         }
         let ints = |values: [i64; 2]| {
-            Value::Tensor(TensorValue::new(
-                DType::I32,
-                Shape { dims: vec![2] },
-                values.map(Literal::I64).to_vec(),
-            ).unwrap())
+            Value::Tensor(
+                TensorValue::new(
+                    DType::I32,
+                    Shape { dims: vec![2] },
+                    values.map(Literal::I64).to_vec(),
+                )
+                .unwrap(),
+            )
         };
         let vectors = [ints([i64::from(i32::MAX), 2]), ints([2, 1])];
         let contract = BTreeMap::from([
@@ -30309,7 +30314,10 @@ mod tests {
             ("rhs_contracting_dims".to_owned(), "0".to_owned()),
         ]);
         assert_eq!(eval_dot(&vectors).unwrap(), Value::scalar_i32(0));
-        assert_eq!(eval_dot_general(&vectors, &contract).unwrap(), Value::scalar_i32(0));
+        assert_eq!(
+            eval_dot_general(&vectors, &contract).unwrap(),
+            Value::scalar_i32(0)
+        );
         let args = [Value::scalar_bool(true), bool_tensor(&[2], &[false, true])];
         assert_eq!(eval_dot_general(&args, &params).unwrap(), args[1]);
         for pair in [

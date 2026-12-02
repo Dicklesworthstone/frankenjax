@@ -4591,12 +4591,9 @@ mod tests {
                 assert_eq!(result.residual_avals[0].dtype, DType::F64);
                 let mut incompatible = in_avals;
                 incompatible[1].shape.dims[0] = 5;
-                let err = partial_eval_jaxpr_typed(
-                    &jaxpr,
-                    &[false, false, true],
-                    Some(&incompatible),
-                )
-                .expect_err("cannot stage a mismatched contraction as a residual");
+                let err =
+                    partial_eval_jaxpr_typed(&jaxpr, &[false, false, true], Some(&incompatible))
+                        .expect_err("cannot stage a mismatched contraction as a residual");
                 assert!(err.to_string().contains("contracting dim size mismatch"));
                 Ok(vec![])
             },

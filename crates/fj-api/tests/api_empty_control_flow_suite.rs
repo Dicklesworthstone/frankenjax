@@ -128,9 +128,10 @@ fn lazy_integer_branch(return_invalid: bool) -> Jaxpr {
     // This call infers the capture's scalar type, but evaluating it requires
     // a registered target. Integer division by zero produces a value.
     let mut missing = equation(Primitive::CustomCall, vec![var(10)], &[14]);
-    missing
-        .params
-        .insert("target".to_owned(), "unregistered_empty_cond_test".to_owned());
+    missing.params.insert(
+        "target".to_owned(),
+        "unregistered_empty_cond_test".to_owned(),
+    );
     Jaxpr::new(
         vec![VarId(11)],
         vec![VarId(10)],

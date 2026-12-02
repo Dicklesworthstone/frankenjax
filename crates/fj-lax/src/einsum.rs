@@ -235,7 +235,9 @@ pub fn einsum2(
         ));
     }
     let broadcast = |term: &str, shape: &[usize]| {
-        term.chars().zip(shape).any(|(c, &dim)| dim != index_dims[&c])
+        term.chars()
+            .zip(shape)
+            .any(|(c, &dim)| dim != index_dims[&c])
     };
     if !broadcast(sub_a, a_shape) && !broadcast(sub_b, b_shape) {
         // A contiguous, optionally batched matrix product can use the GEMM kernels.
@@ -258,7 +260,9 @@ pub fn einsum2(
         // product whose free (M) / contracted (K) / free (N) roles are each a group of
         // already-aligned axes (e.g. "abcd,cdef->abef"). A is [M,K] and B is [K,N]
         // contiguous, so reshape is a no-op; route to matmul_2d.
-        if let Some(fast) = try_einsum2_matmul_grouped(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+        if let Some(fast) =
+            try_einsum2_matmul_grouped(sub_a, sub_b, sub_out, a, a_shape, b, b_shape)
+        {
             return Ok(fast);
         }
         // General fast path: any remaining distinct-label contraction (interleaved
@@ -267,7 +271,9 @@ pub fn einsum2(
         // run as one cache-blocked GEMM per batch slice, replacing the O(out·sum)
         // strided odometer below. Returns `None` (→ odometer) for diagonal/trace
         // (repeated labels) or single-operand reductions.
-        if let Some(fast) = try_einsum2_matmul_general(sub_a, sub_b, sub_out, a, a_shape, b, b_shape) {
+        if let Some(fast) =
+            try_einsum2_matmul_general(sub_a, sub_b, sub_out, a, a_shape, b, b_shape)
+        {
             return Ok(fast);
         }
     }
@@ -1747,7 +1753,8 @@ mod tests {
     fn ellipses_align_from_the_right_and_named_labels_broadcast() {
         let a = [1., 2., 3., 4., 5., 6., 7., 8.];
         let b = [1., 0., 0., 1., 1., 1.];
-        let (out, shape) = einsum2("...IJ,...JK->...IK", &a, &[2, 1, 2, 2], &b, &[3, 2, 1]).unwrap();
+        let (out, shape) =
+            einsum2("...IJ,...JK->...IK", &a, &[2, 1, 2, 2], &b, &[3, 2, 1]).unwrap();
         assert_eq!(shape, [2, 3, 2, 1]);
         assert_eq!(out, [1., 3., 2., 4., 3., 7., 5., 7., 6., 8., 11., 15.]);
         assert_eq!(
@@ -1757,7 +1764,10 @@ mod tests {
         let (traces, shape) = einsum1("i...i", &a, &[2, 2, 2]).unwrap();
         assert_eq!(shape, [2]);
         assert_eq!(traces, [7., 11.]);
-        assert_eq!(einsum2("...i,i->...", &[], &[2, 0], &[3.], &[1]).unwrap().0, [0., 0.]);
+        assert_eq!(
+            einsum2("...i,i->...", &[], &[2, 0], &[3.], &[1]).unwrap().0,
+            [0., 0.]
+        );
     }
 
     #[test]

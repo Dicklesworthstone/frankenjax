@@ -1067,9 +1067,27 @@ impl SimpleTraceContext {
                 }
                 infer_dot_general(inputs, params)
             }
+            // Magnitude preserves shape but removes the imaginary component.
+            // AD uses this aval to seed real cotangents for complex inputs.
+            Primitive::Abs => {
+                if inputs.len() != 1 {
+                    return Err(TraceError::ShapeInferenceFailed {
+                        primitive,
+                        detail: format!("expected 1 input, got {}", inputs.len()),
+                    });
+                }
+                let dtype = match inputs[0].dtype {
+                    DType::Complex64 => DType::F32,
+                    DType::Complex128 => DType::F64,
+                    dtype => dtype,
+                };
+                Ok(vec![ShapedArray {
+                    dtype,
+                    shape: inputs[0].shape.clone(),
+                }])
+            }
             // Unary elementwise: output shape = input shape
             Primitive::Neg
-            | Primitive::Abs
             | Primitive::Exp
             | Primitive::Log
             | Primitive::Sqrt
@@ -11284,6 +11302,46 @@ mod tests {
                 Ok(Vec::new())
             },
         );
+    }
+
+    #[test]
+    fn test_infer_abs_shape_and_real_result_dtype() {
+        for (input_dtype, output_dtype) in [
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+            (DType::F32, DType::F32),
+            (DType::F64, DType::F64),
+            (DType::I32, DType::I32),
+        ] {
+            for shape in [
+                Shape::scalar(),
+                Shape { dims: vec![2, 3] },
+                Shape::vector(0),
+            ] {
+                let input = ShapedArray {
+                    dtype: input_dtype,
+                    shape: shape.clone(),
+                };
+                let outputs = SimpleTraceContext::infer_primitive_output_avals(
+                    Primitive::Abs,
+                    &[input],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(
+                    outputs,
+                    vec![ShapedArray {
+                        dtype: output_dtype,
+                        shape
+                    }]
+                );
+            }
+        }
+        assert!(SimpleTraceContext::infer_primitive_output_avals(
+            Primitive::Abs,
+            &[],
+            &BTreeMap::new(),
+        ).is_err());
     }
 
     #[test]

@@ -211,6 +211,82 @@ fn assert_values(value: &Value, expected: &[f64]) {
 }
 
 #[test]
+fn composed_elementwise_gradients_preserve_signed_and_boundary_derivatives() {
+    let remainder = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2)],
+        vec![equation(Primitive::Rem, &[0, 1], 2)],
+    );
+    let args = vec![Value::scalar_f64(-5.5), Value::scalar_f64(2.0)];
+    let eager = grad(remainder.clone()).call(args.clone()).unwrap();
+    assert_values(&eager[0], &[1.0]);
+    assert_values(&eager[1], &[2.0]);
+    for transforms in [
+        vec![Transform::Jit, Transform::Grad],
+        vec![Transform::Grad, Transform::Jit],
+    ] {
+        let response = compose(remainder.clone(), transforms)
+            .with_grad_argnums(&[0, 1])
+            .call_with_evidence(args.clone())
+            .unwrap();
+        assert_eq!(response.outputs, eager);
+        response.composition_proof.verify().unwrap();
+    }
+
+    let clamp = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Clamp,
+            inputs: smallvec![
+                Atom::Lit(Literal::from_f64(0.0)),
+                Atom::Var(VarId(0)),
+                Atom::Lit(Literal::from_f64(1.0))
+            ],
+            outputs: smallvec![VarId(1)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let batched = compose(
+        clamp,
+        vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+    )
+    .call(vec![tensor(DType::F64, &[5], &[-1.0, 0.0, 0.5, 1.0, 2.0])])
+    .unwrap();
+    assert_values(&batched[0], &[0.0, 0.0, 1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn complex_magnitude_keeps_real_gradient_and_curvature_through_public_transforms() {
+    let norm = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3)],
+        vec![
+            equation(Primitive::Complex, &[0, 1], 2),
+            equation(Primitive::Abs, &[2], 3),
+        ],
+    );
+    let args = vec![Value::scalar_f64(3.0), Value::scalar_f64(4.0)];
+    let gradient = compose(norm.clone(), vec![Transform::Jit, Transform::Grad])
+        .with_grad_argnums(&[0, 1])
+        .call_with_evidence(args.clone())
+        .unwrap();
+    gradient.composition_proof.verify().unwrap();
+    assert_eq!(gradient.outputs.len(), 2);
+    for (value, expected) in gradient.outputs.iter().zip([0.6, 0.8]) {
+        assert_eq!(value.dtype(), DType::F64);
+        assert_values(value, &[expected]);
+    }
+    let curvature = hessian(norm).call(args).unwrap();
+    assert_values(&curvature, &[0.128, -0.096, -0.096, 0.072]);
+}
+
+#[test]
 fn compiled_nested_grad_differentiates_a_captured_scan_without_finite_differences() {
     // c_0 = 1, c_{i+1} = w*c_i + x_i, loss = c_final^2.
     // At w=2, xs=[1,2], loss=64, dloss/dw=80, d2loss/dw2=82.

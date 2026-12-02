@@ -88,9 +88,9 @@ pub fn einsum(subscripts: &str, operands: &[TracerRef]) -> Result<TracerRef, Tra
                 let mut order = others;
                 order.extend([i, j]);
                 value = permute(&value, &order)?;
-                let square = n
-                    .checked_mul(n)
-                    .ok_or_else(|| invalid("einsum diagonal exceeds the u32 flattened dimension"))?;
+                let square = n.checked_mul(n).ok_or_else(|| {
+                    invalid("einsum diagonal exceeds the u32 flattened dimension")
+                })?;
                 shape.push(square);
                 value = value.reshape(&shape)?;
                 let mut strides = vec![1; shape.len()];
@@ -117,9 +117,10 @@ pub fn einsum(subscripts: &str, operands: &[TracerRef]) -> Result<TracerRef, Tra
             .iter()
             .enumerate()
             .filter_map(|(axis, label)| {
-                let shared = prepared.iter().enumerate().any(|(j, (_, other))| {
-                    j != i && other.contains(label)
-                });
+                let shared = prepared
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (_, other))| j != i && other.contains(label));
                 (!output.contains(label) && !shared).then_some(axis as i64)
             })
             .collect();
@@ -199,16 +200,20 @@ fn choose_pair(
             let mut shared = false;
             let mut result_size = 1_u128;
             let mut multiplies = 1_u128;
-            for &label in left.iter().chain(right.iter().filter(|v| !left.contains(v))) {
+            for &label in left
+                .iter()
+                .chain(right.iter().filter(|v| !left.contains(v)))
+            {
                 let extent = sizes[&label] as u128;
                 multiplies = multiplies.saturating_mul(extent);
                 let paired = left.contains(&label) && right.contains(&label);
                 shared |= paired;
                 let survives = !paired
                     || output.contains(&label)
-                    || terms.iter().enumerate().any(|(k, (_, labels))| {
-                        k != i && k != j && labels.contains(&label)
-                    });
+                    || terms
+                        .iter()
+                        .enumerate()
+                        .any(|(k, (_, labels))| k != i && k != j && labels.contains(&label));
                 if survives {
                     result_size = result_size.saturating_mul(extent);
                 }
@@ -237,7 +242,15 @@ mod tests {
     use fj_core::{Shape, TensorValue, Value};
 
     fn tensor(shape: &[u32], data: &[f64]) -> Value {
-        Value::Tensor(TensorValue::new_f64_values(Shape { dims: shape.to_vec() }, data.to_vec()).unwrap())
+        Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape {
+                    dims: shape.to_vec(),
+                },
+                data.to_vec(),
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -273,7 +286,11 @@ mod tests {
         let a = tensor(&[2, 2], &[1., 2., 3., 4.]);
         let b = tensor(&[2], &[1., 3.]);
         let c = tensor(&[2, 2], &[2., 5., 4., 7.]);
-        let out = jit_fn(|xs| Ok(vec![einsum("...i,...i,...i->...", xs)?]), vec![a, b, c]).unwrap();
+        let out = jit_fn(
+            |xs| Ok(vec![einsum("...i,...i,...i->...", xs)?]),
+            vec![a, b, c],
+        )
+        .unwrap();
         assert_eq!(out, vec![tensor(&[2], &[32., 96.])]);
     }
 
@@ -282,15 +299,24 @@ mod tests {
         let args = vec![tensor(&[0], &[]), tensor(&[2], &[f64::NAN, f64::INFINITY])];
         let out = jit_fn(|xs| Ok(vec![einsum("i,j->j", xs)?]), args.clone()).unwrap();
         assert_eq!(out, vec![tensor(&[2], &[0., 0.])]);
-        let loss = crate::trace_jaxpr_for_values(|xs| Ok(vec![einsum("i,j->", xs)?]), &args).unwrap();
+        let loss =
+            crate::trace_jaxpr_for_values(|xs| Ok(vec![einsum("i,j->", xs)?]), &args).unwrap();
         let grads = crate::grad(loss).with_argnums(&[0, 1]).call(args).unwrap();
         assert_eq!(grads, vec![tensor(&[0], &[]), tensor(&[2], &[0., 0.])]);
     }
 
     #[test]
     fn einsum_promotes_boolean_before_unilateral_reduction() {
-        let a = Value::Tensor(TensorValue::new(DType::Bool, Shape { dims: vec![3, 2] },
-            [true, false, true, true, false, false].map(fj_core::Literal::Bool).to_vec()).unwrap());
+        let a = Value::Tensor(
+            TensorValue::new(
+                DType::Bool,
+                Shape { dims: vec![3, 2] },
+                [true, false, true, true, false, false]
+                    .map(fj_core::Literal::Bool)
+                    .to_vec(),
+            )
+            .unwrap(),
+        );
         let weights = tensor(&[2], &[2., 5.]);
         let out = jit_fn(|xs| Ok(vec![einsum("ij,j->j", xs)?]), vec![a, weights]).unwrap();
         assert_eq!(out, vec![tensor(&[2], &[4., 5.])]);

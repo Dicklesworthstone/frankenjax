@@ -10965,11 +10965,18 @@ mod tests {
     #[test]
     fn qr_applies_small_coefficients_for_large_householder_vectors() {
         for dtype in [DType::F64, DType::Complex128] {
-            let phase = if dtype == DType::F64 { (1.0, 0.0) } else { (0.0, 1.0) };
+            let phase = if dtype == DType::F64 {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            };
             let data = [
-                complex_mul((3e10, 0.0), phase), (0.0, 0.0),
-                complex_mul((4e10, 0.0), phase), (0.0, 0.0),
-                (0.0, 0.0), (1.0, 0.0),
+                complex_mul((3e10, 0.0), phase),
+                (0.0, 0.0),
+                complex_mul((4e10, 0.0), phase),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (1.0, 0.0),
             ];
             let a = complex_matrix_to_value(3, 2, &data, dtype).unwrap();
             let factors = eval_qr(&[a], &BTreeMap::new()).unwrap();
@@ -10983,8 +10990,8 @@ mod tests {
                     );
                     let expected = data[2 * i + j];
                     assert!(
-                        complex_abs(complex_sub(actual, expected)) <=
-                            1e-14 * complex_abs(expected).max(1.0),
+                        complex_abs(complex_sub(actual, expected))
+                            <= 1e-14 * complex_abs(expected).max(1.0),
                         "{dtype:?} QR[{i},{j}] = {actual:?}, expected {expected:?}"
                     );
                 }
