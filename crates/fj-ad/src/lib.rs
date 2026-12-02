@@ -15601,34 +15601,62 @@ fn emit_symbolic_jvp_equation(
     if eqn.primitive == Primitive::While && eqn.sub_jaxprs.len() == 2 {
         let cond_jaxpr = &eqn.sub_jaxprs[0];
         let body_jaxpr = &eqn.sub_jaxprs[1];
-        if !cond_jaxpr.constvars.is_empty() || !body_jaxpr.constvars.is_empty() {
-            return Err(AdError::UnsupportedPrimitive(Primitive::While));
+        let cond_consts = cond_jaxpr.constvars.len();
+        let body_consts = body_jaxpr.constvars.len();
+        let const_count = cond_consts + body_consts;
+        let carry_count = p_out.len();
+        if p_in.len() != const_count + carry_count
+            || cond_jaxpr.invars.len() != carry_count
+            || cond_jaxpr.outvars.len() != 1
+            || body_jaxpr.invars.len() != carry_count
+            || body_jaxpr.outvars.len() != carry_count
+        {
+            return Err(AdError::EvalFailed(
+                "while JVP condition/body input/output arity mismatch".to_owned(),
+            ));
         }
-        let jvp_body = if let Some(avals) = var_avals {
-            let body_inputs = p_in
+        // Body captures participate in differentiation just like carry inputs.
+        // Condition captures only choose the executed iteration count, whose
+        // discrete dependence is not differentiated.
+        let body_program = bind_sub_jaxpr_consts_as_invars(body_jaxpr);
+        let mut jvp_body = if let Some(avals) = var_avals {
+            let body_inputs = p_in[cond_consts..const_count]
                 .iter()
+                .chain(&p_in[const_count..])
                 .map(|atom| symbolic_atom_aval(atom, avals))
                 .collect::<Result<Vec<_>, _>>()?;
-            build_jvp_jaxpr_with_avals(body_jaxpr, &body_inputs)?
+            build_jvp_jaxpr_with_avals(&body_program, &body_inputs)?
         } else {
-            build_jvp_jaxpr(body_jaxpr)?
+            build_jvp_jaxpr(&body_program)?
         };
+        let primal_count = body_consts + carry_count;
+        let (body_primals, body_tangents) = jvp_body.invars.split_at(primal_count);
+        let differentiated_consts = body_primals[..body_consts]
+            .iter()
+            .chain(&body_tangents[..body_consts])
+            .copied()
+            .collect();
+        let differentiated_carries = body_primals[body_consts..]
+            .iter()
+            .chain(&body_tangents[body_consts..])
+            .copied()
+            .collect();
+        jvp_body.constvars = differentiated_consts;
+        jvp_body.invars = differentiated_carries;
         let mut jvp_cond = cond_jaxpr.clone();
-        for cond_next_var in (max_var_id_in_jaxpr(&jvp_cond) + 1..).take(p_in.len()) {
+        for cond_next_var in (max_var_id_in_jaxpr(&jvp_cond) + 1..).take(carry_count) {
             jvp_cond.invars.push(VarId(cond_next_var));
         }
-        let mut loop_inputs = SmallVec::<[Atom; 4]>::with_capacity(2 * p_in.len());
-        for a in p_in {
-            loop_inputs.push(a.clone());
-        }
-        for da in &t_in {
-            loop_inputs.push(da.clone());
-        }
+        let loop_inputs = p_in[..const_count]
+            .iter()
+            .chain(&t_in[cond_consts..const_count])
+            .chain(&p_in[const_count..])
+            .chain(&t_in[const_count..])
+            .cloned()
+            .collect();
         let mut loop_outputs = SmallVec::<[VarId; 2]>::with_capacity(2 * p_out.len());
         let mut tangent_vars = Vec::with_capacity(p_out.len());
-        for _ in 0..p_out.len() {
-            loop_outputs.push(builder.fresh_var());
-        }
+        loop_outputs.extend_from_slice(p_out);
         for _ in 0..p_out.len() {
             let tv = builder.fresh_var();
             loop_outputs.push(tv);
@@ -16431,7 +16459,12 @@ fn build_jvp_jaxpr_internal(
     }
 
     for eqn in &jaxpr.equations {
-        builder.equations.push(eqn.clone());
+        // A functional while JVP emits the original primal results together
+        // with the tangent carries in one loop. Replaying the primal loop here
+        // would execute every condition/body twice.
+        if eqn.primitive != Primitive::While || eqn.sub_jaxprs.len() != 2 {
+            builder.equations.push(eqn.clone());
+        }
         builder.const_dtype = var_avals.and_then(|avals| {
             eqn.outputs
                 .first()
@@ -22939,6 +22972,89 @@ mod tests {
             .unwrap(),
             vec![Value::scalar_f32(16.0), Value::scalar_f32(32.0)]
         );
+    }
+
+    #[test]
+    fn symbolic_typed_jvp_while_preserves_captures_and_nested_directions() {
+        for dtype in [DType::F32, DType::F64] {
+            let scalar = |x| shaped_ad_value(dtype, &[], &[x]);
+            let vector = |xs: &[f64]| shaped_ad_value(dtype, &[2], xs);
+            let inputs = [vector(&[2.0, 3.0]), scalar(2.0), Value::scalar_i64(3)];
+            let graph = fj_trace::make_jaxpr_fallible(
+                |args| {
+                    let zero = fj_trace::TracerRef::literal(Literal::I64(0))?;
+                    let result = fj_trace::trace_while_loop(
+                        &[&zero, &args[0]],
+                        |carry| carry[0].lt(&args[2]),
+                        |carry| {
+                            let one = fj_trace::TracerRef::literal(Literal::I64(1))?;
+                            Ok(vec![
+                                carry[0].add_op(&one)?,
+                                carry[1].mul_op(&args[1])?.add_op(&args[0])?,
+                            ])
+                        },
+                        Some(8),
+                    )?;
+                    Ok(vec![result[1].clone()])
+                },
+                inputs
+                    .iter()
+                    .map(fj_trace::ShapedArray::from_value)
+                    .collect(),
+            )
+            .unwrap()
+            .into_executable_jaxpr();
+            let avals = symbolic_input_avals(&inputs);
+            let forward = build_jvp_jaxpr_with_avals(&graph, &avals).unwrap();
+            forward.validate_well_formed().unwrap();
+            assert_eq!(
+                forward
+                    .equations
+                    .iter()
+                    .filter(|eq| eq.primitive == Primitive::While)
+                    .count(),
+                1,
+                "a JVP must run one paired primal/tangent loop"
+            );
+            let directions = [vector(&[1.0, -1.0]), scalar(0.5), Value::scalar_i64(0)];
+            let args = [inputs.to_vec(), directions.to_vec()].concat();
+            let outputs = fj_interpreters::eval_jaxpr(&forward, &args).unwrap();
+            // y = (1 + a + a^2 + a^3) x, so at a=2 its coefficient is
+            // 15, first derivative 17, and second derivative 14.
+            assert_eq!(outputs, vec![vector(&[30.0, 45.0]), vector(&[32.0, 10.5])]);
+            let concrete = jvp(&graph, &inputs, &directions).unwrap();
+            assert_eq!(outputs[0], concrete.primals[0]);
+            assert_eq!(outputs[1], concrete.tangents[0]);
+
+            let nested =
+                build_jvp_jaxpr_with_avals(&forward, &symbolic_input_avals(&args)).unwrap();
+            nested.validate_well_formed().unwrap();
+            let outer_direction = [
+                vector(&[0.0, 0.0]),
+                scalar(1.0),
+                Value::scalar_i64(0),
+                vector(&[0.0, 0.0]),
+                scalar(0.0),
+                Value::scalar_i64(0),
+            ];
+            let outputs = fj_interpreters::eval_jaxpr(
+                &nested,
+                &[args.clone(), outer_direction.to_vec()].concat(),
+            )
+            .unwrap();
+            assert_eq!(outputs[2], vector(&[34.0, 51.0]));
+            assert_eq!(outputs[3], vector(&[31.0, 4.0]));
+
+            let mut zero_iterations = args.clone();
+            zero_iterations[2] = Value::scalar_i64(0);
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&forward, &zero_iterations).unwrap(),
+                vec![inputs[0].clone(), directions[0].clone()]
+            );
+            let mut over_budget = args;
+            over_budget[2] = Value::scalar_i64(9);
+            assert!(fj_interpreters::eval_jaxpr(&forward, &over_budget).is_err());
+        }
     }
 
     #[test]
