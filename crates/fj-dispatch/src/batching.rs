@@ -7912,6 +7912,313 @@ impl SymbolicBatchBuilder {
         self.emit_equation(equation, &aligned, true)
     }
 
+    fn promote_batch(
+        &mut self,
+        value: &SymbolicBatchValue,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        if value.mapped {
+            return Ok(value.clone());
+        }
+        let mut shape = value.aval.shape.dims.clone();
+        shape.insert(0, self.axis_size);
+        let dimensions: Vec<_> = (1..shape.len()).collect();
+        self.broadcast(value, &shape, &dimensions, true)
+    }
+
+    fn index_iota(
+        &mut self,
+        shape: &[u32],
+        dimension: usize,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        self.emit_one(
+            Primitive::BroadcastedIota,
+            &[],
+            BTreeMap::from([
+                ("shape".to_owned(), format_csv(shape)),
+                ("dimension".to_owned(), dimension.to_string()),
+                ("dtype".to_owned(), "I64".to_owned()),
+            ]),
+            true,
+        )
+    }
+
+    fn index_binary(
+        &mut self,
+        primitive: Primitive,
+        left: &SymbolicBatchValue,
+        right: &SymbolicBatchValue,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        self.emit_one(
+            primitive,
+            &[left.clone(), right.clone()],
+            BTreeMap::new(),
+            left.mapped || right.mapped,
+        )
+    }
+
+    fn index_as_i64(
+        &mut self,
+        value: &SymbolicBatchValue,
+        saturate_unsigned: bool,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        let mut value = value.clone();
+        if value.aval.dtype == DType::U64 {
+            if !saturate_unsigned {
+                // Native Gather/Scatter reject U64 values above i64::MAX.
+                // A cast or clip here would erase that runtime validation.
+                return Err(symbolic_batch_error(
+                    "mapped indexed operands require indices representable by a signed dtype",
+                ));
+            }
+            value = self.index_binary(
+                Primitive::Min,
+                &value,
+                &SymbolicBatchValue::literal(Literal::U64(i64::MAX as u64)),
+            )?;
+        }
+        match value.aval.dtype {
+            DType::I64 => Ok(value),
+            DType::Bool | DType::I32 | DType::U32 | DType::U64 => self.emit_one(
+                Primitive::ConvertElementType,
+                std::slice::from_ref(&value),
+                BTreeMap::from([("new_dtype".to_owned(), "I64".to_owned())]),
+                value.mapped,
+            ),
+            _ => Err(symbolic_batch_error("indices must have integral dtype")),
+        }
+    }
+
+    fn dynamic_start(
+        &mut self,
+        value: &SymbolicBatchValue,
+        dimension: u32,
+        window: u32,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        let index = self.index_as_i64(value, true)?;
+        let zero = SymbolicBatchValue::literal(Literal::I64(0));
+        let negative = self.index_binary(Primitive::Lt, &index, &zero)?;
+        // Only negative values need the relative-to-end adjustment. Limiting
+        // this addition to nonpositive inputs also avoids overflow in an
+        // unselected branch when the original index is i64::MAX.
+        let negative_part = self.index_binary(Primitive::Min, &index, &zero)?;
+        let adjusted = self.index_binary(
+            Primitive::Add,
+            &negative_part,
+            &SymbolicBatchValue::literal(Literal::I64(i64::from(dimension))),
+        )?;
+        let adjusted = self.emit_one(
+            Primitive::Select,
+            &[negative, adjusted, index],
+            BTreeMap::new(),
+            value.mapped,
+        )?;
+        let nonnegative = self.index_binary(Primitive::Max, &adjusted, &zero)?;
+        self.index_binary(
+            Primitive::Min,
+            &nonnegative,
+            &SymbolicBatchValue::literal(Literal::I64(i64::from(dimension - window))),
+        )
+    }
+
+    /// Flatten each lane's window indices, using O(rank) equations. The
+    /// runtime index tensor has the output window's shape; the graph itself
+    /// never grows with the number of lanes or window elements.
+    fn dynamic_window_indices(
+        &mut self,
+        operand_shape: &[u32],
+        window_shape: &[u32],
+        starts: &[SymbolicBatchValue],
+        mapped_operand: bool,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        let mut shape = vec![self.axis_size];
+        shape.extend_from_slice(window_shape);
+        let zero = SymbolicBatchValue::literal(Literal::I64(0));
+        let mut indices = self.broadcast(&zero, &shape, &[], true)?;
+        let mut stride = 1_u32;
+        for axis in (0..operand_shape.len()).rev() {
+            let start =
+                self.dynamic_start(&starts[axis], operand_shape[axis], window_shape[axis])?;
+            let dimensions = if start.mapped { vec![0] } else { Vec::new() };
+            let start = self.broadcast(&start, &shape, &dimensions, true)?;
+            let coordinate = self.index_iota(&shape, axis + 1)?;
+            let offset = self.index_binary(Primitive::Add, &start, &coordinate)?;
+            let offset = self.index_binary(
+                Primitive::Mul,
+                &offset,
+                &SymbolicBatchValue::literal(Literal::I64(i64::from(stride))),
+            )?;
+            indices = self.index_binary(Primitive::Add, &indices, &offset)?;
+            stride = stride.checked_mul(operand_shape[axis]).ok_or_else(|| {
+                symbolic_batch_error("flattened indexed operand exceeds the dimension range")
+            })?;
+        }
+        if mapped_operand {
+            let lanes = self.index_iota(&shape, 0)?;
+            let offsets = self.index_binary(
+                Primitive::Mul,
+                &lanes,
+                &SymbolicBatchValue::literal(Literal::I64(i64::from(stride))),
+            )?;
+            indices = self.index_binary(Primitive::Add, &indices, &offsets)?;
+        }
+        Ok(indices)
+    }
+
+    fn mapped_dynamic_slice(
+        &mut self,
+        inputs: &[SymbolicBatchValue],
+        output: &fj_trace::ShapedArray,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let operand = &inputs[0];
+        let operand_shape = operand.logical_shape()?;
+        let mut shape = vec![self.axis_size];
+        shape.extend_from_slice(&output.shape.dims);
+        if shape.contains(&0) {
+            let zero = SymbolicBatchValue::literal(symbolic_batch_zero(output.dtype));
+            return Ok(vec![self.broadcast(&zero, &shape, &[], true)?]);
+        }
+        let flat_size = symbolic_batch_flat_length(&operand.aval.shape.dims)?;
+        let mut flat = self.reshape(operand, &[flat_size])?;
+        flat.mapped = false;
+        let indices = self.dynamic_window_indices(
+            &operand_shape.dims,
+            &output.shape.dims,
+            &inputs[1..],
+            operand.mapped,
+        )?;
+        Ok(vec![self.emit_one(
+            Primitive::Gather,
+            &[flat, indices],
+            BTreeMap::from([("slice_sizes".to_owned(), "1".to_owned())]),
+            true,
+        )?])
+    }
+
+    fn mapped_dynamic_update_slice(
+        &mut self,
+        inputs: &[SymbolicBatchValue],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let operand_shape = inputs[0].logical_shape()?;
+        let update_shape = inputs[1].logical_shape()?;
+        let operand = self.promote_batch(&inputs[0])?;
+        if self.axis_size == 0 || update_shape.dims.contains(&0) {
+            return Ok(vec![operand]);
+        }
+        let update = self.promote_batch(&inputs[1])?;
+        let flat_size = symbolic_batch_flat_length(&operand.aval.shape.dims)?;
+        let mut flat = self.reshape(&operand, &[flat_size])?;
+        flat.mapped = false;
+        let indices = self.dynamic_window_indices(
+            &operand_shape.dims,
+            &update_shape.dims,
+            &inputs[2..],
+            true,
+        )?;
+        let scattered = self.emit_one(
+            Primitive::Scatter,
+            &[flat, indices, update],
+            BTreeMap::from([("mode".to_owned(), "overwrite".to_owned())]),
+            false,
+        )?;
+        let mut result = self.reshape(&scattered, &operand.aval.shape.dims)?;
+        result.mapped = true;
+        Ok(vec![result])
+    }
+
+    fn lane_indices(
+        &mut self,
+        indices: &SymbolicBatchValue,
+        dimension: u32,
+        clip: bool,
+    ) -> Result<SymbolicBatchValue, BatchError> {
+        let indices = self.index_as_i64(indices, false)?;
+        let indices = self.promote_batch(&indices)?;
+        let zero = SymbolicBatchValue::literal(Literal::I64(0));
+        let bound = SymbolicBatchValue::literal(Literal::I64(i64::from(dimension)));
+        let lower = self.index_binary(Primitive::Max, &indices, &zero)?;
+        let clipped = self.index_binary(
+            Primitive::Min,
+            &lower,
+            &SymbolicBatchValue::literal(Literal::I64(i64::from(dimension - 1))),
+        )?;
+        let lanes = self.index_iota(&indices.aval.shape.dims, 0)?;
+        let offsets = self.index_binary(Primitive::Mul, &lanes, &bound)?;
+        let flattened = self.index_binary(Primitive::Add, &clipped, &offsets)?;
+        if clip {
+            return Ok(flattened);
+        }
+        let nonnegative = self.index_binary(Primitive::Ge, &indices, &zero)?;
+        let in_range = self.index_binary(Primitive::Lt, &indices, &bound)?;
+        let valid = self.index_binary(Primitive::BitwiseAnd, &nonnegative, &in_range)?;
+        self.emit_one(
+            Primitive::Select,
+            &[
+                valid,
+                flattened,
+                SymbolicBatchValue::literal(Literal::I64(-1)),
+            ],
+            BTreeMap::new(),
+            true,
+        )
+    }
+
+    fn gather(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        output: &fj_trace::ShapedArray,
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let clip = symbolic_batch_index_mode(&equation.params, true)?;
+        let operand = &inputs[0];
+        if !operand.mapped {
+            return self.emit_equation(equation, inputs, true);
+        }
+        let indices = self.index_as_i64(&inputs[1], false)?;
+        let mut shape = vec![self.axis_size];
+        shape.extend_from_slice(&output.shape.dims);
+        if shape.contains(&0) {
+            let zero = SymbolicBatchValue::literal(symbolic_batch_zero(output.dtype));
+            return Ok(vec![self.broadcast(&zero, &shape, &[], true)?]);
+        }
+        let dimension = operand.aval.shape.dims[1];
+        let leading = symbolic_batch_flat_length(&operand.aval.shape.dims[..2])?;
+        let mut flat_shape = vec![leading];
+        flat_shape.extend_from_slice(&operand.aval.shape.dims[2..]);
+        let mut flat = self.reshape(operand, &flat_shape)?;
+        flat.mapped = false;
+        let indices = self.lane_indices(&indices, dimension, clip)?;
+        self.emit_equation(equation, &[flat, indices], true)
+    }
+
+    fn scatter(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let clip = symbolic_batch_index_mode(&equation.params, false)?;
+        match equation.params.get("mode").map(String::as_str) {
+            None | Some("overwrite" | "add" | "mul" | "min" | "max") => {}
+            Some(mode) => return Err(symbolic_batch_error(format!("invalid scatter mode {mode}"))),
+        }
+        let indices = self.index_as_i64(&inputs[1], false)?;
+        let operand = self.promote_batch(&inputs[0])?;
+        let update = self.promote_batch(&inputs[2])?;
+        if operand.aval.shape.dims.contains(&0) || update.aval.shape.dims.contains(&0) {
+            return Ok(vec![operand]);
+        }
+        let dimension = operand.aval.shape.dims[1];
+        let leading = symbolic_batch_flat_length(&operand.aval.shape.dims[..2])?;
+        let mut flat_shape = vec![leading];
+        flat_shape.extend_from_slice(&operand.aval.shape.dims[2..]);
+        let mut flat = self.reshape(&operand, &flat_shape)?;
+        flat.mapped = false;
+        let indices = self.lane_indices(&indices, dimension, clip)?;
+        let scattered = self.emit_equation(equation, &[flat, indices, update], false)?;
+        let mut result = self.reshape(&scattered[0], &operand.aval.shape.dims)?;
+        result.mapped = true;
+        Ok(vec![result])
+    }
+
     fn contraction(
         &mut self,
         equation: &Equation,
@@ -8279,6 +8586,272 @@ impl SymbolicBatchBuilder {
         Ok(selected)
     }
 
+    fn while_loop(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        let [condition, body] = equation.sub_jaxprs.as_slice() else {
+            return Err(symbolic_batch_error(
+                "while requires condition and body programs",
+            ));
+        };
+        let cond_count = condition.constvars.len();
+        let body_count = body.constvars.len();
+        let carry_count = body.invars.len();
+        if inputs.len() != cond_count + body_count + carry_count
+            || condition.invars.len() != carry_count
+            || condition.outvars.len() != 1
+            || body.outvars.len() != carry_count
+            || equation.outputs.len() != carry_count
+        {
+            return Err(symbolic_batch_error(
+                "while input/output binding arity mismatch",
+            ));
+        }
+        let (cond_captures, state) = inputs.split_at(cond_count);
+        let (body_captures, carries) = state.split_at(body_count);
+        let axis_size = self.axis_size;
+        let lift = |program: &Jaxpr| {
+            let mut lifted = Jaxpr::new(
+                program
+                    .constvars
+                    .iter()
+                    .chain(&program.invars)
+                    .copied()
+                    .collect(),
+                Vec::new(),
+                program.outvars.clone(),
+                program.equations.clone(),
+            );
+            lifted.effects = program.effects.clone();
+            lifted
+        };
+        let condition_program = lift(condition);
+        let body_program = lift(body);
+        let arguments = |captures: &[SymbolicBatchValue], mapped: &[bool]| {
+            let mut values = captures.to_vec();
+            for (carry, &mapped) in carries.iter().zip(mapped) {
+                let mut value = carry.clone();
+                if mapped && !value.mapped {
+                    value.aval.shape.dims.insert(0, axis_size);
+                }
+                value.mapped = mapped;
+                values.push(value);
+            }
+            values
+        };
+        let axes = |values: &[SymbolicBatchValue]| {
+            values
+                .iter()
+                .map(|value| value.mapped.then_some(0))
+                .collect::<Vec<_>>()
+        };
+
+        // A carry can become mapped only after another carry feeds it. Find
+        // the stable layout before tracing either loop region with final types.
+        let mut carry_mapped: Vec<_> = carries.iter().map(|value| value.mapped).collect();
+        let mut converged = false;
+        for _ in 0..=carry_count {
+            let values = arguments(body_captures, &carry_mapped);
+            let (_, outputs) = batch_jaxpr_with_avals_internal(
+                &body_program,
+                &symbolic_batch_abstract_values(&values),
+                &axes(&values),
+                None,
+                axis_size as usize,
+            )?;
+            let mut promoted = false;
+            for (mapped, output) in carry_mapped.iter_mut().zip(outputs) {
+                promoted |= output && !*mapped;
+                *mapped |= output;
+            }
+            if !promoted {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(symbolic_batch_error("while carry layout did not converge"));
+        }
+        let condition_values = arguments(cond_captures, &carry_mapped);
+        let (mut batched_condition, predicate_mapped) = batch_jaxpr_with_avals_internal(
+            &condition_program,
+            &symbolic_batch_abstract_values(&condition_values),
+            &axes(&condition_values),
+            None,
+            axis_size as usize,
+        )?;
+        let [predicate_mapped] = predicate_mapped.as_slice() else {
+            return Err(symbolic_batch_error(
+                "while condition must return one predicate",
+            ));
+        };
+
+        // Different lanes may stop on different iterations, so every carried
+        // value needs independent storage when the condition is mapped.
+        if *predicate_mapped {
+            carry_mapped.fill(true);
+        }
+        let body_values = arguments(body_captures, &carry_mapped);
+        let output_axes: Vec<_> = carry_mapped
+            .iter()
+            .map(|&mapped| mapped.then_some(0))
+            .collect();
+        let mut batched_body = batch_jaxpr_with_avals(
+            &body_program,
+            &symbolic_batch_abstract_values(&body_values),
+            &axes(&body_values),
+            &output_axes,
+            axis_size as usize,
+        )?;
+        let mut loop_carries = Vec::with_capacity(carry_count);
+        for (value, &mapped) in carries.iter().zip(&carry_mapped) {
+            if mapped && !value.mapped {
+                let mut shape = value.aval.shape.dims.clone();
+                shape.insert(0, axis_size);
+                let dimensions: Vec<_> = (1..shape.len()).collect();
+                loop_carries.push(self.broadcast(value, &shape, &dimensions, true)?);
+            } else {
+                loop_carries.push(value.clone());
+            }
+        }
+        let mut loop_inputs = cond_captures.to_vec();
+        if *predicate_mapped {
+            let condition_values = arguments(cond_captures, &carry_mapped);
+            batched_condition = batch_jaxpr_with_avals(
+                &condition_program,
+                &symbolic_batch_abstract_values(&condition_values),
+                &axes(&condition_values),
+                &[Some(0)],
+                axis_size as usize,
+            )?;
+
+            let bind_inputs = |builder: &mut Self, values: &[SymbolicBatchValue]| {
+                let ids = (0..values.len())
+                    .map(|_| builder.fresh_var())
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bindings = ids
+                    .iter()
+                    .zip(values)
+                    .map(|(&id, value)| SymbolicBatchValue {
+                        atom: Atom::Var(id),
+                        aval: value.aval.clone(),
+                        mapped: value.mapped,
+                    })
+                    .collect::<Vec<_>>();
+                Ok::<_, BatchError>((ids, bindings))
+            };
+            let predicate = |builder: &mut Self, value: SymbolicBatchValue| {
+                if matches!(value.aval.dtype, DType::Complex64 | DType::Complex128) {
+                    return Err(symbolic_batch_error("while condition cannot be complex"));
+                }
+                if value.aval.dtype == DType::Bool {
+                    Ok(value)
+                } else {
+                    builder.emit_one(
+                        Primitive::Ne,
+                        &[
+                            value.clone(),
+                            SymbolicBatchValue::literal(symbolic_batch_zero(value.aval.dtype)),
+                        ],
+                        BTreeMap::new(),
+                        true,
+                    )
+                }
+            };
+            let output_var = |value: SymbolicBatchValue| match value.atom {
+                Atom::Var(var) => Ok(var),
+                Atom::Lit(_) => Err(symbolic_batch_error("while output was not materialized")),
+            };
+            let mut condition_builder = Self {
+                next_var: 1,
+                axis_size,
+                equations: Vec::new(),
+            };
+            let (mut condition_ids, condition_bindings) =
+                bind_inputs(&mut condition_builder, &condition_values)?;
+            let lane_predicate = condition_builder
+                .inline_program(&batched_condition, &condition_bindings, &[true])?
+                .pop()
+                .ok_or_else(|| symbolic_batch_error("while predicate is missing"))?;
+            let lane_predicate = predicate(&mut condition_builder, lane_predicate)?;
+            let any_active = condition_builder.emit_one(
+                Primitive::ReduceOr,
+                &[lane_predicate],
+                BTreeMap::from([("axes".to_owned(), "0".to_owned())]),
+                false,
+            )?;
+            let condition_consts = condition_ids.drain(..cond_count).collect();
+            let loop_condition = Jaxpr::new(
+                condition_ids,
+                condition_consts,
+                vec![output_var(any_active)?],
+                condition_builder.equations,
+            );
+
+            // The body also needs the condition's captures to freeze lanes
+            // that have already converged. Keep these bindings explicit and
+            // separate from the condition region's own constant bindings.
+            let mut body_inputs = body_captures.to_vec();
+            body_inputs.extend_from_slice(cond_captures);
+            body_inputs.extend_from_slice(&loop_carries);
+            let mut body_builder = Self {
+                next_var: 1,
+                axis_size,
+                equations: Vec::new(),
+            };
+            let (mut body_ids, body_bindings) = bind_inputs(&mut body_builder, &body_inputs)?;
+            let body_carries = &body_bindings[body_count + cond_count..];
+            let condition_arguments: Vec<_> = body_bindings[body_count..body_count + cond_count]
+                .iter()
+                .chain(body_carries)
+                .cloned()
+                .collect();
+            let lane_predicate = body_builder
+                .inline_program(&batched_condition, &condition_arguments, &[true])?
+                .pop()
+                .ok_or_else(|| symbolic_batch_error("while body predicate is missing"))?;
+            let lane_predicate = predicate(&mut body_builder, lane_predicate)?;
+            let body_arguments: Vec<_> = body_bindings[..body_count]
+                .iter()
+                .chain(body_carries)
+                .cloned()
+                .collect();
+            let next =
+                body_builder.inline_program(&batched_body, &body_arguments, &carry_mapped)?;
+            let mut body_outputs = Vec::with_capacity(carry_count);
+            for (old, next) in body_carries.iter().zip(next) {
+                let mask =
+                    body_builder.broadcast(&lane_predicate, &old.aval.shape.dims, &[0], true)?;
+                let selected = body_builder.emit_one(
+                    Primitive::Select,
+                    &[mask, next, old.clone()],
+                    BTreeMap::new(),
+                    true,
+                )?;
+                body_outputs.push(output_var(selected)?);
+            }
+            let body_consts = body_ids.drain(..body_count + cond_count).collect();
+            batched_body = Jaxpr::new(body_ids, body_consts, body_outputs, body_builder.equations);
+            batched_condition = loop_condition;
+            loop_inputs.extend_from_slice(body_captures);
+            loop_inputs.extend_from_slice(cond_captures);
+        } else {
+            batched_condition.constvars = batched_condition.invars.drain(..cond_count).collect();
+            batched_body.constvars = batched_body.invars.drain(..body_count).collect();
+            loop_inputs.extend_from_slice(body_captures);
+        }
+        loop_inputs.extend(loop_carries);
+        let mut adjusted = equation.clone();
+        adjusted.sub_jaxprs = vec![batched_condition, batched_body];
+        let mut outputs = self.emit_equation(&adjusted, &loop_inputs, false)?;
+        for (output, mapped) in outputs.iter_mut().zip(carry_mapped) {
+            output.mapped = mapped;
+        }
+        Ok(outputs)
+    }
+
     fn scan(
         &mut self,
         equation: &Equation,
@@ -8470,6 +9043,9 @@ impl SymbolicBatchBuilder {
             if equation.primitive == Primitive::Scan {
                 return self.scan(equation, inputs);
             }
+            if equation.primitive == Primitive::While {
+                return self.while_loop(equation, inputs);
+            }
             return Err(BatchError::NoBatchRule(equation.primitive));
         }
         let Some(output) = outputs.first() else {
@@ -8570,7 +9146,7 @@ impl SymbolicBatchBuilder {
             }
             Primitive::DynamicSlice => {
                 if !input.mapped || inputs[1..].iter().any(|value| value.mapped) {
-                    return Err(BatchError::NoBatchRule(equation.primitive));
+                    return self.mapped_dynamic_slice(inputs, output);
                 }
                 let mut sizes = output.shape.dims.clone();
                 sizes.insert(0, self.axis_size);
@@ -8583,8 +9159,8 @@ impl SymbolicBatchBuilder {
                 self.emit_equation(&adjusted, &arguments, true)
             }
             Primitive::DynamicUpdateSlice => {
-                if inputs.len() < 2 || inputs[2..].iter().any(|value| value.mapped) {
-                    return Err(BatchError::NoBatchRule(equation.primitive));
+                if inputs[2..].iter().any(|value| value.mapped) {
+                    return self.mapped_dynamic_update_slice(inputs);
                 }
                 let mut arguments = Vec::with_capacity(inputs.len() + 1);
                 for value in &inputs[..2] {
@@ -8601,6 +9177,8 @@ impl SymbolicBatchBuilder {
                 arguments.extend_from_slice(&inputs[2..]);
                 self.emit_equation(&adjusted, &arguments, true)
             }
+            Primitive::Gather => self.gather(equation, inputs, output),
+            Primitive::Scatter => self.scatter(equation, inputs),
             Primitive::Slice => {
                 let rank = input.logical_shape()?.rank();
                 for (key, leading, default) in [
@@ -8654,6 +9232,29 @@ fn symbolic_batch_index(dtype: DType, index: usize) -> Option<Literal> {
         DType::U32 => u32::try_from(index).ok().map(Literal::U32),
         DType::U64 => u64::try_from(index).ok().map(Literal::U64),
         _ => None,
+    }
+}
+
+fn symbolic_batch_flat_length(shape: &[u32]) -> Result<u32, BatchError> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape.iter().try_fold(1_u32, |size, &dimension| {
+        size.checked_mul(dimension).ok_or_else(|| {
+            symbolic_batch_error("flattened indexed operand exceeds the dimension range")
+        })
+    })
+}
+
+fn symbolic_batch_index_mode(
+    params: &BTreeMap<String, String>,
+    default_clip: bool,
+) -> Result<bool, BatchError> {
+    match params.get("index_mode").map(String::as_str) {
+        None => Ok(default_clip),
+        Some("clip" | "promise" | "promise_in_bounds") => Ok(true),
+        Some("fill" | "drop" | "fill_or_drop") => Ok(false),
+        Some(mode) => Err(symbolic_batch_error(format!("invalid index mode {mode}"))),
     }
 }
 
@@ -9712,6 +10313,289 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_batch_while_masks_divergent_lanes_and_preserves_captures() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_while_loop};
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let vector = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(2),
+        };
+        let graph = make_jaxpr_fallible(
+            |args| {
+                trace_while_loop(
+                    &[&args[0], &args[1], &args[2]],
+                    |carry| carry[0].lt(&args[3]),
+                    |carry| {
+                        Ok(vec![
+                            carry[0].add_op(&args[4])?,
+                            carry[1].add_op(&carry[0].mul_op(&args[5])?)?,
+                            TracerRef::literal(Literal::from_f64(7.0))?,
+                        ])
+                    },
+                    Some(10),
+                )
+            },
+            vec![
+                scalar.clone(),
+                vector.clone(),
+                scalar.clone(),
+                scalar.clone(),
+                scalar,
+                vector,
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            Value::scalar_f64(0.0),
+            make_f64_tensor(&[2], &[10.0, 20.0]),
+            Value::scalar_f64(3.0),
+            make_f64_tensor(&[3], &[0.0, 2.0, 4.0]),
+            make_f64_tensor(&[3], &[1.0, 1.0, 2.0]),
+            make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ];
+        let axes = [None, None, None, Some(0), Some(0), Some(1)];
+        let out_axes = [Some(0), Some(1), Some(0)];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &axes,
+            &out_axes,
+            3,
+        )
+        .unwrap();
+        let actual = fj_interpreters::eval_jaxpr(&batched, &args).unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                make_f64_tensor(&[3], &[0.0, 2.0, 4.0]),
+                make_f64_tensor(&[2, 3], &[10.0, 12.0, 16.0, 20.0, 25.0, 32.0]),
+                make_f64_tensor(&[3], &[3.0, 7.0, 7.0]),
+            ]
+        );
+        for lane in 0..3 {
+            let sliced: Vec<_> = args
+                .iter()
+                .zip(axes)
+                .map(|(value, axis)| match axis {
+                    Some(axis) => {
+                        slice_batched_value(&move_batch_dim_to_front(value, axis).unwrap(), lane)
+                            .unwrap()
+                    }
+                    None => value.clone(),
+                })
+                .collect();
+            let expected = fj_interpreters::eval_jaxpr(&graph, &sliced).unwrap();
+            for ((output, axis), expected) in actual.iter().zip(out_axes).zip(expected) {
+                let output = move_batch_dim_to_front(output, axis.unwrap()).unwrap();
+                assert_eq!(slice_batched_value(&output, lane).unwrap(), expected);
+            }
+        }
+        assert_eq!(
+            batched
+                .equations
+                .iter()
+                .filter(|eq| eq.primitive == Primitive::While)
+                .count(),
+            1
+        );
+        assert!(
+            batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &axes,
+                &[None, Some(1), Some(0)],
+                3
+            )
+            .is_err()
+        );
+
+        fn equation_count(program: &Jaxpr) -> usize {
+            program
+                .equations
+                .iter()
+                .map(|eq| 1 + eq.sub_jaxprs.iter().map(equation_count).sum::<usize>())
+                .sum()
+        }
+        let mut larger = symbolic_batch_input_avals(&args);
+        larger[3].shape = Shape::vector(17);
+        larger[4].shape = Shape::vector(17);
+        larger[5].shape.dims = vec![2, 17];
+        let larger = batch_jaxpr_with_avals(&graph, &larger, &axes, &out_axes, 17).unwrap();
+        assert_eq!(equation_count(&batched), equation_count(&larger));
+    }
+
+    #[test]
+    fn symbolic_batch_while_fixed_point_keeps_shared_predicates_and_carries() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_while_loop};
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let graph = make_jaxpr_fallible(
+            |args| {
+                trace_while_loop(
+                    &[&args[0], &args[1], &args[2], &args[3]],
+                    |carry| carry[0].lt(&args[4]),
+                    |carry| {
+                        Ok(vec![
+                            carry[0].add_op(&TracerRef::literal(Literal::from_f64(1.0))?)?,
+                            carry[1].add_op(&args[5])?,
+                            carry[2].add_op(&carry[1])?,
+                            TracerRef::literal(Literal::from_f64(9.0))?,
+                        ])
+                    },
+                    Some(10),
+                )
+            },
+            vec![scalar; 6],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        for batch in [0, 2] {
+            for mapped_tag in [false, true] {
+                let weights: &[f64] = if batch == 0 { &[] } else { &[2.0, 5.0] };
+                let tags: &[f64] = if batch == 0 { &[] } else { &[3.0, 5.0] };
+                let args = vec![
+                    Value::scalar_f64(0.0),
+                    Value::scalar_f64(0.0),
+                    Value::scalar_f64(10.0),
+                    if mapped_tag {
+                        make_f64_tensor(&[batch], tags)
+                    } else {
+                        Value::scalar_f64(3.0)
+                    },
+                    Value::scalar_f64(3.0),
+                    make_f64_tensor(&[batch], weights),
+                ];
+                let batched = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &[None, None, None, mapped_tag.then_some(0), None, Some(0)],
+                    &[None, Some(0), Some(0), mapped_tag.then_some(0)],
+                    batch as usize,
+                )
+                .unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+                    vec![
+                        Value::scalar_f64(3.0),
+                        make_f64_tensor(
+                            &[batch],
+                            &weights.iter().map(|w| 3.0 * w).collect::<Vec<_>>()
+                        ),
+                        make_f64_tensor(
+                            &[batch],
+                            &weights.iter().map(|w| 10.0 + 3.0 * w).collect::<Vec<_>>()
+                        ),
+                        if mapped_tag {
+                            make_f64_tensor(&[batch], &vec![9.0; batch as usize])
+                        } else {
+                            Value::scalar_f64(9.0)
+                        },
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_while_composes_nested_maps_and_empty_batches() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_while_loop};
+        let graph = make_jaxpr_fallible(
+            |args| {
+                let zero = TracerRef::literal(Literal::from_f64(0.0))?;
+                trace_while_loop(
+                    &[&zero],
+                    |carry| carry[0].lt(&args[0]),
+                    |carry| {
+                        Ok(vec![
+                            carry[0].add_op(&TracerRef::literal(Literal::from_f64(1.0))?)?,
+                        ])
+                    },
+                    Some(10),
+                )
+            },
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let inner = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&[make_f64_tensor(&[3], &[0.0, 2.0, 4.0])]),
+            &[Some(0)],
+            &[Some(0)],
+            3,
+        )
+        .unwrap();
+        for (batch, values) in [(2, vec![0.0, 2.0, 4.0, 1.0, 3.0, 5.0]), (0, vec![])] {
+            let args = vec![make_f64_tensor(&[batch, 3], &values)];
+            let outer = batch_jaxpr_with_avals(
+                &inner,
+                &symbolic_batch_input_avals(&args),
+                &[Some(0)],
+                &[Some(0)],
+                batch as usize,
+            )
+            .unwrap();
+            assert_eq!(fj_interpreters::eval_jaxpr(&outer, &args).unwrap(), args);
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_while_preserves_numeric_predicates_and_iteration_errors() {
+        use fj_trace::{ShapedArray, TracerRef, make_jaxpr_fallible, trace_while_loop};
+        let graph = make_jaxpr_fallible(
+            |args| {
+                trace_while_loop(
+                    &[&args[0]],
+                    |carry| Ok(carry[0].clone()),
+                    |carry| {
+                        Ok(vec![
+                            carry[0].sub_op(&TracerRef::literal(Literal::from_f64(1.0))?)?,
+                        ])
+                    },
+                    Some(5),
+                )
+            },
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![make_f64_tensor(&[3], &[0.0, 1.0, 3.0])];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(0)],
+            &[Some(0)],
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(&[3], &[0.0, 0.0, 0.0])]
+        );
+        let error =
+            fj_interpreters::eval_jaxpr(&batched, &[make_f64_tensor(&[3], &[0.0, 1.0, 8.0])])
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("while_loop exceeded max iterations (5)"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn symbolic_batch_scan_carry_fixed_point_preserves_captures_and_shared_outputs() {
         for reverse in [false, true] {
             let graph = symbolic_scan_program(reverse, 3);
@@ -10005,16 +10889,410 @@ mod tests {
             make_f64_tensor(&[2, 2], &[2.0; 4]),
             make_i64_vector(&[0, 1]),
         ];
-        assert!(matches!(
+        let indexed = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&indexed_args),
+            &[Some(0), Some(0), Some(0)],
+            &[Some(0); 4],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&indexed, &indexed_args).unwrap(),
+            vec![
+                make_f64_tensor(&[2, 2], &[1.0; 4]),
+                make_f64_tensor(&[2, 4], &[2.0, 2.0, 1.0, 1.0, 1.0, 2.0, 2.0, 1.0]),
+                make_f64_tensor(&[2, 1], &[2.0, 1.0]),
+                make_f64_tensor(&[2, 3], &[2.0, 1.0, 1.0, 2.0, 2.0, 1.0]),
+            ]
+        );
+    }
+
+    fn symbolic_dynamic_window_program(sizes: &[u32]) -> Jaxpr {
+        let starts: Vec<_> = (0..sizes.len())
+            .map(|axis| VarId(3 + axis as u32))
+            .collect();
+        let sliced = VarId(3 + sizes.len() as u32);
+        let updated = VarId(sliced.0 + 1);
+        let mut invars = vec![VarId(1), VarId(2)];
+        invars.extend(starts.iter().copied());
+        Jaxpr::new(
+            invars,
+            vec![],
+            vec![sliced, updated],
+            vec![
+                Equation {
+                    primitive: Primitive::DynamicSlice,
+                    inputs: std::iter::once(Atom::Var(VarId(1)))
+                        .chain(starts.iter().copied().map(Atom::Var))
+                        .collect(),
+                    outputs: smallvec![sliced],
+                    params: BTreeMap::from([("slice_sizes".to_owned(), format_csv(sizes))]),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+                Equation {
+                    primitive: Primitive::DynamicUpdateSlice,
+                    inputs: [Atom::Var(VarId(1)), Atom::Var(VarId(2))]
+                        .into_iter()
+                        .chain(starts.iter().copied().map(Atom::Var))
+                        .collect(),
+                    outputs: smallvec![updated],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                },
+            ],
+        )
+    }
+
+    fn assert_symbolic_index_lanes(
+        graph: &Jaxpr,
+        args: &[Value],
+        axes: &[Option<usize>],
+        batch: usize,
+    ) -> Jaxpr {
+        let lowered = batch_jaxpr_with_avals(
+            graph,
+            &symbolic_batch_input_avals(args),
+            axes,
+            &vec![Some(0); graph.outvars.len()],
+            batch,
+        )
+        .unwrap();
+        let actual = fj_interpreters::eval_jaxpr(&lowered, args).unwrap();
+        let lanes: Vec<_> = (0..batch)
+            .map(|lane| {
+                let values: Vec<_> = args
+                    .iter()
+                    .zip(axes)
+                    .map(|(value, axis)| match axis {
+                        Some(axis) => slice_batched_value(
+                            &move_batch_dim_to_front(value, *axis).unwrap(),
+                            lane,
+                        )
+                        .unwrap(),
+                        None => value.clone(),
+                    })
+                    .collect();
+                fj_interpreters::eval_jaxpr(graph, &values).unwrap()
+            })
+            .collect();
+        for (index, output) in actual.iter().enumerate() {
+            let values: Vec<_> = lanes.iter().map(|lane| lane[index].clone()).collect();
+            assert_eq!(
+                output,
+                &Value::Tensor(TensorValue::stack_axis0(&values).unwrap()),
+                "output {index}, axes {axes:?}"
+            );
+        }
+        lowered
+    }
+
+    #[test]
+    fn symbolic_batch_dynamic_windows_preserve_multiaxis_clamping_and_partial_mapping() {
+        let graph = symbolic_dynamic_window_program(&[2, 2]);
+        for axes in [
+            [Some(1), Some(0), Some(0), None],
+            [None, Some(0), Some(0), None],
+            [Some(1), None, None, Some(0)],
+            [None, None, Some(0), Some(0)],
+        ] {
+            let data = if axes[0].is_some() {
+                make_f64_tensor(&[3, 3, 4], &(1..=36).map(f64::from).collect::<Vec<_>>())
+            } else {
+                make_f64_tensor(&[3, 4], &(1..=12).map(f64::from).collect::<Vec<_>>())
+            };
+            let update = if axes[1].is_some() {
+                make_f64_tensor(&[3, 2, 2], &(101..=112).map(f64::from).collect::<Vec<_>>())
+            } else {
+                make_f64_tensor(&[2, 2], &[101.0, 102.0, 103.0, 104.0])
+            };
+            let rows = if axes[2].is_some() {
+                make_i64_vector(&[i64::MIN, -1, i64::MAX])
+            } else {
+                Value::scalar_i64(1)
+            };
+            let columns = if axes[3].is_some() {
+                make_i64_vector(&[-99, 1, -1])
+            } else {
+                Value::scalar_i64(-1)
+            };
+            let lowered =
+                assert_symbolic_index_lanes(&graph, &[data, update, rows, columns], &axes, 3);
+            assert!(
+                lowered
+                    .equations
+                    .iter()
+                    .any(|eq| eq.primitive == Primitive::Gather)
+            );
+            assert!(
+                lowered
+                    .equations
+                    .iter()
+                    .any(|eq| eq.primitive == Primitive::Scatter)
+            );
+            assert!(lowered.equations.iter().all(|eq| eq.sub_jaxprs.is_empty()));
+        }
+
+        let unsigned = Value::Tensor(
+            TensorValue::new(
+                DType::U64,
+                Shape::vector(3),
+                vec![Literal::U64(0), Literal::U64(2), Literal::U64(u64::MAX)],
+            )
+            .unwrap(),
+        );
+        assert_symbolic_index_lanes(
+            &symbolic_dynamic_window_program(&[2]),
+            &[
+                make_f64_tensor(&[4], &[1.0, 2.0, 3.0, 4.0]),
+                make_f64_tensor(&[2], &[8.0, 9.0]),
+                unsigned,
+            ],
+            &[None, None, Some(0)],
+            3,
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_dynamic_windows_handle_empty_axes_and_constant_graph_size() {
+        let graph = symbolic_dynamic_window_program(&[2]);
+        let mut equation_counts = Vec::new();
+        for batch in [1, 7, 31] {
+            let args = [
+                make_f64_tensor(&[batch, 4], &vec![1.0; batch as usize * 4]),
+                make_f64_tensor(&[batch, 2], &vec![2.0; batch as usize * 2]),
+                make_i64_vector(&vec![1; batch as usize]),
+            ];
+            let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(0); 3], batch as usize);
+            equation_counts.push(lowered.equations.len());
+        }
+        assert!(equation_counts.windows(2).all(|pair| pair[0] == pair[1]));
+
+        for (batch, size) in [(0, 2), (3, 0)] {
+            let graph = symbolic_dynamic_window_program(&[size]);
+            let args = [
+                make_f64_tensor(&[batch, 4], &vec![f64::NAN; batch as usize * 4]),
+                make_f64_tensor(&[batch, size], &vec![2.0; batch as usize * size as usize]),
+                make_i64_vector(&vec![-1; batch as usize]),
+            ];
+            let lowered = batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&args),
+                &[Some(0); 3],
+                &[Some(0); 2],
+                batch as usize,
+            )
+            .unwrap();
+            let actual = fj_interpreters::eval_jaxpr(&lowered, &args).unwrap();
+            assert_eq!(actual[0], make_f64_tensor(&[batch, size], &[]));
+            assert_eq!(actual[1], args[0]);
+        }
+
+        let invalid = [
+            make_f64_tensor(&[0, 1], &[]),
+            make_f64_tensor(&[0, 2], &[]),
+            make_i64_vector(&[]),
+        ];
+        assert!(
             batch_jaxpr_with_avals(
                 &graph,
-                &symbolic_batch_input_avals(&indexed_args),
-                &[Some(0), Some(0), Some(0)],
-                &[Some(0); 4],
-                2,
+                &symbolic_batch_input_avals(&invalid),
+                &[Some(0); 3],
+                &[Some(0); 2],
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_indexed_gradients_and_nested_mapping_preserve_each_lane() {
+        let graph = symbolic_dynamic_window_program(&[2]);
+        let inner_args = [
+            make_f64_tensor(&[3, 4], &(1..=12).map(f64::from).collect::<Vec<_>>()),
+            make_f64_tensor(&[3, 2], &(21..=26).map(f64::from).collect::<Vec<_>>()),
+            make_i64_vector(&[0, 1, 9]),
+        ];
+        let inner = assert_symbolic_index_lanes(&graph, &inner_args, &[Some(0); 3], 3);
+        let outer_args = [
+            make_f64_tensor(&[2, 3, 4], &(1..=24).map(f64::from).collect::<Vec<_>>()),
+            make_f64_tensor(&[2, 3, 2], &(21..=32).map(f64::from).collect::<Vec<_>>()),
+            Value::Tensor(
+                TensorValue::new(
+                    DType::I64,
+                    Shape { dims: vec![2, 3] },
+                    [0, 1, 9, -9, -1, 2].into_iter().map(Literal::I64).collect(),
+                )
+                .unwrap(),
             ),
-            Err(BatchError::NoBatchRule(Primitive::DynamicSlice))
-        ));
+        ];
+        assert_symbolic_index_lanes(&inner, &outer_args, &[Some(0); 3], 2);
+
+        let mut loss = graph;
+        let updated = loss.outvars[1];
+        loss.equations.extend([
+            Equation {
+                primitive: Primitive::Mul,
+                inputs: smallvec![Atom::Var(updated), Atom::Var(updated)],
+                outputs: smallvec![VarId(10)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            },
+            Equation {
+                primitive: Primitive::ReduceSum,
+                inputs: smallvec![Atom::Var(VarId(10))],
+                outputs: smallvec![VarId(11)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            },
+        ]);
+        loss.outvars = vec![VarId(11)];
+        let logical = [
+            make_f64_tensor(&[4], &[1.0, 2.0, 3.0, 4.0]),
+            make_f64_tensor(&[2], &[21.0, 22.0]),
+            Value::scalar_i64(0),
+        ];
+        let gradient = fj_ad::build_grad_jaxpr_with_avals(
+            &loss,
+            &[0, 1],
+            &symbolic_batch_input_avals(&logical),
+        )
+        .unwrap();
+        let mapped_gradient = assert_symbolic_index_lanes(&gradient, &inner_args, &[Some(0); 3], 3);
+        let expected = vec![
+            make_f64_tensor(
+                &[3, 4],
+                &[
+                    0.0, 0.0, 6.0, 8.0, 10.0, 0.0, 0.0, 16.0, 18.0, 20.0, 0.0, 0.0,
+                ],
+            ),
+            make_f64_tensor(&[3, 2], &[42.0, 44.0, 46.0, 48.0, 50.0, 52.0]),
+        ];
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&mapped_gradient, &inner_args).unwrap(),
+            expected
+        );
+
+        let mut batched_loss = batch_jaxpr_with_avals(
+            &loss,
+            &symbolic_batch_input_avals(&inner_args),
+            &[Some(0); 3],
+            &[Some(0)],
+            3,
+        )
+        .unwrap();
+        let next = VarId(
+            batched_loss
+                .equations
+                .iter()
+                .flat_map(|eq| eq.outputs.iter())
+                .map(|var| var.0)
+                .max()
+                .unwrap()
+                + 1,
+        );
+        batched_loss.equations.push(Equation {
+            primitive: Primitive::ReduceSum,
+            inputs: smallvec![Atom::Var(batched_loss.outvars[0])],
+            outputs: smallvec![next],
+            params: BTreeMap::new(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        });
+        batched_loss.outvars = vec![next];
+        let gradient_after_batch = fj_ad::build_grad_jaxpr_with_avals(
+            &batched_loss,
+            &[0, 1],
+            &symbolic_batch_input_avals(&inner_args),
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&gradient_after_batch, &inner_args).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_gather_scatter_preserve_bounds_modes_and_duplicate_order() {
+        for index_mode in ["clip", "fill_or_drop", "promise_in_bounds"] {
+            for mode in ["overwrite", "add", "mul", "min", "max"] {
+                let graph = Jaxpr::new(
+                    vec![VarId(1), VarId(2), VarId(3)],
+                    vec![],
+                    vec![VarId(4), VarId(5)],
+                    vec![
+                        Equation {
+                            primitive: Primitive::Gather,
+                            inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(2))],
+                            outputs: smallvec![VarId(4)],
+                            params: BTreeMap::from([
+                                ("slice_sizes".to_owned(), "1,2".to_owned()),
+                                ("index_mode".to_owned(), index_mode.to_owned()),
+                            ]),
+                            effects: vec![],
+                            sub_jaxprs: vec![],
+                        },
+                        Equation {
+                            primitive: Primitive::Scatter,
+                            inputs: smallvec![
+                                Atom::Var(VarId(1)),
+                                Atom::Var(VarId(2)),
+                                Atom::Var(VarId(3))
+                            ],
+                            outputs: smallvec![VarId(5)],
+                            params: BTreeMap::from([
+                                ("mode".to_owned(), mode.to_owned()),
+                                ("index_mode".to_owned(), index_mode.to_owned()),
+                            ]),
+                            effects: vec![],
+                            sub_jaxprs: vec![],
+                        },
+                    ],
+                );
+                for axes in [
+                    [Some(1), Some(0), Some(0)],
+                    [None, Some(0), Some(0)],
+                    [Some(1), None, None],
+                    [None, None, Some(0)],
+                ] {
+                    let args = [
+                        if axes[0].is_some() {
+                            make_f64_tensor(
+                                &[3, 2, 3],
+                                &(1..=18).map(f64::from).collect::<Vec<_>>(),
+                            )
+                        } else {
+                            make_f64_tensor(&[3, 3], &(1..=9).map(f64::from).collect::<Vec<_>>())
+                        },
+                        if axes[1].is_some() {
+                            Value::Tensor(
+                                TensorValue::new(
+                                    DType::I64,
+                                    Shape { dims: vec![2, 3] },
+                                    [-1, 1, 5, 2, 2, -1].into_iter().map(Literal::I64).collect(),
+                                )
+                                .unwrap(),
+                            )
+                        } else {
+                            make_i64_vector(&[2, 2, -1])
+                        },
+                        if axes[2].is_some() {
+                            make_f64_tensor(
+                                &[2, 3, 3],
+                                &(11..=28).map(f64::from).collect::<Vec<_>>(),
+                            )
+                        } else {
+                            make_f64_tensor(&[3, 3], &(11..=19).map(f64::from).collect::<Vec<_>>())
+                        },
+                    ];
+                    assert_symbolic_index_lanes(&graph, &args, &axes, 2);
+                }
+            }
+        }
     }
 
     #[test]
