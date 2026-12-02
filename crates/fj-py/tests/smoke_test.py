@@ -1738,6 +1738,49 @@ def test_vmap_axes_and_empty_batches():
             raise AssertionError("invalid mapping must raise ValueError")
 
 
+def test_callable_scan():
+    """Sequence programs retain trees, dynamic captures, and transform composition."""
+    features = fj.Array.vector_f64([1.0, 2.0, 3.0])
+    labels = fj.Array.vector_i64([2, 3, 4])
+
+    def step(carry, sample):
+        total = carry["total"] + sample["x"] * sample["scale"]
+        return {"total": total, "count": carry["count"] + 1}, (total, None)
+
+    initial = {"total": 0.0, "count": 0}
+    samples = {"x": features, "scale": labels}
+    for reverse, expected in ((False, [2.0, 8.0, 20.0]), (True, [20.0, 18.0, 12.0])):
+        execute = fj.jit(lambda c, x: fj.lax.scan(step, c, x, reverse=reverse))
+        carry, (prefixes, absent) = execute(initial, samples)
+        assert carry["total"].item() == 20.0 and carry["count"].item() == 3
+        assert prefixes.tolist() == expected and absent is None
+
+    def sequence_loss(weight, xs):
+        return fj.lax.scan(
+            lambda carry, x: (carry + weight * weight * x * x, None), 0.0, xs
+        )[0]
+
+    value, (dw, dx) = fj.jit(fj.value_and_grad(sequence_loss, argnums=(0, 1)))(
+        2.0, features
+    )
+    assert value.item() == 56.0 and dw.item() == 56.0
+    assert dx.tolist() == [8.0, 16.0, 24.0]
+    assert fj.jit(fj.grad(fj.grad(sequence_loss)))(2.0, features).item() == 28.0
+    batch = fj.Array.vector_f64([1.0, 2.0, 3.0, 2.0, 3.0, 4.0]).reshape(2, 3)
+    weights = fj.Array.vector_f64([2.0, 3.0])
+    assert fj.jit(fj.vmap(sequence_loss))(weights, batch).tolist() == [56.0, 261.0]
+    assert fj.jit(fj.vmap(fj.grad(sequence_loss)))(weights, batch).tolist() == [56.0, 174.0]
+
+    carry, outputs = fj.lax.scan(lambda carry, x: (carry, x * x), None, features)
+    assert carry is None and outputs.tolist() == [1.0, 4.0, 9.0]
+    carry, outputs = fj.lax.scan(lambda carry, x: (carry * 2.0, carry), 1.0, length=3)
+    assert carry.item() == 8.0 and outputs.tolist() == [1.0, 2.0, 4.0]
+    empty = fj.Array.vector_f64([]).reshape(0, 2)
+    carry, outputs = fj.lax.scan(lambda c, x: (c + x.sum(), x), 5.0, empty)
+    assert carry.item() == 5.0 and outputs.shape == (0, 2)
+    print("✓ lax.scan preserves pytrees, reverse order, empty axes, and jit/grad/vmap composition")
+
+
 def test_pmap_fails_closed():
     """Test pmap reports the V1 multi-device unsupported contract."""
     jaxpr = fj.make_jaxpr_add_one()
@@ -1840,6 +1883,7 @@ if __name__ == "__main__":
     test_symbolic_product_transforms_preserve_example_avals()
     test_vmap()
     test_vmap_axes_and_empty_batches()
+    test_callable_scan()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()
     test_checkpoint()

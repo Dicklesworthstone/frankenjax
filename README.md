@@ -99,6 +99,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Replay this example with `./scripts/run_api_readme_examples.sh --enforce`.
 
+### Python callable transforms
+
+The `frankenjax` extension also accepts Python callables. Use static arguments
+for values that control Python branches, loop counts, or reshape dimensions:
+
+```python
+import frankenjax as fj
+
+@fj.jit(static_argnames="mode")
+def transform(x, mode="square"):
+    return x * x if mode == "square" else x + 1.0
+
+assert transform(3.0, mode="square").item() == 9.0
+assert transform(3.0, mode="linear").item() == 4.0
+assert fj.grad(lambda x: transform(x, mode="square"))(3.0).item() == 6.0
+
+reshape = fj.jit(lambda x, shape: x.reshape(shape), static_argnums=1)
+x = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0])
+assert reshape(x, (2, 2)).shape == (2, 2)
+```
+
+Static values must be hashable and immutable. Changing a static value or a
+dynamic input's tree, shape, or dtype selects a new specialization; changing
+only a dynamic input's values reuses the cached trace. Each wrapper retains up
+to 128 specializations and exposes `clear_cache()`. When only `static_argnums`
+or `static_argnames` is supplied, the other is inferred from the callable's
+signature, so a selected parameter can be passed positionally or by keyword.
+
+`fj.lax.scan(f, init, xs=None, length=None, reverse=False)` runs a sequence body
+returning `(next_carry, output)` and returns `(final_carry, stacked_outputs)`.
+The carry, sequence inputs, and outputs can be nested dictionaries, lists,
+tuples, and `None`:
+
+```python
+def step(carry, sample):
+    total = carry["total"] + sample["x"] * sample["scale"]
+    return {"total": total, "count": carry["count"] + 1}, (total, None)
+
+scan = fj.jit(lambda initial, samples: fj.lax.scan(step, initial, samples))
+carry, (prefixes, absent) = scan(
+    {"total": 0.0, "count": 0},
+    {"x": fj.Array.vector_f64([1.0, 2.0, 3.0]),
+     "scale": fj.Array.vector_i64([2, 3, 4])},
+)
+assert carry["total"].item() == 20.0 and carry["count"].item() == 3
+assert prefixes.tolist() == [2.0, 8.0, 20.0] and absent is None
+```
+
+Every sequence leaf must have the same leading dimension. The body must keep
+the carry's tree structure and each carry leaf's shape and dtype fixed. Use
+`length` when there are no sequence leaves, including `xs=None`; zero-length
+sequences are supported. `reverse=True` visits inputs backward while keeping
+stacked outputs in their original index order. The body is traced, so Python
+side effects happen during tracing rather than once per iteration. Scans
+compose with `jit`, `grad`, and `vmap`; this Python API does not expose an
+`unroll` option.
+
 ## Worked Example: End-to-End Gradient Computation
 
 What happens internally when you compute `grad(f)(3.0)` for f(x) = x^2 + 3x:
@@ -1192,7 +1249,7 @@ A: Strict mode refuses to process anything it does not fully understand. Unknown
 A: It converts your Jaxpr into an equivalence graph where every algebraically equivalent form exists simultaneously (e.g., `x+x` and `2*x` coexist as equivalent). By default, 30 IEEE-754-safe rewrite rules fire until saturation (with an additional 61 opt-in fast-math rules in `numerically_unsafe_rules()`, 91 total), then a cost function extracts the cheapest program. This discovers simplifications that sequential rule application would miss while preserving strict IEEE-754 NaN/signed-zero semantics by default.
 
 **Q: Can I use FrankenJAX from Python/C?**
-A: The `fj-ffi` crate provides a C FFI surface (`fj_dispatch_json`, typed buffer extraction, and `custom_call` registration) for calling FrankenJAX from any language with C interop. The `fj-py` crate provides PyO3 bindings via a `frankenjax` module: `PyArray` (with NumPy `__array_interface__`, `from_numpy`, and `to_numpy`), `TracerRef` Python operator overloading, `make_jaxpr`, `jit` (with `static_argnums`), `grad`, `vmap`, `value_and_grad`, `jacobian`, `hessian`, `checkpoint`, and `lax` primitive helpers.
+A: The `fj-ffi` crate provides a C FFI surface (`fj_dispatch_json`, typed buffer extraction, and `custom_call` registration) for calling FrankenJAX from any language with C interop. The `fj-py` crate provides PyO3 bindings via a `frankenjax` module: `PyArray` (with NumPy `__array_interface__`, `from_numpy`, and `to_numpy`), `TracerRef` Python operator overloading, `make_jaxpr`, `jit` (with `static_argnums` and `static_argnames`), `grad`, `vmap`, `value_and_grad`, `jacobian`, `hessian`, `checkpoint`, and `lax` helpers including tree-aware `scan`. See [Python callable transforms](#python-callable-transforms) for examples.
 
 **Q: How are the linalg AD rules verified?**
 A: Every linalg VJP and JVP rule is verified two ways: (1) numerical finite-difference comparison (perturb inputs, compare analytical vs numerical gradient), and (2) oracle comparison against JAX's output with x64 precision enabled. This caught two real bugs in the Cholesky decomposition AD during development: a missing diagonal-halving factor and a wrong triangular-solve direction.

@@ -219,7 +219,10 @@ fn composed_elementwise_gradients_preserve_signed_and_boundary_derivatives() {
         vec![equation(Primitive::Rem, &[0, 1], 2)],
     );
     let args = vec![Value::scalar_f64(-5.5), Value::scalar_f64(2.0)];
-    let eager = grad(remainder.clone()).call(args.clone()).unwrap();
+    let eager = grad(remainder.clone())
+        .with_argnums(&[0, 1])
+        .call(args.clone())
+        .unwrap();
     assert_values(&eager[0], &[1.0]);
     assert_values(&eager[1], &[2.0]);
     for transforms in [

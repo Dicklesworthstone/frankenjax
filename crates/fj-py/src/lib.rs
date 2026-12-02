@@ -8581,12 +8581,225 @@ fn py_lax_switch<'py>(
     dispatch_python_branches(py, index, &branches, operands, true)
 }
 
+/// Slice one sequence leaf inside an index-driven scan. Zero-length scans
+/// still trace their body, but cannot form a real row slice; a typed zero with
+/// the row's abstract shape supplies that unreachable body's input instead.
+fn scan_sequence_row(
+    sequence: &fj_trace::TracerRef,
+    index: &fj_trace::TracerRef,
+    length: u32,
+) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+    let dims = &sequence.aval().shape.dims;
+    if length == 0 {
+        return index
+            .bind_literal(Literal::I64(0))?
+            .convert_element_type(sequence.aval().dtype)?
+            .broadcast_in_dim(&dims[1..], &[]);
+    }
+    let zero = index.bind_literal(Literal::I64(0))?;
+    let mut starts = vec![&zero; dims.len()];
+    starts[0] = index;
+    let mut sizes = dims.clone();
+    sizes[0] = 1;
+    sequence.dynamic_slice(&starts, &sizes)?.reshape(&dims[1..])
+}
+
+/// Scan a callable over leading sequence axes with a fixed carry tree.
+/// Carries, inputs and outputs may contain dicts, lists, tuples and None.
+/// Empty input trees require length; reverse preserves output index order.
+#[pyfunction(name = "scan", signature = (f, init, xs=None, length=None, reverse=false))]
+fn py_lax_scan<'py>(
+    py: Python<'py>,
+    f: &Bound<'py, PyAny>,
+    init: &Bound<'py, PyAny>,
+    xs: Option<&Bound<'py, PyAny>>,
+    length: Option<isize>,
+    reverse: bool,
+) -> PyResult<Py<PyAny>> {
+    if !f.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "scan body must be callable",
+        ));
+    }
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+
+    let mut inputs = Vec::new();
+    let carry_tree = flatten_python_tree(init, &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    let carry_count = inputs.len();
+    let none = py.None();
+    let xs_tree = flatten_python_tree(xs.unwrap_or(none.bind(py)), &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    let input_trees = [carry_tree, xs_tree];
+    let mut scan_length = length
+        .map(|length| {
+            u32::try_from(length).map_err(|_| {
+                value_error(
+                    "scan length must be non-negative and fit the supported dimension range",
+                )
+            })
+        })
+        .transpose()?;
+    for sequence in &inputs[carry_count..] {
+        let aval = sequence.aval();
+        let Some(&extent) = aval.shape.dims.first() else {
+            return Err(value_error("scan xs leaves must have a leading axis"));
+        };
+        if let Some(expected) = scan_length
+            && expected != extent
+        {
+            return Err(value_error(format!(
+                "scan length {expected} does not match an xs leading axis of size {extent}"
+            )));
+        }
+        scan_length = Some(extent);
+    }
+    let scan_length = scan_length
+        .ok_or_else(|| value_error("scan requires length when xs has no array leaves"))?;
+
+    let output_tree = std::cell::RefCell::new(None::<PythonTree>);
+    let captured_py_err = std::cell::RefCell::new(None);
+    let trace_scan = |tracers: &[fj_trace::TracerRef]| {
+        let (carries, sequences) = tracers.split_at(carry_count);
+        // The core scan has one scanned array. Preserve that native path for
+        // the common single-leaf case; heterogeneous input trees scan indices
+        // and slice captured arrays without packing or changing their dtypes.
+        let driver = if let [sequence] = sequences {
+            sequence.clone()
+        } else {
+            fj_trace::TracerRef::iota(scan_length, DType::I64)?
+        };
+        // An empty Python carry is valid. A private invariant scalar satisfies
+        // the core's nonempty carry contract without adding a Python leaf.
+        let dummy = if carries.is_empty() {
+            Some(driver.bind_literal(Literal::I64(0))?)
+        } else {
+            None
+        };
+        let carry_refs = carries.iter().chain(dummy.iter()).collect::<Vec<_>>();
+        let (final_carries, ys) = fj_trace::trace_scan(
+            &carry_refs,
+            &driver,
+            |body_carries, element| {
+                let result: PyResult<_> = (|| {
+                    let mut arguments = body_carries[..carry_count].to_vec();
+                    if sequences.len() == 1 {
+                        arguments.push(element.clone());
+                    } else {
+                        for sequence in sequences {
+                            arguments.push(
+                                scan_sequence_row(sequence, element, scan_length)
+                                    .map_err(trace_error_to_py_err)?,
+                            );
+                        }
+                    }
+                    let ret = call_python_with_tracers(py, f, &arguments, Some(&input_trees))?;
+                    let mut outputs = Vec::new();
+                    let tree = flatten_python_tree(&ret, &mut Vec::new(), &mut |leaf| {
+                        outputs.push(py_output_to_tracer(leaf)?);
+                        Ok(())
+                    })?;
+                    let children = match tree {
+                        PythonTree::Tuple(children) | PythonTree::List(children)
+                            if children.len() == 2 =>
+                        {
+                            children
+                        }
+                        _ => {
+                            return Err(pyo3::exceptions::PyTypeError::new_err(
+                                "scan body must return a pair (carry, output)",
+                            ));
+                        }
+                    };
+                    let mut children = children.into_iter();
+                    let next_carry_tree = children
+                        .next()
+                        .ok_or_else(|| value_error("missing scan carry tree"))?;
+                    if !input_trees[0].same_structure(&next_carry_tree, py)? {
+                        return Err(pyo3::exceptions::PyTypeError::new_err(
+                            "scan body carry must have the same Python tree structure as init",
+                        ));
+                    }
+                    *output_tree.borrow_mut() = children.next();
+                    let ys = outputs.split_off(carry_count);
+                    if carry_count == 0 {
+                        outputs.push(body_carries[0].clone());
+                    }
+                    Ok((outputs, ys))
+                })();
+                result.map_err(|error| {
+                    *captured_py_err.borrow_mut() = Some(error);
+                    fj_trace::TraceError::CompositionViolation
+                })
+            },
+            reverse,
+        )?;
+        Ok(final_carries
+            .into_iter()
+            .take(carry_count)
+            .chain(ys)
+            .collect::<Vec<_>>())
+    };
+    let map_error = |error| {
+        captured_py_err
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| trace_error_to_py_err(error))
+    };
+    let outputs = if staged {
+        let tracers = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        trace_scan(&tracers)
+            .map_err(map_error)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        let avals = inputs.iter().map(PythonTraceInput::aval).collect();
+        let values = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        let closed = fj_trace::make_jaxpr_fallible(trace_scan, avals).map_err(map_error)?;
+        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        python_value_leaves(py, py_values_from_rust(outputs))?
+    };
+    let tree = output_tree
+        .into_inner()
+        .ok_or_else(|| value_error("missing scan output tree"))?;
+    let mut leaves = outputs.into_iter();
+    let carry = input_trees[0].rebuild(py, &mut leaves)?;
+    let ys = tree.rebuild(py, &mut leaves)?;
+    if leaves.next().is_some() {
+        return Err(value_error("unexpected scan output leaves"));
+    }
+    Ok((carry, ys).into_pyobject(py)?.into_any().unbind())
+}
+
 fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
 
     let lax_mod = PyModule::new(py, "lax")?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_cond, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_switch, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_scan, &lax_mod)?)?;
     m.add_submodule(&lax_mod)?;
 
     let nn_mod = PyModule::new(py, "nn")?;
@@ -11222,6 +11435,235 @@ def recover(x):
 
 assert recover(2.0).item() == 4.0
 assert fj.jit(fj.grad(recover))(-2.0).item() == 12.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_scan_preserves_nested_carries_sequences_and_reverse_order() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+calls = []
+def step(carry, sample):
+    calls.append(1)
+    total = carry["total"] + sample["x"] * sample["scale"]
+    return (
+        {"total": total, "counter": (carry["counter"][0] + 1, None)},
+        {"prefix": total, "row": sample["x"], "aux": [sample["scale"], None]},
+    )
+
+initial = {"total": 0.0, "counter": (0, None)}
+samples = {"x": fj.Array.vector_f64([1.0, 2.0, 3.0]),
+           "scale": fj.Array.vector_i64([2, 3, 4])}
+for reverse, prefixes in ((False, [2.0, 8.0, 20.0]), (True, [20.0, 18.0, 12.0])):
+    execute = fj.jit(lambda init, xs: fj.lax.scan(step, init, xs, reverse=reverse))
+    for result in (fj.lax.scan(step, initial, samples, reverse=reverse), execute(initial, samples)):
+        carry, ys = result
+        assert carry["total"].item() == 20.0
+        assert carry["counter"][0].item() == 3
+        assert carry["counter"][1] is None
+        assert ys["prefix"].tolist() == prefixes
+        assert ys["row"].tolist() == [1.0, 2.0, 3.0]
+        assert ys["aux"][0].tolist() == [2, 3, 4]
+        assert ys["aux"][0].dtype == "I64" and ys["aux"][1] is None
+    before = len(calls)
+    carry, ys = execute({"total": 10.0, "counter": (7, None)}, samples)
+    assert len(calls) == before, "cached scan must not invoke Python per iteration or call"
+    assert carry["total"].item() == 30.0 and carry["counter"][0].item() == 10
+    assert ys["prefix"].tolist() == [x + 10.0 for x in prefixes]
+assert len(calls) == 4, "scan traces its body once, regardless of sequence length"
+
+# One leaf retains the native scan path even inside a container.
+final, ys = fj.lax.scan(lambda c, x: (c + x[0], x[0] * 2.0),
+                        0.0, (samples["x"],))
+assert final.item() == 6.0 and ys.tolist() == [2.0, 4.0, 6.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_scan_supports_empty_trees_and_shape_only_empty_sequences() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+xs = fj.Array.vector_f64([1.0, 2.0, 3.0])
+carry, ys = fj.lax.scan(lambda carry, x: (carry, {"square": x*x}), None, xs)
+assert carry is None and ys["square"].tolist() == [1.0, 4.0, 9.0]
+
+def no_inputs(carry, x):
+    assert x is None
+    return carry * 2.0, carry
+carry, ys = fj.jit(lambda initial: fj.lax.scan(no_inputs, initial, length=4))(1.0)
+assert carry.item() == 16.0 and ys.tolist() == [1.0, 2.0, 4.0, 8.0]
+assert fj.lax.scan(lambda c, x: (c, x), None, None, length=3) == (None, None)
+assert fj.jit(lambda: fj.lax.scan(lambda c, x: (c, x), (), {}, length=3))() == ((), {})
+carry, ys = fj.lax.scan(lambda c, x: (c+x, None), 0.0, xs)
+assert carry.item() == 6.0 and ys is None
+
+calls = []
+def empty_body(carry, inputs):
+    calls.append(1)
+    # These abstract rows have nonempty shapes even though no real row exists.
+    assert inputs["x"].shape == (2,)
+    assert inputs["labels"].shape == ()
+    return carry + inputs["x"].sum(), (inputs["x"] / 0.0, inputs["labels"])
+
+empty = {"x": fj.Array.vector_f64([]).reshape(0, 2),
+         "labels": fj.Array.vector_i64([])}
+with fj.debug_infs(True):
+    carry, ys = fj.lax.scan(empty_body, 5.0, empty, length=0, reverse=True)
+assert len(calls) == 1 and carry.item() == 5.0
+assert ys[0].shape == (0, 2) and ys[0].dtype == "F64"
+assert ys[1].shape == (0,) and ys[1].dtype == "I64"
+
+empty_scalar = fj.Array.vector_f64([])
+carry, ys = fj.lax.scan(lambda c, x: (c+x, x*x), 7.0, empty_scalar)
+assert carry.item() == 7.0 and ys.shape == (0,)
+gradient = fj.grad(lambda x: fj.lax.scan(lambda c, row: (c+row, row), 0.0, x)[0])
+assert gradient(empty_scalar).shape == (0,)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_scan_composes_with_captured_gradients_and_vectorization() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def objective(weight, xs):
+    def step(carry, x):
+        next_carry = carry + weight*weight*x*x
+        return next_carry, {"running": next_carry}
+    return fj.lax.scan(step, 0.0, xs)[0]
+
+xs = fj.Array.vector_f64([1.0, 2.0, 3.0])
+loss, (dw, dx) = fj.jit(fj.value_and_grad(objective, argnums=(0, 1)))(2.0, xs)
+assert loss.item() == 56.0 and dw.item() == 56.0
+assert dx.tolist() == [8.0, 16.0, 24.0]
+assert fj.jit(fj.grad(fj.grad(objective)))(2.0, xs).item() == 28.0
+
+# Differentiation must reach every captured array in the generic tree path.
+def paired_loss(tree):
+    return fj.lax.scan(lambda c, x: (c + x[0]*x[1], None), 0.0, tree)[0]
+pair = (xs, fj.Array.vector_f64([4.0, 5.0, 6.0]))
+left, right = fj.jit(fj.grad(paired_loss))(pair)
+assert left.tolist() == [4.0, 5.0, 6.0] and right.tolist() == [1.0, 2.0, 3.0]
+
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0, 2.0, 3.0, 4.0]).reshape(2, 3)
+weights = fj.Array.vector_f64([2.0, 3.0])
+mapped = fj.jit(fj.vmap(objective))
+assert mapped(weights, batch).tolist() == [56.0, 261.0]
+assert fj.jit(fj.vmap(fj.grad(objective)))(weights, batch).tolist() == [56.0, 174.0]
+assert fj.jit(fj.grad(lambda w: fj.vmap(objective)(w, batch).sum()))(weights).tolist() == [56.0, 174.0]
+
+paired_batch = (batch, fj.Array.vector_f64([4.0, 5.0, 6.0, 7.0, 8.0, 9.0]).reshape(2, 3))
+assert fj.jit(fj.vmap(paired_loss))(paired_batch).tolist() == [32.0, 74.0]
+left, right = fj.jit(fj.vmap(fj.grad(paired_loss)))(paired_batch)
+assert left.shape == (2, 3) and right.shape == (2, 3)
+assert left.tolist() == [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+assert right.tolist() == [1.0, 2.0, 3.0, 2.0, 3.0, 4.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python scan transform composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_scan_rejects_invalid_contracts_and_restores_outer_tracing() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+xs = fj.Array.vector_f64([1.0, 2.0])
+valid = lambda c, x: (c+x, x)
+for invalid in (
+    lambda: fj.lax.scan(3, 0.0, xs),
+    lambda: fj.lax.scan(valid, 0.0),
+    lambda: fj.lax.scan(valid, 0.0, xs, length=-1),
+    lambda: fj.lax.scan(valid, 0.0, xs, length=3),
+    lambda: fj.lax.scan(valid, 0.0, 1.0),
+    lambda: fj.lax.scan(valid, 0.0, (xs, fj.Array.vector_f64([1.0]))),
+    lambda: fj.lax.scan(lambda c, x: c+x, 0.0, xs),
+    lambda: fj.lax.scan(lambda c, x: ([c+x], x), 0.0, xs),
+    lambda: fj.lax.scan(lambda c, x: (1, x), 0.0, xs),
+    lambda: fj.lax.scan(lambda c, x: (c.reshape(1), x), 0.0, xs),
+):
+    try:
+        invalid()
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError("invalid scan signatures must be rejected")
+
+class ScanFailure(Exception):
+    pass
+def failure(carry, x):
+    raise ScanFailure("body failed")
+
+@fj.jit
+def recover(x):
+    try:
+        fj.lax.scan(failure, 0.0, xs)
+    except ScanFailure as error:
+        assert str(error) == "body failed"
+    return fj.lax.scan(lambda c, row: (c+x*row, None), 0.0, xs)[0]
+
+assert recover(2.0).item() == 6.0
+assert fj.jit(fj.grad(recover))(3.0).item() == 3.0
+for context, message in ((fj.no_execution(True), "execution is disabled"),
+                         (fj.no_tracing(True), "tracing is disabled")):
+    with context:
+        try:
+            fj.lax.scan(valid, 0.0, xs)
+        except RuntimeError as error:
+            assert message in str(error)
+        else:
+            raise AssertionError("active execution scopes must be respected")
 "#
                 ),
                 Some(&globals),
