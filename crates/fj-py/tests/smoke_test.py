@@ -1781,6 +1781,34 @@ def test_callable_scan():
     print("✓ lax.scan preserves pytrees, reverse order, empty axes, and jit/grad/vmap composition")
 
 
+def test_callable_loops():
+    """Native loops preserve carries, dynamic bounds, and differentiable static counts."""
+    @fj.jit
+    def accumulate(limit, weight):
+        return fj.lax.while_loop(
+            lambda state: state["count"] < limit,
+            lambda state: {"count": state["count"] + 1,
+                           "total": state["total"] + weight},
+            {"count": 0, "total": 0.0},
+        )
+
+    result = accumulate(4, 2.5)
+    assert result["count"].item() == 4 and result["total"].item() == 10.0
+    with fj.no_tracing(True):
+        assert accumulate(2, 3.0)["total"].item() == 6.0
+
+    def loss(x):
+        return fj.lax.fori_loop(0, 4, lambda i, c: c + x*x*(i+1), 0.0)
+
+    assert fj.jit(loss)(2.0).item() == 40.0
+    assert fj.jit(fj.grad(loss))(2.0).item() == 40.0
+    assert fj.jit(fj.grad(fj.grad(loss)))(2.0).item() == 20.0
+    powers = fj.jit(fj.vmap(lambda n, x: fj.lax.fori_loop(0, n, lambda i, c: c*x, 1.0)))
+    assert powers(fj.Array.vector_i64([0, 2, 3]),
+                  fj.Array.vector_f64([2.0, 3.0, 4.0])).tolist() == [1.0, 9.0, 64.0]
+    print("✓ while_loop and fori_loop compose with jit, gradients, and variable-count batching")
+
+
 def test_pmap_fails_closed():
     """Test pmap reports the V1 multi-device unsupported contract."""
     jaxpr = fj.make_jaxpr_add_one()
@@ -1884,6 +1912,7 @@ if __name__ == "__main__":
     test_vmap()
     test_vmap_axes_and_empty_batches()
     test_callable_scan()
+    test_callable_loops()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()
     test_checkpoint()

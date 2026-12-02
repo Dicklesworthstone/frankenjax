@@ -8160,7 +8160,7 @@ mod tests {
                     [outer[1].id(), outer[0].id()]
                 );
                 assert_eq!(closed.jaxpr.invars.len(), 3);
-                assert_eq!(closed.const_values, [weights.clone()]);
+                assert_eq!(closed.const_values.as_slice(), std::slice::from_ref(&weights));
                 let args = [outer[0].clone(), captures[0].clone(), captures[1].clone()];
                 let mut outputs = super::inline_jaxpr(&closed.into_executable_jaxpr(), &args)?;
                 // Finalizing the child must retain the parent's concrete binding.

@@ -5982,11 +5982,163 @@ fn jvp(
 fn py_jvp(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
-    primals: Vec<PyValue>,
-    tangents: Vec<PyValue>,
-) -> PyResult<(Vec<PyValue>, Vec<PyValue>)> {
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&primals))?;
-    jvp(&PyJaxpr::from_jaxpr(jaxpr), primals, tangents)
+    primals: &Bound<'_, PyAny>,
+    tangents: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !target.is_callable() {
+        let primals = primals.extract::<Vec<PyValue>>()?;
+        let tangents = tangents.extract::<Vec<PyValue>>()?;
+        let jaxpr = resolve_target_to_jaxpr(py, target, Some(&primals))?;
+        return Ok(jvp(&PyJaxpr::from_jaxpr(jaxpr), primals, tangents)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
+    }
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let mut inputs = Vec::new();
+    let primal_tree = flatten_python_tree(primals, &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    let mut directions = Vec::new();
+    let tangent_tree = flatten_python_tree(tangents, &mut Vec::new(), &mut |leaf| {
+        directions.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    if !primal_tree.same_structure(&tangent_tree, py)? {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "jvp primals and tangents must have the same tree structure",
+        ));
+    }
+    let (PythonTree::List(trees) | PythonTree::Tuple(trees)) = primal_tree else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "jvp primals and tangents must be tuples or lists of positional arguments",
+        ));
+    };
+    let mut avals = inputs
+        .iter()
+        .map(PythonTraceInput::aval)
+        .collect::<Vec<_>>();
+    for (index, (primal, tangent)) in avals.iter().zip(&directions).enumerate() {
+        if !matches!(
+            primal.dtype,
+            DType::BF16
+                | DType::F16
+                | DType::F32
+                | DType::F64
+                | DType::Complex64
+                | DType::Complex128
+        ) {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "callable jvp requires floating-point or complex primal leaves; integer/bool tangent spaces are not supported",
+            ));
+        }
+        if primal != &tangent.aval() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "jvp tangent leaf {index} must have primal shape {:?} and dtype {:?}, got {:?}",
+                primal.shape.dims,
+                primal.dtype,
+                tangent.aval()
+            )));
+        }
+    }
+    let (jaxpr, output_tree, captures) = trace_python_callable(py, target, &trees, avals.clone())?;
+    avals.extend(captures.iter().map(|tracer| tracer.aval().clone()));
+    let var_avals =
+        fj_trace::infer_jaxpr_var_avals(&jaxpr, &avals).map_err(trace_error_to_py_err)?;
+    for (index, output) in jaxpr.outvars.iter().enumerate() {
+        let aval = var_avals
+            .get(output)
+            .ok_or_else(|| value_error("missing jvp output shape"))?;
+        if !matches!(
+            aval.dtype,
+            DType::BF16
+                | DType::F16
+                | DType::F32
+                | DType::F64
+                | DType::Complex64
+                | DType::Complex128
+        ) {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "callable jvp requires floating-point or complex output leaves; output leaf {index} has dtype {:?}, whose float0 tangent space is not supported",
+                aval.dtype,
+            )));
+        }
+    }
+    let input_avals = avals
+        .iter()
+        .map(|aval| fj_core::AbstractValue {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    let program =
+        fj_api::build_jvp_jaxpr_with_avals(&jaxpr, &input_avals).map_err(runtime_error)?;
+    let mut outputs = if staged {
+        // Captures are constant for this directional derivative, but remain
+        // explicit operands so enclosing differentiation can see their values.
+        let mut zero_captures = Vec::with_capacity(captures.len());
+        for capture in &captures {
+            let zero = fj_trace::TracerRef::literal(zero_literal_for_dtype(capture.aval().dtype))
+                .map_err(trace_error_to_py_err)?;
+            zero_captures.push(
+                zero.broadcast_in_dim(&capture.aval().shape.dims, &[])
+                    .map_err(trace_error_to_py_err)?,
+            );
+        }
+        let mut operands = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        operands.extend(captures);
+        operands.extend(
+            directions
+                .into_iter()
+                .map(PythonTraceInput::into_tracer)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(trace_error_to_py_err)?,
+        );
+        operands.extend(zero_captures);
+        fj_trace::inline_jaxpr(&program, &operands)
+            .map_err(trace_error_to_py_err)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        let values = inputs
+            .into_iter()
+            .chain(directions)
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        python_value_leaves(
+            py,
+            py_values_from_rust(execute_jaxpr_with_scopes(program, values)?),
+        )?
+    };
+    let count = output_tree.num_leaves();
+    if outputs.len() != 2 * count {
+        return Err(value_error(
+            "jvp output arity does not match the callable output tree",
+        ));
+    }
+    let tangent_outputs = outputs.split_off(count);
+    let primal_outputs = output_tree.rebuild(py, &mut outputs.into_iter())?;
+    let tangent_outputs = output_tree.rebuild(py, &mut tangent_outputs.into_iter())?;
+    Ok((primal_outputs, tangent_outputs)
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
 fn vjp(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
@@ -8581,6 +8733,328 @@ fn py_lax_switch<'py>(
     dispatch_python_branches(py, index, &branches, operands, true)
 }
 
+fn execute_python_loop(
+    py: Python<'_>,
+    inputs: Vec<PythonTraceInput>,
+    trace_loop: impl FnOnce(
+        &[fj_trace::TracerRef],
+    ) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>,
+    captured_py_err: &std::cell::RefCell<Option<PyErr>>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let staged = fj_trace::is_tracing();
+    if !staged && active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let map_error = |error| {
+        captured_py_err
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| trace_error_to_py_err(error))
+    };
+    if staged {
+        let tracers = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        trace_loop(&tracers)
+            .map_err(map_error)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect()
+    } else {
+        let avals = inputs.iter().map(PythonTraceInput::aval).collect();
+        let values = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        let closed = fj_trace::make_jaxpr_fallible(trace_loop, avals).map_err(map_error)?;
+        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        python_value_leaves(py, py_values_from_rust(outputs))
+    }
+}
+
+fn python_loop_body<'py>(
+    py: Python<'py>,
+    body: &Bound<'py, PyAny>,
+    arguments: &[fj_trace::TracerRef],
+    input_trees: &[PythonTree],
+    carry_tree: &PythonTree,
+) -> PyResult<Vec<fj_trace::TracerRef>> {
+    let ret = call_python_with_tracers(py, body, arguments, Some(input_trees))?;
+    let mut outputs = Vec::new();
+    let tree = flatten_python_tree(&ret, &mut Vec::new(), &mut |leaf| {
+        outputs.push(py_output_to_tracer(leaf)?);
+        Ok(())
+    })?;
+    if !carry_tree.same_structure(&tree, py)? {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "loop body carry must have the same Python tree structure as init_val",
+        ));
+    }
+    Ok(outputs)
+}
+
+fn rebuild_python_loop_carry(
+    py: Python<'_>,
+    tree: &PythonTree,
+    outputs: Vec<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let mut leaves = outputs.into_iter();
+    let carry = tree.rebuild(py, &mut leaves)?;
+    if leaves.next().is_some() {
+        return Err(value_error("unexpected loop carry output leaves"));
+    }
+    Ok(carry)
+}
+
+/// Execute a traced condition/body loop with a fixed carry tree.
+/// The condition returns a scalar boolean. Carries may be nested Python trees.
+#[pyfunction(name = "while_loop", signature = (cond_fun, body_fun, init_val))]
+fn py_lax_while_loop<'py>(
+    py: Python<'py>,
+    cond_fun: &Bound<'py, PyAny>,
+    body_fun: &Bound<'py, PyAny>,
+    init_val: &Bound<'py, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !cond_fun.is_callable() || !body_fun.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "while_loop condition and body must be callable",
+        ));
+    }
+    let mut inputs = Vec::new();
+    let carry_tree = flatten_python_tree(init_val, &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    let carry_count = inputs.len();
+    let captured_py_err = std::cell::RefCell::new(None);
+    let capture_error = |error| {
+        *captured_py_err.borrow_mut() = Some(error);
+        fj_trace::TraceError::CompositionViolation
+    };
+    let outputs = execute_python_loop(
+        py,
+        inputs,
+        |tracers| {
+            // Empty Python carries are legitimate; this private scalar supplies
+            // the nonempty native carry needed to anchor nested trace frames.
+            let dummy = if tracers.is_empty() {
+                Some(fj_trace::TracerRef::literal(Literal::I64(0))?)
+            } else {
+                None
+            };
+            let carries = tracers.iter().chain(dummy.iter()).collect::<Vec<_>>();
+            let result = fj_trace::trace_while_loop(
+                &carries,
+                |carries| {
+                    let result: PyResult<_> = (|| {
+                        let ret = call_python_with_tracers(
+                            py,
+                            cond_fun,
+                            &carries[..carry_count],
+                            Some(std::slice::from_ref(&carry_tree)),
+                        )?;
+                        let predicate = py_output_to_tracer(&ret)?;
+                        if predicate.aval().dtype != DType::Bool
+                            || predicate.aval().shape != Shape::scalar()
+                        {
+                            return Err(pyo3::exceptions::PyTypeError::new_err(
+                                "while_loop condition must return a scalar boolean",
+                            ));
+                        }
+                        Ok(predicate)
+                    })();
+                    result.map_err(&capture_error)
+                },
+                |carries| {
+                    let mut outputs = python_loop_body(
+                        py,
+                        body_fun,
+                        &carries[..carry_count],
+                        std::slice::from_ref(&carry_tree),
+                        &carry_tree,
+                    )
+                    .map_err(&capture_error)?;
+                    if carry_count == 0 {
+                        outputs.push(carries[0].clone());
+                    }
+                    Ok(outputs)
+                },
+                // The core's defensive default is 1000 iterations. A Python
+                // while_loop has no static trip limit and must not reject a
+                // convergent loop merely because it exceeds that default.
+                Some(usize::MAX),
+            )?;
+            Ok(result.into_iter().take(carry_count).collect())
+        },
+        &captured_py_err,
+    )?;
+    rebuild_python_loop_carry(py, &carry_tree, outputs)
+}
+
+fn concrete_loop_bound(input: &PythonTraceInput) -> Option<i128> {
+    let PythonTraceInput::Value(value) = input else {
+        return None;
+    };
+    let literal = match value {
+        Value::Scalar(literal) => *literal,
+        Value::Tensor(tensor) => *tensor.elements.first()?,
+    };
+    match literal {
+        Literal::I32(value) => Some(i128::from(value)),
+        Literal::I64(value) => Some(i128::from(value)),
+        Literal::U32(value) => Some(i128::from(value)),
+        Literal::U64(value) => Some(i128::from(value)),
+        _ => None,
+    }
+}
+
+/// Iterate body_fun(index, carry) for lower <= index < upper.
+/// Concrete bounds lower to Scan, preserving reverse-mode differentiation;
+/// traced bounds lower to While and retain its forward-mode AD contract.
+#[pyfunction(name = "fori_loop", signature = (lower, upper, body_fun, init_val))]
+fn py_lax_fori_loop<'py>(
+    py: Python<'py>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    body_fun: &Bound<'py, PyAny>,
+    init_val: &Bound<'py, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !body_fun.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "fori_loop body must be callable",
+        ));
+    }
+    let weak_integer = |value: &Bound<'_, PyAny>| {
+        value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>()
+    };
+    let (lower, upper) = match (weak_integer(lower), weak_integer(upper)) {
+        (true, false) => {
+            let upper = PythonTraceInput::from_python(upper)?;
+            let lower =
+                PythonTraceInput::Value(py_constant_value(lower, Some(upper.aval().dtype))?);
+            (lower, upper)
+        }
+        (false, true) => {
+            let lower = PythonTraceInput::from_python(lower)?;
+            let upper =
+                PythonTraceInput::Value(py_constant_value(upper, Some(lower.aval().dtype))?);
+            (lower, upper)
+        }
+        _ => (
+            PythonTraceInput::from_python(lower)?,
+            PythonTraceInput::from_python(upper)?,
+        ),
+    };
+    let lower_aval = lower.aval();
+    let upper_aval = upper.aval();
+    if lower_aval.shape != Shape::scalar()
+        || upper_aval.shape != Shape::scalar()
+        || !matches!(
+            lower_aval.dtype,
+            DType::I32 | DType::I64 | DType::U32 | DType::U64
+        )
+        || lower_aval.dtype != upper_aval.dtype
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "fori_loop bounds must be scalar integers with matching dtypes",
+        ));
+    }
+    let static_length = concrete_loop_bound(&lower)
+        .zip(concrete_loop_bound(&upper))
+        .map(|(lower, upper)| {
+            u32::try_from((upper - lower).max(0)).map_err(|_| {
+                value_error("fori_loop static trip count exceeds the supported dimension range")
+            })
+        })
+        .transpose()?;
+    let index_dtype = lower_aval.dtype;
+    let mut inputs = vec![lower, upper];
+    let carry_tree = flatten_python_tree(init_val, &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    let carry_count = inputs.len() - 2;
+    let input_trees = [PythonTree::Leaf, carry_tree];
+    let captured_py_err = std::cell::RefCell::new(None);
+    let capture_error = |error| {
+        *captured_py_err.borrow_mut() = Some(error);
+        fj_trace::TraceError::CompositionViolation
+    };
+    let outputs = execute_python_loop(
+        py,
+        inputs,
+        |tracers| {
+            let lower = &tracers[0];
+            let upper = &tracers[1];
+            let carries = &tracers[2..];
+            if let Some(length) = static_length {
+                let wide_dtype = if matches!(index_dtype, DType::U32 | DType::U64) {
+                    DType::U64
+                } else {
+                    DType::I64
+                };
+                let driver = fj_trace::TracerRef::iota(length, wide_dtype)?;
+                let lower = lower.convert_element_type(wide_dtype)?;
+                let dummy = if carries.is_empty() {
+                    Some(driver.bind_literal(Literal::I64(0))?)
+                } else {
+                    None
+                };
+                let carry_refs = carries.iter().chain(dummy.iter()).collect::<Vec<_>>();
+                let (final_carries, _) = fj_trace::trace_scan(
+                    &carry_refs,
+                    &driver,
+                    |carries, offset| {
+                        let index = lower.add_op(offset)?.convert_element_type(index_dtype)?;
+                        let mut args = vec![index];
+                        args.extend_from_slice(&carries[..carry_count]);
+                        let mut outputs =
+                            python_loop_body(py, body_fun, &args, &input_trees, &input_trees[1])
+                                .map_err(&capture_error)?;
+                        if carry_count == 0 {
+                            outputs.push(carries[0].clone());
+                        }
+                        Ok((outputs, Vec::new()))
+                    },
+                    false,
+                )?;
+                Ok(final_carries.into_iter().take(carry_count).collect())
+            } else {
+                let carry_refs = std::iter::once(lower)
+                    .chain(carries.iter())
+                    .collect::<Vec<_>>();
+                let final_carries = fj_trace::trace_while_loop(
+                    &carry_refs,
+                    |carries| carries[0].lt(upper),
+                    |carries| {
+                        let mut outputs =
+                            python_loop_body(py, body_fun, carries, &input_trees, &input_trees[1])
+                                .map_err(&capture_error)?;
+                        let one = carries[0]
+                            .bind_literal(Literal::I64(1))?
+                            .convert_element_type(index_dtype)?;
+                        outputs.insert(0, carries[0].add_op(&one)?);
+                        Ok(outputs)
+                    },
+                    Some(usize::MAX),
+                )?;
+                Ok(final_carries.into_iter().skip(1).collect())
+            }
+        },
+        &captured_py_err,
+    )?;
+    rebuild_python_loop_carry(py, &input_trees[1], outputs)
+}
+
 /// Slice one sequence leaf inside an index-driven scan. Zero-length scans
 /// still trace their body, but cannot form a real row slice; a typed zero with
 /// the row's abstract shape supplies that unreachable body's input instead.
@@ -8799,6 +9273,8 @@ fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let lax_mod = PyModule::new(py, "lax")?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_cond, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_switch, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_while_loop, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_fori_loop, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_scan, &lax_mod)?)?;
     m.add_submodule(&lax_mod)?;
 
@@ -9875,6 +10351,175 @@ mod tests {
         assert_eq!(tangents.len(), 1);
         assert!((primals[0].as_f64().unwrap() - 9.0).abs() < 1e-12);
         assert!((tangents[0].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn python_callable_jvp_preserves_trees_captures_and_composition() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def objective(p):
+    return {"loss": (p["w"]*p["w"]).sum() + p["b"]*p["b"],
+            "pair": (p["w"]*p["b"], None), "empty": []}
+p = {"w": fj.Array.vector_f64([2.0, 3.0]), "b": 1.0}
+v = {"w": fj.Array.vector_f64([0.5, -1.0]), "b": 2.0}
+for run in [lambda p,v: fj.jvp(objective, (p,), (v,)),
+            fj.jit(lambda p,v: fj.jvp(objective, (p,), (v,)))]:
+    y, dy = run(p, v)
+    assert y["loss"].item() == 14.0 and dy["loss"].item() == 0.0
+    assert y["pair"][0].tolist() == [2.0, 3.0]
+    assert dy["pair"][0].tolist() == [4.5, 5.0]
+    assert y["pair"][1] is None and dy["pair"][1] is None
+    assert y["empty"] == [] and dy["empty"] == []
+
+def captured(weight):
+    return fj.jvp(lambda x: weight*x*x, (3.0,), (2.0,))[1]
+assert fj.jit(captured)(4.0).item() == 48.0
+assert fj.jit(fj.grad(captured))(4.0).item() == 12.0
+nested = fj.jit(lambda x,v: fj.jvp(
+    lambda y: fj.jvp(lambda z: z*z*z, (y,), (1.0,))[1], (x,), (v,)))
+y, dy = nested(2.0, 3.0)
+assert y.item() == 12.0 and dy.item() == 36.0
+
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0])
+mapped = fj.jit(fj.vmap(lambda x,v: fj.jvp(lambda y: {"square": y*y}, (x,), (v,))))
+y, dy = mapped(batch, batch)
+assert y["square"].tolist() == [1.0, 4.0, 9.0]
+assert dy["square"].tolist() == [2.0, 8.0, 18.0]
+
+f32 = fj.Array.vector_f64([2.0, 3.0]).astype("F32")
+y, dy = fj.jit(lambda x,v: fj.jvp(lambda z: z*z, (x,), (v,)))(f32, f32)
+assert y.dtype == "F32" and dy.dtype == "F32"
+assert dy.tolist() == [8.0, 18.0]
+y, dy = fj.jvp(lambda z: abs(z), (3.0+4.0j,), (1.0+0.0j,))
+assert y.item() == 5.0 and abs(dy.item()-0.6) < 1e-12
+empty = {"none": None, "items": []}
+y, dy = fj.jvp(lambda p: {"value": 7.0, "empty": p}, (empty,), (empty,))
+assert y["value"].item() == 7.0 and dy["value"].item() == 0.0
+assert y["empty"] == empty and dy["empty"] == empty
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable JVP composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_jvp_validates_tangent_contracts_and_restores_tracing() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+for primals, tangents in [
+    (({"x": 2.0},), ({"y": 1.0},)),
+    ((2.0,), [1.0]),
+    ((2.0,), (1,)),
+    ((2,), (1,)),
+    ((fj.Array.vector_f64([1.0, 2.0]),), (fj.Array.vector_f64([1.0]),)),
+    ((fj.Array.vector_f64([1.0]).astype("F32"),), (fj.Array.vector_f64([1.0]),)),
+    (2.0, 1.0),
+]:
+    try:
+        fj.jvp(lambda x: x*x, primals, tangents)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("invalid JVP inputs were accepted")
+
+for function in [lambda x: 3, lambda x: True, lambda x: x > 0.0,
+                 lambda x: {"value": x*x, "aux": [1]}]:
+    def differentiate(x):
+        return fj.jvp(function, (x,), (1.0,))
+    for run in [differentiate, fj.jit(differentiate)]:
+        try:
+            run(2.0)
+        except TypeError as error:
+            assert "output leaf" in str(error) and "float0" in str(error)
+        else:
+            raise AssertionError("integer/Boolean output tangents were accepted")
+empty = {"none": None, "items": []}
+assert fj.jvp(lambda x: empty, (2.0,), (1.0,)) == (empty, empty)
+
+def broken(x):
+    raise LookupError("original JVP body error")
+try:
+    fj.jvp(broken, (2.0,), (1.0,))
+except LookupError as error:
+    assert str(error) == "original JVP body error"
+else:
+    raise AssertionError("body error was swallowed")
+for scope in [fj.no_execution(True), fj.no_tracing(True)]:
+    with scope:
+        try:
+            fj.jvp(lambda x: x*x, (2.0,), (1.0,))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("JVP ignored an active execution/tracing scope")
+assert fj.jit(lambda x: fj.jvp(lambda y: y*y, (x,), (1.0,))[1])(3.0).item() == 6.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable JVP validation failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_mapped_indexing_composes_with_jit_and_grad() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+table = fj.Array.vector_f64([10.0, 20.0, 30.0, 40.0])
+indices = fj.Array.vector_i64([-1, 0, 2, 10])
+def lookup_loss(values):
+    return fj.vmap(lambda i: values[i])(indices).sum()
+assert fj.jit(lookup_loss)(table).item() == 120.0
+assert fj.jit(fj.grad(lookup_loss))(table).tolist() == [1.0, 0.0, 1.0, 2.0]
+
+rows = fj.Array.vector_f64([10.0, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0]).reshape(2, 4)
+positions = fj.Array.vector_i64([2, -1])
+read = lambda row, i: row[i]
+assert fj.jit(fj.vmap(read))(rows, positions).tolist() == [30.0, 4.0]
+gradients = fj.jit(fj.vmap(fj.grad(read)))(rows, positions)
+assert gradients.shape == (2, 4)
+assert gradients.tolist() == [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable mapped indexing composition failed: {error}");
+            });
+        });
     }
 
     #[test]
@@ -11670,6 +12315,241 @@ for context, message in ((fj.no_execution(True), "execution is disabled"),
                 None,
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_callable_loop_while_preserves_trees_captures_and_dynamic_cache_reuse() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+def accumulate(limit, weight, initial):
+    def condition(state):
+        traces.append("condition")
+        return state["meta"][0] < limit
+    def step(state):
+        traces.append("body")
+        return {"value": state["value"] + weight,
+                "meta": (state["meta"][0] + 1, None)}
+    return fj.lax.while_loop(condition, step, {"value": initial, "meta": (0, None)})
+
+initial = fj.Array.vector_f64([1.0, 2.0])
+compiled = fj.jit(accumulate)
+result = compiled(3, 0.5, initial)
+assert result["value"].tolist() == [2.5, 3.5]
+assert result["meta"][0].item() == 3 and result["meta"][1] is None
+assert traces == ["condition", "body"]
+with fj.no_tracing(True):
+    result = compiled(5, 2.0, initial)
+assert result["value"].tolist() == [11.0, 12.0]
+assert result["meta"][0].item() == 5 and traces == ["condition", "body"]
+
+counter = fj.jit(lambda: fj.lax.while_loop(lambda n: n < 1005, lambda n: n + 1, 0))
+assert counter().item() == 1005
+assert fj.lax.while_loop(lambda x: False, lambda x: x, None) is None
+empty = fj.lax.while_loop(lambda x: False, lambda x: x, {"empty": [], "none": None})
+assert empty == {"empty": [], "none": None}
+graph = fj.make_jaxpr(lambda x: fj.lax.while_loop(lambda s: s < 4.0, lambda s: s+1.0, x),
+                      [fj.Array.scalar_f64(0.0)])
+assert graph.primitives.count("while_loop") == 1
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python while-loop regression failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_loop_static_fori_preserves_exact_gradients_and_compact_ir() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def loss(weight):
+    def step(i, state):
+        return {"total": state["total"] + weight*weight*(i*i + 1),
+                "meta": (state["meta"][0] + 1, None)}
+    return fj.lax.fori_loop(-2, 3, step, {"total": 0.0, "meta": (0, None)})["total"]
+
+assert fj.jit(loss)(2.0).item() == 60.0
+assert fj.jit(fj.grad(loss))(2.0).item() == 60.0
+assert fj.jit(fj.grad(fj.grad(loss)))(2.0).item() == 30.0
+weights = fj.Array.vector_f64([1.0, 2.0, 3.0])
+assert fj.jit(fj.vmap(loss))(weights).tolist() == [15.0, 60.0, 135.0]
+assert fj.jit(fj.vmap(fj.grad(loss)))(weights).tolist() == [30.0, 60.0, 90.0]
+
+def sequence_loss(values):
+    return fj.lax.fori_loop(0, 3, lambda i, c: c + values[i]*values[i], 0.0)
+assert fj.jit(fj.grad(sequence_loss))(weights).tolist() == [2.0, 4.0, 6.0]
+
+short = fj.make_jaxpr(lambda x: fj.lax.fori_loop(0, 2, lambda i, c: c + x, 0.0),
+                      [fj.Array.scalar_f64(2.0)])
+long = fj.make_jaxpr(lambda x: fj.lax.fori_loop(0, 2000, lambda i, c: c + x, 0.0),
+                     [fj.Array.scalar_f64(2.0)])
+assert short.primitives.count("scan") == long.primitives.count("scan") == 1
+assert short.num_equations == long.num_equations
+for lower, upper in ((2, 2), (3, -2)):
+    unchanged = fj.lax.fori_loop(lower, upper, lambda i, c: c+1.0, weights)
+    assert unchanged.shape == (3,) and unchanged.tolist() == [1.0, 2.0, 3.0]
+assert fj.lax.fori_loop(0, 4, lambda i, c: None, None) is None
+
+lower = fj.Array.scalar_i64(-2).astype("int32")
+integer_sum = fj.lax.fori_loop(lower, 3, lambda i, c: c+i, lower*0)
+assert integer_sum.dtype == "I32" and integer_sum.item() == 0
+high = (1 << 63) - 3
+assert fj.lax.fori_loop(high, high+2, lambda i, c: i, high).item() == high+1
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python static for-loop regression failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_loop_dynamic_fori_and_while_compose_with_batching_and_jvp() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def power(limit, base):
+    return fj.lax.fori_loop(0, limit, lambda i, carry: carry*base, 1.0)
+
+compiled = fj.jit(power)
+assert compiled(3, 2.0).item() == 8.0
+with fj.no_tracing(True):
+    assert compiled(5, 3.0).item() == 243.0
+assert compiled(-2, 3.0).item() == 1.0
+limits = fj.Array.vector_i64([0, 1, 3, 2])
+bases = fj.Array.vector_f64([2.0, 3.0, 2.0, 4.0])
+assert fj.jit(fj.vmap(power))(limits, bases).tolist() == [1.0, 3.0, 8.0, 16.0]
+assert fj.jit(fj.vmap(power))(fj.Array.vector_i64([]), fj.Array.vector_f64([])).shape == (0,)
+
+def repeated(base):
+    state = fj.lax.while_loop(lambda state: state[0] < 3,
+                              lambda state: (state[0]+1, state[1]*base), (0, 1.0))
+    return state[1]
+
+program = fj.make_jaxpr(repeated, [fj.Array.scalar_f64(2.0)])
+assert program.primitives.count("while_loop") == 1
+primal, tangent = fj.jvp(program, [fj.Array.scalar_f64(2.0)], [fj.Array.scalar_f64(1.0)])
+assert primal[0].item() == 8.0 and tangent[0].item() == 12.0
+primal, tangent = fj.jit(lambda x, d: fj.jvp(repeated, (x,), (d,)))(2.0, 3.0)
+assert primal.item() == 8.0 and tangent.item() == 36.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python dynamic loop composition regression failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_loop_rejects_invalid_contracts_and_restores_tracing_after_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+for invalid in (
+    lambda: fj.lax.while_loop(1, lambda x: x, 0.0),
+    lambda: fj.lax.while_loop(lambda x: False, 1, 0.0),
+    lambda: fj.lax.while_loop(lambda x: 0, lambda x: x, 0.0),
+    lambda: fj.lax.while_loop(lambda x: x.reshape(1) < 0.0, lambda x: x, 0.0),
+    lambda: fj.lax.while_loop(lambda x: False, lambda x: [x], 0.0),
+    lambda: fj.lax.while_loop(lambda x: False, lambda x: 0, 0.0),
+    lambda: fj.lax.while_loop(lambda x: False, lambda x: x.reshape(1), 0.0),
+    lambda: fj.lax.fori_loop(0, 3, 1, 0.0),
+    lambda: fj.lax.fori_loop(0.0, 3.0, lambda i, c: c, 0.0),
+    lambda: fj.lax.fori_loop(False, True, lambda i, c: c, 0.0),
+    lambda: fj.lax.fori_loop(fj.Array.vector_i64([0]), 3, lambda i, c: c, 0.0),
+    lambda: fj.lax.fori_loop(fj.Array.scalar_i64(0).astype("int32"),
+                             fj.Array.scalar_i64(3), lambda i, c: c, 0.0),
+    lambda: fj.lax.fori_loop(0, 3, lambda i, c: (c,), 0.0),
+    lambda: fj.lax.fori_loop(0, 3, lambda i, c: 1, 0.0),
+    lambda: fj.lax.fori_loop(0, 3, lambda i, c: c.reshape(1), 0.0),
+):
+    try:
+        invalid()
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError("invalid loop contract must be rejected")
+
+class LoopFailure(Exception):
+    pass
+def fail(*args):
+    raise LoopFailure("original loop exception")
+
+@fj.jit
+def recover(x):
+    for attempt in (
+        lambda: fj.lax.while_loop(fail, lambda x: x, x),
+        lambda: fj.lax.while_loop(lambda x: False, fail, x),
+        lambda: fj.lax.fori_loop(0, 2, fail, x),
+    ):
+        try:
+            attempt()
+        except LoopFailure as error:
+            assert str(error) == "original loop exception"
+    return fj.lax.fori_loop(0, 2, lambda i, c: c+x, 0.0)
+
+assert recover(3.0).item() == 6.0
+assert fj.jit(fj.grad(recover))(3.0).item() == 2.0
+for context, message in ((fj.no_execution(True), "execution is disabled"),
+                         (fj.no_tracing(True), "tracing is disabled")):
+    with context:
+        for call in (lambda: fj.lax.while_loop(lambda c: c < 1, lambda c: c+1, 0),
+                     lambda: fj.lax.fori_loop(0, 2, lambda i, c: c+1, 0)):
+            try:
+                call()
+            except RuntimeError as error:
+                assert message in str(error)
+            else:
+                raise AssertionError("loop must respect active execution scopes")
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python loop validation regression failed: {error}");
+            });
         });
     }
 

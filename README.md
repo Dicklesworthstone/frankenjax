@@ -156,6 +156,61 @@ side effects happen during tracing rather than once per iteration. Scans
 compose with `jit`, `grad`, and `vmap`; this Python API does not expose an
 `unroll` option.
 
+`fj.lax.while_loop(cond, body, init)` repeats while `cond(carry)` is true.
+`fj.lax.fori_loop(lower, upper, body, init)` calls `body(i, carry)` over
+`lower <= i < upper`:
+
+```python
+@fj.jit
+def accumulate(limit, x):
+    return fj.lax.while_loop(
+        lambda s: s["i"] < limit,
+        lambda s: {"i": s["i"] + 1, "total": s["total"] + x},
+        {"i": 0, "total": 0.0},
+    )
+
+def repeat(n, x):
+    return fj.lax.fori_loop(0, n, lambda i, total: total + x, 0.0)
+
+assert accumulate(3, 2.0)["total"].item() == 6.0
+assert fj.grad(lambda x: repeat(3, x))(2.0).item() == 3.0
+assert fj.jit(repeat)(3, 2.0).item() == 6.0
+```
+
+Both loops preserve the carry's tree, leaf shapes, and dtypes; a while
+condition must return a scalar boolean. Concrete integer `fori_loop` bounds
+use `scan` and support reverse-mode differentiation. Traced integer bounds
+use `while_loop`. Loops compose with `jit` and `vmap`; mapped while conditions
+let examples stop at different iterations. Forward-mode differentiation is
+supported through both loops; reverse-mode `grad` through `while_loop` or a
+traced-bound `fori_loop` is unavailable. Neither Python loop API exposes
+`unroll`.
+
+`fj.jvp(fun, primals, tangents)` accepts matching tuples or lists of argument
+trees and returns the primal and tangent results with the callable's output
+tree. Numerical input and output leaves must be floating-point or complex;
+each tangent must match its primal's shape and dtype:
+
+```python
+value, tangent = fj.jvp(
+    lambda p: {"energy": p["x"] * p["x"]},
+    ({"x": 3.0},), ({"x": 1.0},),
+)
+assert value["energy"].item() == 9.0 and tangent["energy"].item() == 6.0
+```
+
+`dynamic_slice`, `dynamic_update_slice`, `gather`, and `scatter` support
+mapped indices and shared operands, including nested `vmap`:
+
+```python
+windows = fj.vmap(lambda x, i: x.dynamic_slice([i], [2]), in_axes=(None, 0))
+x = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0])
+assert windows(x, fj.Array.vector_i64([0, -1])).tolist() == [[1.0, 2.0], [3.0, 4.0]]
+```
+
+General `gather`/`scatter` with mapped operands currently reject U64 indices;
+dynamic slice and update starts support U64.
+
 ## Worked Example: End-to-End Gradient Computation
 
 What happens internally when you compute `grad(f)(3.0)` for f(x) = x^2 + 3x:
