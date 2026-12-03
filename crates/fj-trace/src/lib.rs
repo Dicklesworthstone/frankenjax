@@ -8127,7 +8127,7 @@ pub fn infer_equation_output_avals(
 mod tests {
     use super::{
         JaxprTrace, ShapedArray, SimpleTraceContext, TraceContext, TraceError, TraceToJaxpr,
-        TracerId, TracerRef,
+        TracerId, TracerRef, make_jaxpr_fallible,
     };
     use fj_core::{
         Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Transform, Value,

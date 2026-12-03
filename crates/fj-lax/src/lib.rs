@@ -15774,6 +15774,139 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_in_dim_rank_zero_preserves_dtype_and_literal_bits() {
+        use fj_core::Literal;
+
+        // This is the representation emitted by TracerRef::broadcast_in_dim
+        // for scalar tangent seeds and zero tangents of captured scalar inputs.
+        let params = BTreeMap::from([
+            ("shape".to_owned(), String::new()),
+            ("broadcast_dimensions".to_owned(), String::new()),
+        ]);
+        for literal in [
+            Literal::Bool(true),
+            Literal::I32(-7),
+            Literal::I64(i64::MIN),
+            Literal::U32(u32::MAX),
+            Literal::U64(u64::MAX),
+            Literal::BF16Bits(0x8000),
+            Literal::F16Bits(0x8000),
+            Literal::F32Bits(0x7fc0_1234),
+            Literal::from_f64(-0.0),
+            Literal::Complex64Bits(2.0_f32.to_bits(), (-3.0_f32).to_bits()),
+            Literal::Complex128Bits(2.0_f64.to_bits(), (-3.0_f64).to_bits()),
+        ] {
+            let scalar = Value::Scalar(literal);
+            let rank_zero = Value::Tensor(
+                TensorValue::new(scalar.dtype(), Shape::scalar(), vec![literal]).unwrap(),
+            );
+            for input in [scalar, rank_zero] {
+                let output = eval_primitive(
+                    Primitive::BroadcastInDim,
+                    std::slice::from_ref(&input),
+                    &params,
+                )
+                .unwrap();
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(output.dtype(), input.dtype());
+                assert_eq!(tensor.shape, Shape::scalar());
+                assert_eq!(tensor.elements.len(), 1);
+                assert_eq!(tensor.elements[0], literal);
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_in_dim_rank_zero_tensor_accepts_empty_axis_mapping() {
+        let input =
+            Value::Tensor(TensorValue::new_f64_values(Shape::scalar(), vec![-0.0]).unwrap());
+        for (shape, dims, count) in [
+            ("", vec![], 1),
+            ("2,3", vec![2, 3], 6),
+            ("0,3", vec![0, 3], 0),
+        ] {
+            for mapping in [None, Some(""), Some(" \t ")] {
+                let mut params = BTreeMap::from([("shape".to_owned(), shape.to_owned())]);
+                if let Some(mapping) = mapping {
+                    params.insert("broadcast_dimensions".to_owned(), mapping.to_owned());
+                }
+                let output = eval_primitive(
+                    Primitive::BroadcastInDim,
+                    std::slice::from_ref(&input),
+                    &params,
+                )
+                .unwrap();
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, DType::F64);
+                assert_eq!(tensor.shape.dims, dims);
+                assert_eq!(tensor.elements.len(), count);
+                assert!(
+                    tensor
+                        .elements
+                        .iter()
+                        .all(|value| { value.as_f64().unwrap().to_bits() == (-0.0_f64).to_bits() })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_in_dim_scalar_shape_keeps_invalid_mappings_fail_closed() {
+        let scalar = Value::scalar_f64(2.0);
+        for shape in ["", "3"] {
+            for mapping in ["0", "0,1", ",", "not-an-axis"] {
+                let params = BTreeMap::from([
+                    ("shape".to_owned(), shape.to_owned()),
+                    ("broadcast_dimensions".to_owned(), mapping.to_owned()),
+                ]);
+                assert!(
+                    eval_primitive(
+                        Primitive::BroadcastInDim,
+                        std::slice::from_ref(&scalar),
+                        &params,
+                    )
+                    .is_err(),
+                    "scalar accepted invalid broadcast_dimensions={mapping:?}"
+                );
+            }
+        }
+
+        let vector = Value::vector_f64(&[2.0]).unwrap();
+        for mapping in [None, Some(""), Some("0")] {
+            let mut params = BTreeMap::from([("shape".to_owned(), String::new())]);
+            if let Some(mapping) = mapping {
+                params.insert("broadcast_dimensions".to_owned(), mapping.to_owned());
+            }
+            assert!(
+                eval_primitive(
+                    Primitive::BroadcastInDim,
+                    std::slice::from_ref(&vector),
+                    &params,
+                )
+                .is_err(),
+                "broadcast must not remove the input's nonzero rank"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_in_dim_empty_shape_does_not_accept_missing_or_malformed_shapes() {
+        let input = [Value::scalar_f64(2.0)];
+        assert!(eval_primitive(Primitive::BroadcastInDim, &input, &BTreeMap::new()).is_err());
+        for shape in [",", "1,", ",1", "1,,2", "not-a-shape"] {
+            let params = BTreeMap::from([("shape".to_owned(), shape.to_owned())]);
+            assert!(eval_primitive(Primitive::BroadcastInDim, &input, &params).is_err());
+        }
+        let params = BTreeMap::from([("shape".to_owned(), " \t ".to_owned())]);
+        let output = eval_primitive(Primitive::BroadcastInDim, &input, &params).unwrap();
+        assert_eq!(output.as_tensor().unwrap().shape, Shape::scalar());
+        assert_eq!(
+            output.as_tensor().unwrap().elements[0],
+            Literal::from_f64(2.0)
+        );
+    }
+
+    #[test]
     fn broadcast_in_dim_vector_to_matrix() {
         let input = Value::vector_i64(&[1, 2, 3]).unwrap();
         let mut params = BTreeMap::new();

@@ -1271,6 +1271,39 @@ pub(crate) fn eval_broadcast_in_dim(
     }
 
     let target_dims = parse_broadcast_target_dims(primitive, params)?;
+    let input_rank = inputs[0]
+        .as_tensor()
+        .map_or(0, |tensor| tensor.shape.rank());
+    let broadcast_dims = if let Some(raw) = params.get("broadcast_dimensions") {
+        // The trace layer represents a rank-zero input's axis mapping as an
+        // empty list. Do not relax the generic parser: other parameters require
+        // at least one integer, and malformed nonempty lists must still fail.
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_usize_param(primitive, "broadcast_dimensions", params)?
+        }
+    } else {
+        // Default: map input axes to trailing output axes.
+        let output_rank = target_dims.len();
+        if input_rank > output_rank {
+            return Err(EvalError::Unsupported {
+                primitive,
+                detail: format!("input rank {input_rank} exceeds output rank {output_rank}"),
+            });
+        }
+        (output_rank - input_rank..output_rank).collect()
+    };
+    if broadcast_dims.len() != input_rank {
+        return Err(EvalError::Unsupported {
+            primitive,
+            detail: format!(
+                "broadcast_dimensions length {} must equal input rank {}",
+                broadcast_dims.len(),
+                input_rank
+            ),
+        });
+    }
 
     match &inputs[0] {
         Value::Scalar(lit) => {
@@ -1359,32 +1392,6 @@ pub(crate) fn eval_broadcast_in_dim(
             }
         }
         Value::Tensor(tensor) => {
-            let broadcast_dims = if params.contains_key("broadcast_dimensions") {
-                parse_usize_param(primitive, "broadcast_dimensions", params)?
-            } else {
-                // Default: map input axes to trailing output axes.
-                let out_rank = target_dims.len();
-                let in_rank = tensor.shape.rank();
-                if in_rank > out_rank {
-                    return Err(EvalError::Unsupported {
-                        primitive,
-                        detail: format!("input rank {} exceeds output rank {}", in_rank, out_rank),
-                    });
-                }
-                (out_rank - in_rank..out_rank).collect()
-            };
-
-            if broadcast_dims.len() != tensor.shape.rank() {
-                return Err(EvalError::Unsupported {
-                    primitive,
-                    detail: format!(
-                        "broadcast_dimensions length {} must equal input rank {}",
-                        broadcast_dims.len(),
-                        tensor.shape.rank()
-                    ),
-                });
-            }
-
             let out_rank = target_dims.len();
             let mut seen = BTreeSet::new();
             for (in_axis, &out_axis) in broadcast_dims.iter().enumerate() {
@@ -1862,6 +1869,11 @@ fn parse_broadcast_target_dims(
     primitive: Primitive,
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<u32>, EvalError> {
+    // An explicitly empty dimension list denotes a scalar shape, just as it
+    // does in tracing and reshape. A missing shape remains an error.
+    if params.get("shape").is_some_and(|raw| raw.trim().is_empty()) {
+        return Ok(Vec::new());
+    }
     parse_i64_param(primitive, "shape", params)?
         .into_iter()
         .map(|d| {
@@ -6928,7 +6940,10 @@ fn convert_literal(lit: Literal, target: DType) -> Result<Literal, EvalError> {
         // the double rounding that a plain `as f32` would cause near a tie.
         DType::F16 => Literal::from_f16_f64(f64_val().unwrap_or(0.0)),
         DType::BF16 => Literal::from_bf16_f64(f64_val().unwrap_or(0.0)),
-        DType::I64 | DType::I32 => Literal::I64(i64_val().unwrap_or(0)),
+        DType::I64 => Literal::I64(i64_val().unwrap_or(0)),
+        // Scalars need the same width and wrapping as the I32 tensor path.
+        // Returning I64 here silently widens traced loop indices and carries.
+        DType::I32 => Literal::I32(i64_val().unwrap_or(0) as i32),
         DType::U64 => Literal::U64(u64_val().unwrap_or(0)),
         DType::U32 => Literal::U32(u64_val().unwrap_or(0) as u32),
         DType::Bool => Literal::Bool(bool_val()),
@@ -31631,6 +31646,33 @@ mod tests {
         let p = params(&[("new_dtype", "i64")]);
         let result = eval_convert_element_type(&[x], &p).unwrap();
         assert_eq!(result.as_i64_scalar(), Some(3));
+    }
+
+    #[test]
+    fn convert_element_type_scalar_i32_preserves_dtype_and_narrowing() {
+        let p = params(&[("new_dtype", "i32")]);
+        for (literal, expected) in [
+            (Literal::I32(-2), -2),
+            (Literal::I64(-2), -2),
+            (Literal::I64(i64::from(i32::MAX) + 1), i32::MIN),
+            (Literal::I64(i64::MAX), -1),
+            (Literal::U32(u32::MAX), -1),
+            (Literal::from_f64(3.75), 3),
+            (Literal::from_f32(-3.75), -3),
+            (Literal::from_f64(f64::NAN), 0),
+            (Literal::Bool(true), 1),
+        ] {
+            let scalar = Value::Scalar(literal);
+            let vector = Value::Tensor(
+                TensorValue::new(scalar.dtype(), Shape::vector(1), vec![literal]).unwrap(),
+            );
+            let converted = eval_convert_element_type(&[scalar], &p).unwrap();
+            assert_eq!(converted, Value::Scalar(Literal::I32(expected)));
+            let converted_vector = eval_convert_element_type(&[vector], &p).unwrap();
+            let tensor = converted_vector.as_tensor().unwrap();
+            assert_eq!(tensor.dtype, DType::I32);
+            assert_eq!(tensor.elements[0].as_i64(), Some(i64::from(expected)));
+        }
     }
 
     // ── Tile ──
