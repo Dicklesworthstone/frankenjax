@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TracerId(pub u32);
@@ -574,8 +575,20 @@ fn ensure_dense_var(
     Ok(*var)
 }
 
+/// Cloning trace state creates a distinct context, even when its tracer IDs and
+/// abstract values happen to match the original state.
+#[derive(Debug, Default)]
+struct TraceContextIdentity(Arc<()>);
+
+impl Clone for TraceContextIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SimpleTraceContext {
+    identity: TraceContextIdentity,
     next_tracer_id: u32,
     next_trace_id: u64,
     fast_binary_elementwise_ops: bool,
@@ -612,6 +625,7 @@ impl SimpleTraceContext {
 
     fn new_with_binary_fast_path(fast_binary_elementwise_ops: bool) -> Self {
         Self {
+            identity: TraceContextIdentity::default(),
             next_tracer_id: 1,
             next_trace_id: 2,
             fast_binary_elementwise_ops,
@@ -5169,6 +5183,44 @@ pub struct TracerRef {
     ctx: Rc<RefCell<SimpleTraceContext>>,
 }
 
+/// A transferable tracer identity that does not retain its thread-local context.
+///
+/// Tokens may be stored or dropped on any thread. Resolving one requires its
+/// originating context and tracer scope to remain active on the current thread;
+/// a token never extends the lifetime of a trace or permits cross-thread tracing.
+#[derive(Debug, Clone)]
+pub struct TracerToken {
+    id: TracerId,
+    aval: ShapedArray,
+    identity: Arc<()>,
+}
+
+impl TracerToken {
+    /// Recover a tracer only while its originating context is active.
+    /// Ancestor contexts remain eligible during nested traces.
+    pub fn resolve(&self) -> Result<TracerRef, TraceError> {
+        let ctx = ACTIVE_TRACE_CTX_STACK.with(|stack| {
+            let stack = stack.borrow();
+            if stack.is_empty() {
+                return Err(TraceError::CompositionViolation);
+            }
+            stack
+                .iter()
+                .rev()
+                .find(|ctx| Arc::ptr_eq(&ctx.borrow().identity.0, &self.identity))
+                .cloned()
+                .ok_or(TraceError::ForeignTracerContext { tracer_id: self.id })
+        })?;
+        let tracer = TracerRef {
+            id: self.id,
+            aval: self.aval.clone(),
+            ctx: Rc::clone(&ctx),
+        };
+        tracer.validate_against_ctx(&ctx)?;
+        Ok(tracer)
+    }
+}
+
 impl std::fmt::Debug for TracerRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TracerRef")
@@ -5198,6 +5250,16 @@ impl TracerRef {
     #[must_use]
     pub fn context(&self) -> Rc<RefCell<SimpleTraceContext>> {
         Rc::clone(&self.ctx)
+    }
+
+    /// Save this tracer's identity without retaining its thread-local context.
+    #[must_use]
+    pub fn token(&self) -> TracerToken {
+        TracerToken {
+            id: self.id,
+            aval: self.aval.clone(),
+            identity: Arc::clone(&self.ctx.borrow().identity.0),
+        }
     }
 
     /// Get the tracer ID.
@@ -8146,6 +8208,107 @@ mod tests {
 
     const PACKET_ID: &str = "FJ-P2C-001";
     const SUITE_ID: &str = "fj-trace";
+
+    #[test]
+    fn tracer_tokens_preserve_active_ancestors_and_reject_expired_scopes() {
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let mut saved = None;
+        let graph = make_jaxpr_fallible(
+            |outer| {
+                let ctx = outer[0].context();
+                let owners = Rc::strong_count(&ctx);
+                let token = outer[0].token();
+                let another_token = token.clone();
+                assert_eq!(Rc::strong_count(&ctx), owners);
+
+                // A different nested context must not hide a still-active
+                // ancestor, nor be mistaken for that ancestor.
+                let nested_ctx = Rc::new(RefCell::new(SimpleTraceContext::new()));
+                let nested_guard = super::ActiveTraceCtxGuard::push(nested_ctx);
+                assert_eq!(another_token.resolve()?.id(), outer[0].id());
+                drop(nested_guard);
+
+                let mut expired = None;
+                let (closed, captures) = super::trace_with_captures(
+                    |inner| {
+                        expired = Some(inner[0].token());
+                        Ok(vec![inner[0].binary_op(Primitive::Mul, &token.resolve()?)?])
+                    },
+                    vec![scalar.clone()],
+                )?;
+                assert!(matches!(
+                    expired.unwrap().resolve(),
+                    Err(TraceError::UnboundTracerInput { .. })
+                ));
+                assert_eq!(captures.len(), 1);
+                let operands = [outer[0].clone(), captures[0].clone()];
+                saved = Some(token);
+                super::inline_jaxpr(&closed.into_executable_jaxpr(), &operands)
+            },
+            vec![scalar.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&graph.jaxpr, &[Value::scalar_f64(3.0)]).unwrap(),
+            [Value::scalar_f64(9.0)]
+        );
+        let token = saved.unwrap();
+        assert!(matches!(
+            token.resolve(),
+            Err(TraceError::CompositionViolation)
+        ));
+        let error = make_jaxpr_fallible(|_| Ok(vec![token.resolve()?]), vec![scalar]).unwrap_err();
+        assert!(matches!(error, TraceError::ForeignTracerContext { .. }));
+    }
+
+    #[test]
+    fn tracer_tokens_are_transferable_without_sharing_context_ownership() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::TracerToken>();
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let ctx = Rc::new(RefCell::new(SimpleTraceContext::new()));
+        let tracer = TracerRef {
+            id: ctx.borrow_mut().bind_input(scalar.clone()).unwrap(),
+            aval: scalar.clone(),
+            ctx: Rc::clone(&ctx),
+        };
+        let token = tracer.token();
+        let cloned_ctx = Rc::new(RefCell::new(ctx.borrow().clone()));
+        let cloned_guard = super::ActiveTraceCtxGuard::push(cloned_ctx);
+        assert!(matches!(
+            token.resolve(),
+            Err(TraceError::ForeignTracerContext { .. })
+        ));
+        drop(cloned_guard);
+
+        let guard = super::ActiveTraceCtxGuard::push(Rc::clone(&ctx));
+        let token = std::thread::spawn(move || {
+            assert!(matches!(
+                token.resolve(),
+                Err(TraceError::CompositionViolation)
+            ));
+            let error =
+                make_jaxpr_fallible(|_| Ok(vec![token.resolve()?]), vec![scalar]).unwrap_err();
+            assert!(matches!(error, TraceError::ForeignTracerContext { .. }));
+            token
+        })
+        .join()
+        .unwrap();
+        assert_eq!(token.resolve().unwrap().id(), tracer.id());
+        drop(guard);
+        drop(tracer);
+        assert_eq!(Rc::strong_count(&ctx), 1);
+        drop(ctx);
+        // Destruction on another thread cannot touch an Rc or keep the
+        // discarded recording context alive.
+        std::thread::spawn(move || drop(token)).join().unwrap();
+    }
 
     #[test]
     fn nested_capture_inputs_preserve_aliases_order_and_concrete_constants() {

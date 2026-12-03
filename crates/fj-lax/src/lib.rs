@@ -15811,7 +15811,13 @@ mod tests {
                 assert_eq!(output.dtype(), input.dtype());
                 assert_eq!(tensor.shape, Shape::scalar());
                 assert_eq!(tensor.elements.len(), 1);
-                assert_eq!(tensor.elements[0], literal);
+                if let Literal::I32(value) = literal {
+                    // Dense I32 storage exposes sign-extended I64 literals;
+                    // the tensor dtype carries the original 32-bit width.
+                    assert_eq!(tensor.elements[0].as_i64(), Some(i64::from(value)));
+                } else {
+                    assert_eq!(tensor.elements[0], literal);
+                }
             }
         }
     }

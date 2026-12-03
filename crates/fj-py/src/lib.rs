@@ -372,19 +372,52 @@ struct PythonCallableDerivative {
     jaxpr: Jaxpr,
     inputs: PythonTree,
     output: PythonTree,
-    primals: Vec<PythonTraceInput>,
+    primals: Vec<PythonSavedPrimal>,
     input_avals: Vec<fj_core::AbstractValue>,
     output_avals: Vec<fj_trace::ShapedArray>,
     explicit_inputs: usize,
 }
 
-#[pyclass(unsendable)]
+/// Saved callbacks must be collectible on any Python thread. A tracer token
+/// retains provenance, but never owns the thread-local recording context.
+#[derive(Clone)]
+enum PythonSavedPrimal {
+    Value(Value),
+    Tracer(fj_trace::TracerToken),
+}
+
+impl From<PythonTraceInput> for PythonSavedPrimal {
+    fn from(input: PythonTraceInput) -> Self {
+        match input {
+            PythonTraceInput::Value(value) => Self::Value(value),
+            PythonTraceInput::Tracer(tracer) => Self::Tracer(tracer.token()),
+        }
+    }
+}
+
+impl PythonSavedPrimal {
+    fn into_value(self) -> PyResult<Value> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Tracer(_) => Err(runtime_error("an argument escaped its originating trace")),
+        }
+    }
+
+    fn into_tracer(self) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+        match self {
+            Self::Value(value) => fj_trace::TracerRef::constant(value),
+            Self::Tracer(token) => token.resolve(),
+        }
+    }
+}
+
+#[pyclass]
 struct PyTreeVjpPullback {
     derivative: PythonCallableDerivative,
     tape: Option<fj_ad::VjpTape>,
 }
 
-#[pyclass(unsendable)]
+#[pyclass]
 struct PyTreeLinearizedJvp {
     derivative: PythonCallableDerivative,
     tape: Option<fj_ad::LinearizedTape>,
@@ -6409,7 +6442,7 @@ impl PythonCallableDerivative {
             jaxpr,
             inputs: PythonTree::Tuple(trees),
             output,
-            primals,
+            primals: primals.into_iter().map(PythonSavedPrimal::from).collect(),
             input_avals,
             output_avals,
             explicit_inputs,
@@ -6450,7 +6483,7 @@ impl PythonCallableDerivative {
         self.primals
             .iter()
             .cloned()
-            .map(PythonTraceInput::into_value)
+            .map(PythonSavedPrimal::into_value)
             .collect()
     }
 
@@ -6464,8 +6497,8 @@ impl PythonCallableDerivative {
             .primals
             .iter()
             .cloned()
-            .chain(directions)
-            .map(PythonTraceInput::into_tracer)
+            .map(PythonSavedPrimal::into_tracer)
+            .chain(directions.into_iter().map(PythonTraceInput::into_tracer))
             .collect::<Result<Vec<_>, _>>()
             .map_err(trace_error_to_py_err)?;
         fj_trace::inline_jaxpr(program, &operands)
@@ -11442,6 +11475,140 @@ assert fj.jit(lambda x: fj.vjp(lambda y: y*y, (x,))[1](1.0)[0])(3.0).item() == 6
             .unwrap_or_else(|error| {
                 error.print(py);
                 panic!("escaped callable derivative validation failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_derivatives_preserve_captures_in_nested_transforms() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+@fj.jit
+def reverse(x):
+    _, pullback = fj.vjp(lambda y: x*y*y, (x,))
+    return fj.grad(lambda seed: fj.jit(lambda ct: pullback(ct)[0])(seed))(1.0)
+
+@fj.jit
+def forward(x):
+    _, pushforward = fj.linearize(lambda y: x*y*y, (x,))
+    return fj.grad(lambda seed: fj.jit(lambda t: pushforward((t,)))(seed))(1.0)
+
+for evaluate in (reverse, forward):
+    assert evaluate(3.0).item() == 18.0
+    assert fj.jit(fj.grad(evaluate))(3.0).item() == 12.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("nested callable derivative capture failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_derivatives_work_and_collect_across_threads() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PyTreeVjpPullback>();
+        assert_send::<PyTreeLinearizedJvp>();
+        pyo3::prepare_freethreaded_python();
+        let payload = std::thread::spawn(|| {
+            Python::with_gil(|py| {
+                let module = PyModule::new(py, "frankenjax").unwrap();
+                frankenjax(&module).unwrap();
+                let globals = PyDict::new(py);
+                globals.set_item("fj", module).unwrap();
+                py.run(
+                    pyo3::ffi::c_str!(
+                        r#"
+import weakref
+
+def build_callbacks():
+    class Key:
+        pass
+
+    callbacks, watches = [], []
+    for transform in (fj.vjp, fj.linearize):
+        key = Key()
+        _, callback = transform(lambda params: params[key]*params[key], ({key: 3.0},))
+        key.callback = callback
+        callbacks.append(callback)
+        watches.append(weakref.ref(key))
+
+    def stage(x):
+        for transform in (fj.vjp, fj.linearize):
+            key = Key()
+            _, callback = transform(lambda params: params[key]*x, ({key: x},))
+            key.callback = callback
+            callbacks.append(callback)
+            watches.append(weakref.ref(key))
+        return x*x
+
+    assert fj.jit(stage)(3.0).item() == 9.0
+    return tuple(callbacks), tuple(watches)
+"#
+                    ),
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+                globals
+                    .get_item("build_callbacks")
+                    .unwrap()
+                    .unwrap()
+                    .call0()
+                    .unwrap()
+                    .unbind()
+            })
+        })
+        .join()
+        .unwrap();
+
+        // The creator thread has exited. Eager callbacks still work, whereas
+        // staged callbacks reject escaped tracers without owning their context.
+        Python::with_gil(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("payload", payload).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import gc
+
+callbacks, watches = payload
+del payload
+assert callbacks[0](2.0)[0][watches[0]()].item() == 12.0
+assert callbacks[1](({watches[1](): 2.0},)).item() == 12.0
+for callback, direction in ((callbacks[2], 1.0),
+                            (callbacks[3], ({watches[3](): 1.0},))):
+    try:
+        callback(direction)
+    except RuntimeError as error:
+        assert 'escaped its originating trace' in str(error)
+    else:
+        raise AssertionError('a staged derivative escaped its original thread and trace')
+del callback, direction, callbacks
+
+# Every dictionary key points back to its callback. Collection must traverse
+# and free these cycles on this thread, including the staged callbacks.
+gc.collect()
+assert all(watch() is None for watch in watches), 'callback/key cycles were retained'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("cross-thread callable derivative lifetime failed: {error}");
             });
         });
     }

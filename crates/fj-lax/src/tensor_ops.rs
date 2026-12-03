@@ -6278,6 +6278,13 @@ pub(crate) fn eval_convert_element_type(
     match &inputs[0] {
         Value::Scalar(literal) => {
             let converted = convert_literal(*literal, target_dtype)?;
+            // The shared helper retains I64 lanes for I32 tensor buffers,
+            // which the public evaluator narrows after primitive dispatch.
+            // Scalars carry their own dtype and must narrow here instead.
+            let converted = match (target_dtype, converted) {
+                (DType::I32, Literal::I64(value)) => Literal::I32(value as i32),
+                (_, literal) => literal,
+            };
             Ok(Value::Scalar(converted))
         }
         Value::Tensor(tensor) => {
@@ -6940,10 +6947,7 @@ fn convert_literal(lit: Literal, target: DType) -> Result<Literal, EvalError> {
         // the double rounding that a plain `as f32` would cause near a tie.
         DType::F16 => Literal::from_f16_f64(f64_val().unwrap_or(0.0)),
         DType::BF16 => Literal::from_bf16_f64(f64_val().unwrap_or(0.0)),
-        DType::I64 => Literal::I64(i64_val().unwrap_or(0)),
-        // Scalars need the same width and wrapping as the I32 tensor path.
-        // Returning I64 here silently widens traced loop indices and carries.
-        DType::I32 => Literal::I32(i64_val().unwrap_or(0) as i32),
+        DType::I64 | DType::I32 => Literal::I64(i64_val().unwrap_or(0)),
         DType::U64 => Literal::U64(u64_val().unwrap_or(0)),
         DType::U32 => Literal::U32(u64_val().unwrap_or(0) as u32),
         DType::Bool => Literal::Bool(bool_val()),
@@ -31666,9 +31670,11 @@ mod tests {
             let vector = Value::Tensor(
                 TensorValue::new(scalar.dtype(), Shape::vector(1), vec![literal]).unwrap(),
             );
-            let converted = eval_convert_element_type(&[scalar], &p).unwrap();
+            let converted =
+                crate::eval_primitive(Primitive::ConvertElementType, &[scalar], &p).unwrap();
             assert_eq!(converted, Value::Scalar(Literal::I32(expected)));
-            let converted_vector = eval_convert_element_type(&[vector], &p).unwrap();
+            let converted_vector =
+                crate::eval_primitive(Primitive::ConvertElementType, &[vector], &p).unwrap();
             let tensor = converted_vector.as_tensor().unwrap();
             assert_eq!(tensor.dtype, DType::I32);
             assert_eq!(tensor.elements[0].as_i64(), Some(i64::from(expected)));
