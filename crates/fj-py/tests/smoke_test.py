@@ -64,6 +64,82 @@ def test_numpy_dataset_roundtrip():
     print("✓ NumPy datasets preserve shape and dtype through JIT/grad and exact round trips")
 
 
+def test_callable_jacobians_and_hessian():
+    """Differentiate structured model parameters without flattening the API."""
+    parameters = {"w": fj.asarray([1.0, 2.0]), "b": fj.asarray(3.0)}
+    samples = fj.asarray([4.0, 5.0])
+
+    def model(p, x):
+        return {"prediction": p["w"] * x + p["b"],
+                "norm": (p["w"] * p["w"]).sum()}
+
+    reverse = fj.jit(fj.jacrev(model))(parameters, samples)
+    forward = fj.jit(fj.jacfwd(model))(parameters, samples)
+    for jacobian in (reverse, forward):
+        np.testing.assert_allclose(np.asarray(jacobian["prediction"]["w"]),
+                                   [[4.0, 0.0], [0.0, 5.0]])
+        np.testing.assert_allclose(np.asarray(jacobian["prediction"]["b"]), [1.0, 1.0])
+        np.testing.assert_allclose(np.asarray(jacobian["norm"]["w"]), [2.0, 4.0])
+        assert jacobian["norm"]["b"].item() == 0.0
+
+    def loss(p):
+        return (p["w"] * p["w"]).sum() + p["b"] * p["b"] + p["b"] * p["w"].sum()
+
+    curvature = fj.jit(fj.hessian(loss))(parameters)
+    np.testing.assert_allclose(np.asarray(curvature["w"]["w"]), 2 * np.eye(2))
+    np.testing.assert_allclose(np.asarray(curvature["w"]["b"]), [1.0, 1.0])
+    np.testing.assert_allclose(np.asarray(curvature["b"]["w"]), [1.0, 1.0])
+    assert curvature["b"]["b"].item() == 2.0
+    print("✓ callable Jacobians and Hessians preserve parameter/output trees through JIT")
+
+
+def test_batched_matrix_and_fft_transforms():
+    """Run matrix and spectral workloads through composed batching and JIT."""
+    matrices = np.array([[[4.0, 1.0], [1.0, 3.0]],
+                         [[9.0, -2.0], [-2.0, 5.0]]])
+    values = fj.asarray(matrices)
+    factors = fj.jit(fj.vmap(fj.linalg.cholesky))(values)
+    np.testing.assert_allclose(np.asarray(factors), np.linalg.cholesky(matrices), atol=1e-12)
+    determinants = fj.jit(fj.vmap(fj.linalg.det))(values)
+    np.testing.assert_allclose(np.asarray(determinants), np.linalg.det(matrices), atol=1e-12)
+    eigenvalues, eigenvectors = fj.jit(fj.vmap(fj.linalg.eigh))(values)
+    eigenvalues, eigenvectors = np.asarray(eigenvalues), np.asarray(eigenvectors)
+    reconstructed = (eigenvectors * eigenvalues[:, None, :]) @ eigenvectors.swapaxes(-1, -2)
+    np.testing.assert_allclose(reconstructed, matrices, atol=1e-10)
+
+    empty = fj.asarray(np.empty((0, 2, 2)))
+    assert fj.jit(fj.vmap(fj.linalg.cholesky))(empty).shape == (0, 2, 2)
+    signals = np.array([[1+2j, 3-1j, -2+4j, 0j],
+                        [2-3j, 4+1j, 1j, -1+2j]], dtype=np.complex128)
+    spectra = fj.jit(fj.vmap(fj.fft.fft))(fj.asarray(signals))
+    np.testing.assert_allclose(np.asarray(spectra), np.fft.fft(signals, axis=-1), atol=1e-12)
+    restored = fj.jit(fj.vmap(fj.fft.ifft))(spectra)
+    np.testing.assert_allclose(np.asarray(restored), signals, atol=1e-12)
+    print("✓ matrix factorizations and FFTs compose through JIT and vmap")
+
+
+def test_complex_cholesky_derivatives():
+    """Check Hermitian directional derivatives and JAX's complex transpose pairing."""
+    matrix = np.array([[4.0, 1+1j], [1-1j, 3.0]], dtype=np.complex128)
+    direction = np.array([[1.0, 2+3j], [2-3j, 4.0]], dtype=np.complex128)
+    cotangent = np.array([[1+5j, 17-9j], [2+3j, 4-2j]], dtype=np.complex128)
+    a, da, g = fj.asarray(matrix), fj.asarray(direction), fj.asarray(cotangent)
+    _, tangent = fj.jvp(fj.linalg.cholesky, (a,), (da,))
+    epsilon = 1e-6
+    numerical = (np.linalg.cholesky(matrix + epsilon * direction)
+                 - np.linalg.cholesky(matrix - epsilon * direction)) / (2 * epsilon)
+    np.testing.assert_allclose(np.asarray(tangent), numerical, rtol=1e-8, atol=1e-9)
+
+    _, pullback = fj.vjp(fj.linalg.cholesky, (a,))
+    gradient, = pullback(g)
+    compiled = fj.jit(lambda x, seed: fj.vjp(fj.linalg.cholesky, (x,))[1](seed)[0])(a, g)
+    np.testing.assert_allclose(np.asarray(compiled), np.asarray(gradient), atol=1e-11)
+    lhs = np.real(np.sum(cotangent * np.asarray(tangent)))
+    rhs = np.real(np.sum(np.asarray(gradient) * direction))
+    np.testing.assert_allclose(lhs, rhs, atol=1e-10)
+    print("✓ complex Cholesky JVP/VJP preserve Hermitian derivatives and transpose pairing")
+
+
 def test_value_scalar():
     """Test scalar value creation and retrieval."""
     assert fj.Array is fj.PyValue
@@ -1910,6 +1986,9 @@ if __name__ == "__main__":
     test_float0_sentinel()
     test_environment_info()
     test_numpy_dataset_roundtrip()
+    test_callable_jacobians_and_hessian()
+    test_batched_matrix_and_fft_transforms()
+    test_complex_cholesky_derivatives()
     test_value_scalar()
     test_jit_add()
     test_callable_jit_static_arguments()

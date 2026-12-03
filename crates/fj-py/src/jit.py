@@ -13,6 +13,10 @@ _jit_cache_clearers = _WeakSet()
 _grad_immediate = grad
 _value_and_grad_immediate = value_and_grad
 _vmap_immediate = vmap
+_jacfwd_immediate = jacfwd
+_jacrev_immediate = jacrev
+_jacobian_immediate = jacobian
+_hessian_immediate = hessian
 
 
 def _jit_static_parameters(target, argnums, argnames):
@@ -212,6 +216,87 @@ def value_and_grad(target, args=_jit_missing, *, argnums=None, has_aux=False):
             target, args, argnums=argnums, has_aux=has_aux
         )
     return _gradient_transform(target, argnums, has_aux, True)
+
+
+def _jacobian_transform(target, argnums, has_aux, forward):
+    if not callable(target):
+        raise TypeError("a Jacobian transform requires a callable")
+    if isinstance(argnums, (list, tuple)):
+        argnums = tuple(argnums)
+
+    def trace(*packed):
+        return target(*packed[:-1], **packed[-1])
+
+    @_wraps(target)
+    def differentiated(*positional, **keywords):
+        return _jacobian_callable(
+            trace, positional, keywords, argnums, has_aux, forward
+        )
+
+    return differentiated
+
+
+def _jacobian_immediate_call(immediate, target, args, argnums, has_aux):
+    if argnums is not None or has_aux:
+        raise TypeError("argnums and has_aux require the callable transform form")
+    return immediate(target, args)
+
+
+def jacfwd(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Return a forward-mode Jacobian callable, or execute jacfwd(target, args).
+
+    Callable results preserve output and selected-input trees. Each block has
+    shape output_shape + input_shape. An integer argnums selects one argument;
+    a sequence retains a tuple of selected argument trees. The default is zero.
+    Keyword arguments are passed through without changing argument selection.
+    With has_aux=True, target returns (output, aux) and this returns (jacobian,
+    aux). Selected inputs and mathematical outputs must be real floating-point.
+    """
+    if args is not _jit_missing:
+        return _jacobian_immediate_call(
+            _jacfwd_immediate, target, args, argnums, has_aux
+        )
+    return _jacobian_transform(target, argnums, has_aux, True)
+
+
+def jacrev(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Return a reverse-mode Jacobian callable with the tree semantics of jacfwd.
+
+    Basis cotangents are vectorized through the symbolic pullback, preserving
+    composition with jit, grad, vmap, and further Jacobian transforms.
+    """
+    if args is not _jit_missing:
+        return _jacobian_immediate_call(
+            _jacrev_immediate, target, args, argnums, has_aux
+        )
+    return _jacobian_transform(target, argnums, has_aux, False)
+
+
+def jacobian(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Alias of callable jacrev; retain the existing eager matrix API."""
+    if args is not _jit_missing:
+        return _jacobian_immediate_call(
+            _jacobian_immediate, target, args, argnums, has_aux
+        )
+    return jacrev(target, argnums=argnums, has_aux=has_aux)
+
+
+def hessian(target, args=_jit_missing, *, argnums=None, has_aux=False):
+    """Return an exact forward-over-reverse Hessian callable.
+
+    Each block has shape output_shape + first_input_shape + second_input_shape.
+    The result tree is the output tree with two copies of the selected-input
+    tree substituted at each leaf. With has_aux=True, return (hessian, aux).
+    """
+    if args is not _jit_missing:
+        return _jacobian_immediate_call(
+            _hessian_immediate, target, args, argnums, has_aux
+        )
+    return jacfwd(
+        jacrev(target, argnums=argnums, has_aux=has_aux),
+        argnums=argnums,
+        has_aux=has_aux,
+    )
 
 
 def vmap(target, args=_jit_missing, *, in_axes=0, out_axes=0, axis_size=None):

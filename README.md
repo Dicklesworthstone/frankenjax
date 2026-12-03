@@ -258,6 +258,40 @@ containers. Numerical leaves must be floating-point or complex, and every
 cotangent or tangent must match its primal's shape, dtype, and tree structure.
 The `PyJaxpr` and program-name forms continue to use flat lists of values.
 
+`fj.jacfwd(fun)`, `fj.jacrev(fun)`, and `fj.jacobian(fun)` return reusable
+Jacobian callables. Results preserve the output tree, replacing each output
+leaf with the selected input tree. Each numerical block has shape
+`output_shape + input_shape`; `jacobian` uses reverse mode. `fj.hessian(fun)`
+composes forward and reverse mode, preserving two copies of the selected
+input tree and block shapes `output_shape + first_input_shape + second_input_shape`:
+
+```python
+def predict(params, x):
+    return {"score": (params["w"] * x).sum() + params["b"]}
+
+params = {"w": fj.Array.vector_f64([2.0, 3.0]), "b": 1.0}
+x = fj.Array.vector_f64([4.0, 5.0])
+jac = fj.jit(fj.jacrev(predict))(params, x)
+assert jac["score"]["w"].tolist() == [4.0, 5.0]
+assert jac["score"]["b"].item() == 1.0
+
+curvature = fj.jit(fj.hessian(
+    lambda p: (p["w"] * p["w"]).sum() + p["b"] ** 2
+))(params)
+assert curvature["w"]["w"].tolist() == [[2.0, 0.0], [0.0, 2.0]]
+```
+
+These transforms compose with `jit`, `grad`, and `vmap`, including captured
+outer tracers. `argnums` selects positional arguments: an integer selects one
+argument tree, while a sequence retains a tuple in the requested order.
+Keyword arguments pass through to the function. With `has_aux=True`, the
+function returns `(output, aux)` and the transform returns `(derivative, aux)`.
+Empty trees and zero-sized array dimensions are supported. Selected input
+leaves and mathematical output leaves must be real floating-point; complex
+holomorphic and integer `float0` Jacobians are not exposed by this callable API.
+The existing `jacfwd(target, args)`, `jacrev(target, args)`, `jacobian(target, args)`,
+and `hessian(target, args)` forms retain their flattened matrix results.
+
 `dynamic_slice`, `dynamic_update_slice`, `gather`, and `scatter` support
 mapped indices and shared operands, including nested `vmap`:
 

@@ -8054,6 +8054,315 @@ fn validate_gradient_output_tree(jaxpr: &PyJaxpr, has_aux: bool) -> PyResult<()>
     Ok(())
 }
 
+fn validate_callable_jacobian_dtype(dtype: DType, role: &str) -> PyResult<()> {
+    if matches!(dtype, DType::BF16 | DType::F16 | DType::F32 | DType::F64) {
+        Ok(())
+    } else {
+        Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "callable Jacobian transforms require real floating-point {role}; got {dtype:?}. Complex holomorphic and integer float0 Jacobians are not supported"
+        )))
+    }
+}
+
+fn callable_jacobian_has_effects(jaxpr: &Jaxpr) -> bool {
+    !jaxpr.effects.is_empty()
+        || jaxpr.equations.iter().any(|equation| {
+            !equation.effects.is_empty()
+                || equation
+                    .sub_jaxprs
+                    .iter()
+                    .any(callable_jacobian_has_effects)
+        })
+}
+
+/// Build the entire block Jacobian using one vectorized derivative per input
+/// leaf (forward mode) or output leaf (reverse mode). Identity bases are small
+/// Iota/Eq graphs, not captured dense literal matrices or unrolled scalar IR.
+fn build_callable_jacobian_program(
+    jaxpr: &Jaxpr,
+    input_avals: &[fj_trace::ShapedArray],
+    output_avals: &[fj_trace::ShapedArray],
+    selected_leaves: &[usize],
+    forward: bool,
+    has_aux: bool,
+) -> PyResult<Jaxpr> {
+    if callable_jacobian_has_effects(jaxpr) {
+        return Err(value_error(
+            "callable Jacobian transforms require an effect-free function",
+        ));
+    }
+    let output_count = output_avals.len();
+    let mut mathematical = jaxpr.clone();
+    mathematical.outvars.truncate(output_count);
+    let (mathematical, _) =
+        fj_interpreters::partial_eval::dce_jaxpr(&mathematical, &vec![true; output_count]);
+    let abstracts = input_avals
+        .iter()
+        .map(|aval| fj_core::AbstractValue {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    let directions = if forward { input_avals } else { output_avals };
+    let mut batches = Vec::new();
+    if output_count != 0 && !selected_leaves.is_empty() {
+        let derivative = if forward {
+            let mut program = fj_api::build_jvp_jaxpr_with_avals(&mathematical, &abstracts)
+                .map_err(runtime_error)?;
+            program.outvars = program.outvars.split_off(output_count);
+            fj_interpreters::partial_eval::dce_jaxpr(&program, &vec![true; output_count]).0
+        } else {
+            fj_api::build_vjp_jaxpr_with_avals(&mathematical, selected_leaves, &abstracts)
+                .map_err(runtime_error)?
+        };
+        let basis_leaves = if forward {
+            selected_leaves.to_vec()
+        } else {
+            (0..output_count).collect()
+        };
+        for basis_leaf in basis_leaves {
+            let basis_size = directions[basis_leaf]
+                .shape
+                .element_count()
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| {
+                    value_error("Jacobian basis exceeds the supported dimension range")
+                })?;
+            let mut batched_avals = abstracts.clone();
+            let mut in_axes = vec![None; input_avals.len()];
+            for (index, direction) in directions.iter().enumerate() {
+                let mut shape = direction.shape.clone();
+                let axis = if index == basis_leaf {
+                    shape.dims.insert(0, basis_size);
+                    Some(0)
+                } else {
+                    None
+                };
+                batched_avals.push(fj_core::AbstractValue {
+                    dtype: direction.dtype,
+                    shape,
+                });
+                in_axes.push(axis);
+            }
+            let program = fj_api::batch_jaxpr_with_avals(
+                &derivative,
+                &batched_avals,
+                &in_axes,
+                &vec![Some(0); derivative.outvars.len()],
+                basis_size as usize,
+            )
+            .map_err(value_error)?;
+            batches.push((program, basis_leaf, basis_size));
+        }
+    }
+    let auxiliary = if has_aux {
+        let mut program = jaxpr.clone();
+        program.outvars = program.outvars.split_off(output_count);
+        Some(
+            fj_interpreters::partial_eval::dce_jaxpr(&program, &vec![true; program.outvars.len()])
+                .0,
+        )
+    } else {
+        None
+    };
+    fj_trace::make_jaxpr_fallible(
+        |primals| {
+            let mut blocks = vec![vec![None; selected_leaves.len()]; output_count];
+            for (group, (program, basis_leaf, basis_size)) in batches.iter().enumerate() {
+                let mut operands = primals.to_vec();
+                for (index, direction) in directions.iter().enumerate() {
+                    let tangent = if index == *basis_leaf {
+                        let indices = fj_trace::TracerRef::iota(*basis_size, DType::I64)?;
+                        let rows = indices.broadcast_in_dim(&[*basis_size, *basis_size], &[0])?;
+                        let columns =
+                            indices.broadcast_in_dim(&[*basis_size, *basis_size], &[1])?;
+                        let identity = rows
+                            .binary_op(fj_core::Primitive::Eq, &columns)?
+                            .convert_element_type(direction.dtype)?;
+                        let mut shape = vec![*basis_size];
+                        shape.extend_from_slice(&direction.shape.dims);
+                        identity.reshape(&shape)?
+                    } else {
+                        fj_trace::TracerRef::literal(zero_literal_for_dtype(direction.dtype))?
+                            .broadcast_in_dim(&direction.shape.dims, &[])?
+                    };
+                    operands.push(tangent);
+                }
+                for (index, derivative) in fj_trace::inline_jaxpr(program, &operands)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (row, column) = if forward {
+                        (index, group)
+                    } else {
+                        (group, index)
+                    };
+                    let mut shape = output_avals[row].shape.dims.clone();
+                    shape.extend_from_slice(&input_avals[selected_leaves[column]].shape.dims);
+                    let derivative = if forward {
+                        let rank = output_avals[row].shape.rank();
+                        let permutation = (1..=rank).chain(std::iter::once(0)).collect::<Vec<_>>();
+                        derivative.transpose(Some(&permutation))?
+                    } else {
+                        derivative
+                    };
+                    blocks[row][column] = Some(derivative.reshape(&shape)?);
+                }
+            }
+            let mut outputs = blocks
+                .into_iter()
+                .flatten()
+                .map(|block| block.ok_or(fj_trace::TraceError::CompositionViolation))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(auxiliary) = &auxiliary {
+                outputs.extend(fj_trace::inline_jaxpr(auxiliary, primals)?);
+            }
+            Ok(outputs)
+        },
+        input_avals.to_vec(),
+    )
+    .map(|closed| closed.into_executable_jaxpr())
+    .map_err(trace_error_to_py_err)
+}
+
+/// Differentiate and batch numerical IR, then reconstruct the Cartesian
+/// product of the callable's output tree and its selected argument trees.
+#[pyfunction(signature = (target, positional, keywords, argnums, has_aux, forward))]
+fn _jacobian_callable(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    positional: &Bound<'_, PyTuple>,
+    keywords: &Bound<'_, PyDict>,
+    argnums: Option<PyArgnums>,
+    has_aux: bool,
+    forward: bool,
+) -> PyResult<Py<PyAny>> {
+    check_callable_derivative_scope()?;
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let staged = fj_trace::is_tracing();
+    let multiple = matches!(&argnums, Some(PyArgnums::Many(_)));
+    let selected = normalize_tree_argnums(argnums, positional.len(), false)?;
+    let mut inputs = Vec::new();
+    let mut trees = Vec::new();
+    let mut leaf_ranges = Vec::new();
+    for arg in positional
+        .iter()
+        .chain(std::iter::once(keywords.as_any().clone()))
+    {
+        let start = inputs.len();
+        trees.push(flatten_python_tree(&arg, &mut Vec::new(), &mut |leaf| {
+            inputs.push(PythonTraceInput::from_python(leaf)?);
+            Ok(())
+        })?);
+        leaf_ranges.push(start..inputs.len());
+    }
+    let selected_leaves = selected
+        .iter()
+        .flat_map(|&index| leaf_ranges[index].clone())
+        .collect::<Vec<_>>();
+    let mut avals = inputs
+        .iter()
+        .map(PythonTraceInput::aval)
+        .collect::<Vec<_>>();
+    for &index in &selected_leaves {
+        validate_callable_jacobian_dtype(avals[index].dtype, "selected inputs")?;
+    }
+    let (jaxpr, output_tree, captures) = trace_python_callable(py, target, &trees, avals.clone())?;
+    let (mathematical_tree, auxiliary_tree) = if has_aux {
+        match &output_tree {
+            PythonTree::List(children) | PythonTree::Tuple(children) if children.len() == 2 => {
+                (&children[0], Some(&children[1]))
+            }
+            _ => {
+                return Err(value_error(
+                    "has_aux=True requires (output, auxiliary data)",
+                ));
+            }
+        }
+    } else {
+        (&output_tree, None)
+    };
+    avals.extend(captures.iter().map(|tracer| tracer.aval().clone()));
+    let inferred =
+        fj_trace::infer_jaxpr_var_avals(&jaxpr, &avals).map_err(trace_error_to_py_err)?;
+    let output_avals = jaxpr.outvars[..mathematical_tree.num_leaves()]
+        .iter()
+        .map(|var| {
+            let aval = inferred
+                .get(var)
+                .ok_or_else(|| value_error("missing Jacobian output shape"))?;
+            validate_callable_jacobian_dtype(aval.dtype, "outputs")?;
+            Ok(aval.clone())
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let program = build_callable_jacobian_program(
+        &jaxpr,
+        &avals,
+        &output_avals,
+        &selected_leaves,
+        forward,
+        has_aux,
+    )?;
+    let outputs = if staged {
+        let mut operands = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        operands.extend(captures);
+        fj_trace::inline_jaxpr(&program, &operands)
+            .map_err(trace_error_to_py_err)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        if !captures.is_empty() {
+            return Err(runtime_error(
+                "a Jacobian argument escaped its originating trace",
+            ));
+        }
+        let inputs = inputs
+            .into_iter()
+            .map(PythonTraceInput::into_value)
+            .collect::<PyResult<Vec<_>>>()?;
+        python_value_leaves(
+            py,
+            py_values_from_rust(execute_jaxpr_with_scopes(program, inputs)?),
+        )?
+    };
+    let mut outputs = outputs.into_iter();
+    let mut block_rows = Vec::with_capacity(output_avals.len());
+    for _ in &output_avals {
+        let arguments = selected
+            .iter()
+            .map(|&index| trees[index].rebuild(py, &mut outputs))
+            .collect::<PyResult<Vec<_>>>()?;
+        block_rows.push(if multiple {
+            PyTuple::new(py, arguments)?.into_any().unbind()
+        } else {
+            arguments
+                .into_iter()
+                .next()
+                .ok_or_else(|| value_error("missing Jacobian input tree"))?
+        });
+    }
+    let jacobian = mathematical_tree.rebuild(py, &mut block_rows.into_iter())?;
+    let result = if let Some(auxiliary_tree) = auxiliary_tree {
+        let auxiliary = auxiliary_tree.rebuild(py, &mut outputs)?;
+        (jacobian, auxiliary).into_pyobject(py)?.into_any().unbind()
+    } else {
+        jacobian
+    };
+    if outputs.next().is_some() {
+        return Err(value_error("unexpected Jacobian output leaves"));
+    }
+    Ok(result)
+}
+
 fn differentiate_python_tree(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
@@ -10125,6 +10434,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_jit_inline, m)?)?;
     m.add_function(wrap_pyfunction!(_jit_cached, m)?)?;
     m.add_function(wrap_pyfunction!(_grad_callable, m)?)?;
+    m.add_function(wrap_pyfunction!(_jacobian_callable, m)?)?;
     m.add_function(wrap_pyfunction!(_vmap_callable, m)?)?;
     m.py().run(
         pyo3::ffi::c_str!(include_str!("jit.py")),
@@ -11447,6 +11757,227 @@ assert copied is not value and copied.tobytes() == value.tobytes()
                 error.print(py);
                 panic!("NumPy compiled gradient path failed: {error}");
             });
+        });
+    }
+
+    fn run_callable_jacobian_python(source: &std::ffi::CStr) {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(source, Some(&globals), None)
+                .unwrap_or_else(|error| {
+                    error.print(py);
+                    panic!("callable Jacobian regression failed: {error}");
+                });
+        });
+    }
+
+    #[test]
+    fn python_callable_jacobians_preserve_tensor_blocks_and_trees() {
+        run_callable_jacobian_python(pyo3::ffi::c_str!(
+            r#"
+def assert_array(value, shape, elements, dtype):
+    assert value.shape == shape, (value.shape, shape)
+    assert value.dtype == dtype, (value.dtype, dtype)
+    assert value.as_f64_list() == elements, (value.tolist(), elements)
+
+def model(params, scale, *, shift):
+    y = params['w'] * scale + params['b'] + shift
+    return {'prediction': y, 'summary': (y.sum(), None, [])}
+
+def with_aux(params, scale, *, shift):
+    return model(params, scale, shift=shift), {'count': 7, 'total': params['w'].sum(), 'none': None}
+
+for name, dtype in [('float32', 'F32'), ('float64', 'F64')]:
+    params = {'w': fj.Array.vector_f64([1, 2, 3, 4]).reshape(2, 2).astype(name),
+              'b': fj.Array.scalar_f64(2).astype(name), 'empty': (None, [])}
+    scale = fj.Array.scalar_f64(3).astype(name)
+    shift = fj.Array.scalar_f64(-0.5).astype(name)
+    for transform in [fj.jacfwd, fj.jacrev, fj.jacobian]:
+        derivative = transform(model, argnums=(0, 1))
+        for call in [derivative, fj.jit(derivative)]:
+            result = call(params, scale, shift=shift)
+            prediction = result['prediction']
+            assert isinstance(prediction, tuple) and len(prediction) == 2
+            assert_array(prediction[0]['w'], (2, 2, 2, 2),
+                         [3.0 if row == col else 0.0 for row in range(4) for col in range(4)], dtype)
+            assert_array(prediction[0]['b'], (2, 2), [1.0]*4, dtype)
+            assert prediction[0]['empty'] == (None, [])
+            assert_array(prediction[1], (2, 2), [1.0, 2.0, 3.0, 4.0], dtype)
+            summary = result['summary']
+            assert isinstance(summary, tuple) and summary[1:] == (None, [])
+            assert_array(summary[0][0]['w'], (2, 2), [3.0]*4, dtype)
+            assert_array(summary[0][0]['b'], (), [4.0], dtype)
+            assert_array(summary[0][1], (), [10.0], dtype)
+        result, auxiliary = fj.jit(transform(with_aux, argnums=0, has_aux=True))(
+            params, scale, shift=shift)
+        assert_array(result['prediction']['b'], (2, 2), [1.0]*4, dtype)
+        assert auxiliary['count'].item() == 7 and auxiliary['none'] is None
+        assert auxiliary['total'].item() == 10.0
+        last = transform(model, argnums=-1)(params, scale, shift=shift)
+        assert_array(last['prediction'], (2, 2), [1.0, 2.0, 3.0, 4.0], dtype)
+        indexed = fj.jit(transform(lambda x, i: x[i], argnums=0))
+        assert_array(indexed(params['w'].reshape(4), 1), (4,), [0.0, 1.0, 0.0, 0.0], dtype)
+        assert_array(indexed(params['w'].reshape(4), 3), (4,), [0.0, 0.0, 0.0, 1.0], dtype)
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_jacobians_compose_with_hessians_and_captures() {
+        run_callable_jacobian_python(pyo3::ffi::c_str!(
+            r#"
+def assert_array(value, shape, elements):
+    assert value.shape == shape, (value.shape, shape)
+    assert value.as_f64_list() == elements, (value.tolist(), elements)
+
+def objective(params):
+    return params['b'] * (params['w'] * params['w']).sum()
+
+params = {'w': fj.Array.vector_f64([1.0, 2.0]), 'b': 3.0}
+for call in [fj.hessian(objective), fj.jit(fj.hessian(objective))]:
+    blocks = call(params)
+    assert_array(blocks['w']['w'], (2, 2), [6.0, 0.0, 0.0, 6.0])
+    assert_array(blocks['w']['b'], (2,), [2.0, 4.0])
+    assert_array(blocks['b']['w'], (2,), [2.0, 4.0])
+    assert_array(blocks['b']['b'], (), [0.0])
+
+with_aux = fj.hessian(lambda p: (objective(p), {'total': p['w'].sum(), 'count': 7}), has_aux=True)
+blocks, auxiliary = fj.jit(with_aux)(params)
+assert_array(blocks['w']['b'], (2,), [2.0, 4.0])
+assert auxiliary['total'].item() == 3.0 and auxiliary['count'].item() == 7
+
+matrix = fj.jit(fj.hessian(lambda x, b: b*x*x, argnums=(0, 1)))(2.0, 3.0)
+assert [[entry.item() for entry in row] for row in matrix] == [[6.0, 4.0], [4.0, 0.0]]
+vector_hessian = fj.jit(fj.hessian(lambda x: {'square': x*x}))(params['w'])
+assert_array(vector_hessian['square'], (2, 2, 2), [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0])
+
+third = fj.jit(fj.grad(lambda x: fj.hessian(lambda z: (z*z*z).sum())(x).sum()))
+assert_array(third(params['w']), (2,), [6.0, 6.0])
+
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0]).reshape(2, 2)
+for transform in [fj.jacfwd, fj.jacrev]:
+    mapped = fj.jit(fj.vmap(transform(lambda x: x*x)))(batch)
+    assert_array(mapped, (2, 2, 2), [2.0, 0.0, 0.0, 4.0, 6.0, 0.0, 0.0, 8.0])
+    def captured(a):
+        return transform(lambda z: a*z*z)(params['w']).sum()
+    assert fj.jit(captured)(3.0).item() == 18.0
+    assert fj.jit(fj.grad(captured))(3.0).item() == 6.0
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_jacobians_handle_empty_trees_and_zero_axes() {
+        run_callable_jacobian_python(pyo3::ffi::c_str!(
+            r#"
+empty = fj.Array.vector_f64([]).reshape(0, 3)
+for transform in [fj.jacfwd, fj.jacrev, fj.jacobian]:
+    for compile in [lambda f: f, fj.jit]:
+        identity = compile(transform(lambda x: x*x))(empty)
+        assert identity.shape == (0, 3, 0, 3) and identity.as_f64_list() == []
+        reduced = compile(transform(lambda x: x.sum()))(empty)
+        assert reduced.shape == (0, 3) and reduced.as_f64_list() == []
+        no_outputs = compile(transform(lambda x: {'none': None, 'empty': []}))(2.0)
+        assert no_outputs == {'none': None, 'empty': []}
+        no_inputs = compile(transform(lambda p: 5.0))({'none': None, 'empty': ()})
+        assert no_inputs == {'none': None, 'empty': ()}
+        not_selected = compile(transform(lambda x: {'y': x*x}, argnums=()))(2.0)
+        assert not_selected == {'y': ()}
+        empty_output = compile(transform(lambda x: empty + x))(2.0)
+        assert empty_output.shape == (0, 3) and empty_output.as_f64_list() == []
+    nested = transform(lambda p: (p['values'][0]*p['values'][1], None))(
+        {'values': [2.0, 3.0], 'empty': (None, [])})
+    assert isinstance(nested, tuple) and nested[1] is None
+    assert [value.item() for value in nested[0]['values']] == [3.0, 2.0]
+    assert nested[0]['empty'] == (None, [])
+
+hessian = fj.jit(fj.hessian(lambda x: (x*x).sum()))(empty)
+assert hessian.shape == (0, 3, 0, 3) and hessian.as_f64_list() == []
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_jacobians_reject_invalid_contracts() {
+        run_callable_jacobian_python(pyo3::ffi::c_str!(
+            r#"
+def rejects(kind, message, call):
+    try:
+        call()
+    except kind as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError('invalid callable Jacobian contract was accepted')
+
+for transform in [fj.jacfwd, fj.jacrev, fj.jacobian, fj.hessian]:
+    rejects(TypeError, 'floating-point', lambda: transform(lambda x: x*x)(2))
+    rejects(TypeError, 'floating-point', lambda: transform(lambda x: x)(True))
+    complex_value = fj.Array.scalar_f64(1.0).astype('complex128')
+    rejects(TypeError, 'floating-point', lambda: transform(lambda x: x*x)(complex_value))
+    rejects(TypeError, 'outputs', lambda: transform(lambda x: fj.asarray(x, dtype='int32'))(2.0))
+    rejects(ValueError, 'duplicate', lambda: transform(lambda x: x*x, argnums=(0, 0))(2.0))
+    rejects(ValueError, 'out of range', lambda: transform(lambda x: x*x, argnums=1)(2.0))
+    rejects(ValueError, 'has_aux', lambda: transform(lambda x: x*x, has_aux=True)(2.0))
+    with fj.no_execution(True):
+        rejects(RuntimeError, 'execution is disabled', lambda: transform(lambda x: x*x)(2.0))
+    with fj.no_tracing(True):
+        rejects(RuntimeError, 'tracing is disabled', lambda: transform(lambda x: x*x)(2.0))
+    rejects(TypeError, 'callable', lambda: transform(fj.make_jaxpr_square()))
+
+# Existing direct Jaxpr calls still return flattened matrices.
+program = fj.make_jaxpr_square()
+for transform in [fj.jacfwd, fj.jacrev, fj.jacobian]:
+    result = transform(program, [fj.Array.scalar_f64(3.0)])
+    assert result.shape == (1, 1) and result.tolist() == [[6.0]]
+result = fj.hessian(program, [fj.Array.scalar_f64(3.0)])
+assert result.shape == (1, 1) and result.tolist() == [[2.0]]
+"#
+        ));
+    }
+
+    #[test]
+    fn callable_jacobian_graph_size_does_not_unroll_basis_dimension() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|_| {
+            for forward in [true, false] {
+                let mut counts = Vec::new();
+                for length in [2, 64] {
+                    let aval = fj_trace::ShapedArray {
+                        dtype: DType::F64,
+                        shape: Shape::vector(length),
+                    };
+                    let original = fj_trace::make_jaxpr_fallible(
+                        |xs| Ok(vec![xs[0].mul_op(&xs[0])?]),
+                        vec![aval.clone()],
+                    )
+                    .unwrap()
+                    .into_executable_jaxpr();
+                    let derivative = build_callable_jacobian_program(
+                        &original,
+                        std::slice::from_ref(&aval),
+                        std::slice::from_ref(&aval),
+                        &[0],
+                        forward,
+                        false,
+                    )
+                    .unwrap();
+                    assert!(
+                        derivative
+                            .equations
+                            .iter()
+                            .any(|equation| { equation.primitive == fj_core::Primitive::Iota })
+                    );
+                    counts.push(derivative.equations.len());
+                }
+                assert_eq!(
+                    counts[0], counts[1],
+                    "basis size must not unroll derivative IR"
+                );
+            }
         });
     }
 
