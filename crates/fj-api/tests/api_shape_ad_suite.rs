@@ -473,6 +473,60 @@ fn check_indexed_derivatives(
 }
 
 #[test]
+fn convolution_supports_compiled_gradients_hvp_and_reverse_over_reverse() {
+    for dtype in [DType::F32, DType::F64] {
+        for (padding, stride, gradient, hvp, second) in [
+            (
+                "VALID",
+                "1",
+                [vec![16., 36., 14.], vec![36., 58.]],
+                [vec![12., 6., -5.], vec![9., -10.5]],
+                [vec![32., 66., 30.], vec![66., 94.]],
+            ),
+            (
+                "SAME_LOWER",
+                "2",
+                [vec![2., 28., 14.], vec![28., 44.]],
+                [vec![1., 4., -5.], vec![-3., -15.]],
+                [vec![6., 46., 30.], vec![46., 68.]],
+            ),
+        ] {
+            let mut conv = equation(Primitive::Conv, &[0, 1], 2);
+            conv.params = [
+                ("padding".to_owned(), padding.to_owned()),
+                ("strides".to_owned(), stride.to_owned()),
+            ]
+            .into();
+            let loss = Jaxpr::new(
+                vec![VarId(0), VarId(1)],
+                vec![],
+                vec![VarId(4)],
+                vec![
+                    conv,
+                    equation(Primitive::Square, &[2], 3),
+                    equation(Primitive::ReduceSum, &[3], 4),
+                ],
+            );
+            // Vary both operands to exercise the mixed input/kernel Hessian.
+            check_indexed_derivatives(
+                loss,
+                vec![
+                    tensor(dtype, &[1, 3, 1], &[1., 2., 3.]),
+                    tensor(dtype, &[2, 1, 1], &[2., 1.]),
+                ],
+                vec![
+                    tensor(dtype, &[1, 3, 1], &[1., 0., -1.]),
+                    tensor(dtype, &[2, 1, 1], &[0.5, -0.25]),
+                ],
+                &gradient,
+                &hvp,
+                &second,
+            );
+        }
+    }
+}
+
+#[test]
 fn strided_slice_supports_compiled_gradients_hvp_and_reverse_over_reverse() {
     for dtype in [DType::F32, DType::F64] {
         let mut slice = equation(Primitive::Slice, &[0], 1);

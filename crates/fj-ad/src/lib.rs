@@ -9224,14 +9224,91 @@ fn normalize_tile_vjp_shape(input_shape: &[u32], reps: &[usize]) -> (Vec<u32>, V
     (tile_shape, tile_reps)
 }
 
-/// Conv 1D VJP: compute proper gradients for both input and kernel.
-///
-/// Layout: lhs=[N, W, C_in], rhs=[K, C_in, C_out], output=[N, W_out, C_out]
-///
-/// grad_lhs[n, w, ci] = sum_k sum_co g[n, w', co] * rhs[k, ci, co]
-///   where w' = (w - k + pad_left) / stride, only for valid positions
-///
-/// grad_rhs[k, ci, co] = sum_n sum_w' lhs[n, w'*stride + k - pad_left, ci] * g[n, w', co]
+fn conv_ad_factors(
+    params: &BTreeMap<String, String>,
+    key: &str,
+    spatial_rank: usize,
+) -> Result<Vec<i64>, AdError> {
+    let Some(raw) = params.get(key) else {
+        return Ok(vec![1; spatial_rank]);
+    };
+    let factors = raw
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|factor| *factor > 0)
+                .ok_or_else(|| AdError::EvalFailed(format!("invalid conv {key}: {raw:?}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match factors.len() {
+        1 => Ok(vec![factors[0]; spatial_rank]),
+        count if count == spatial_rank => Ok(factors),
+        _ => Err(AdError::EvalFailed(format!(
+            "conv {key} must have one factor per spatial axis"
+        ))),
+    }
+}
+
+/// Resolve the forward convolution's low padding after both spatial dilations.
+/// The same geometry is used by the concrete and symbolic pullbacks: treating
+/// explicit padding or SAME_LOWER as VALID silently moves every derivative.
+fn conv_ad_padding_low(
+    params: &BTreeMap<String, String>,
+    inputs: &[i64],
+    kernels: &[i64],
+    strides: &[i64],
+) -> Result<Vec<i64>, AdError> {
+    let padding = params.get("padding").map_or("valid", |value| value.trim());
+    if padding.eq_ignore_ascii_case("valid") {
+        return Ok(vec![0; inputs.len()]);
+    }
+    if padding.eq_ignore_ascii_case("same") || padding.eq_ignore_ascii_case("same_lower") {
+        return inputs
+            .iter()
+            .zip(kernels)
+            .zip(strides)
+            .map(|((&input, &kernel), &stride)| {
+                if input == 0 {
+                    return Ok(0);
+                }
+                let output = (input - 1) / stride + 1;
+                let total = (output - 1)
+                    .checked_mul(stride)
+                    .and_then(|span| span.checked_add(kernel))
+                    .and_then(|span| span.checked_sub(input))
+                    .ok_or_else(|| AdError::EvalFailed("conv padding overflow".to_owned()))?
+                    .max(0);
+                Ok(if padding.eq_ignore_ascii_case("same_lower") {
+                    total / 2 + total % 2
+                } else {
+                    total / 2
+                })
+            })
+            .collect();
+    }
+    let pairs = padding
+        .split(|ch: char| !(ch.is_ascii_digit() || ch == '-'))
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<i64>()
+                .ok()
+                .filter(|value| *value >= 0)
+                .ok_or_else(|| AdError::EvalFailed(format!("invalid conv padding: {padding:?}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if pairs.len() != 2 * inputs.len() {
+        return Err(AdError::EvalFailed(format!(
+            "conv padding requires {} low/high pairs, got {padding:?}",
+            inputs.len()
+        )));
+    }
+    Ok(pairs.chunks_exact(2).map(|pair| pair[0]).collect())
+}
+
+/// Convolution VJP for canonical [batch, spatial..., input-channel] operands
+/// and [spatial..., input-channel, output-channel] kernels.
 fn conv_vjp(
     inputs: &[Value],
     g: &Value,
@@ -9707,20 +9784,10 @@ fn conv_vjp_1d(
     let c_out = rhs.shape.dims[2] as usize;
     let out_w = g_tensor.shape.dims[1] as usize;
 
-    let stride: usize = params
-        .get("strides")
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1);
-
-    let padding_mode = params.get("padding").map(String::as_str).unwrap_or("valid");
-    let pad_left: usize = match padding_mode {
-        "same" | "SAME" => {
-            let padded_out_w = width.div_ceil(stride);
-            let pad_total = ((padded_out_w - 1) * stride + kernel_w).saturating_sub(width);
-            pad_total / 2
-        }
-        _ => 0,
-    };
+    let strides = conv_ad_factors(params, "strides", 1)?;
+    let stride = strides[0] as usize;
+    let pad_left =
+        conv_ad_padding_low(params, &[width as i64], &[kernel_w as i64], &strides)?[0] as usize;
 
     let lhs_total = batch * width * c_in;
     let rhs_total = kernel_w * c_in * c_out;
@@ -9820,33 +9887,15 @@ fn conv_vjp_2d(
     let out_h = g_tensor.shape.dims[1] as usize;
     let out_w = g_tensor.shape.dims[2] as usize;
 
-    let strides_str = params.get("strides").map(String::as_str).unwrap_or("1");
-    let parts: Vec<&str> = strides_str.split(',').collect();
-    let (stride_h, stride_w) = if parts.len() >= 2 {
-        (
-            parts[0].trim().parse().unwrap_or(1usize),
-            parts[1].trim().parse().unwrap_or(1usize),
-        )
-    } else {
-        let s: usize = parts[0].trim().parse().unwrap_or(1);
-        (s, s)
-    };
-
-    let padding_mode = params.get("padding").map(String::as_str).unwrap_or("valid");
-    let pad_top: usize = match padding_mode {
-        "same" | "SAME" => {
-            let oh = height.div_ceil(stride_h);
-            ((oh - 1) * stride_h + kernel_h).saturating_sub(height) / 2
-        }
-        _ => 0,
-    };
-    let pad_left: usize = match padding_mode {
-        "same" | "SAME" => {
-            let ow = width.div_ceil(stride_w);
-            ((ow - 1) * stride_w + kernel_w).saturating_sub(width) / 2
-        }
-        _ => 0,
-    };
+    let strides = conv_ad_factors(params, "strides", 2)?;
+    let (stride_h, stride_w) = (strides[0] as usize, strides[1] as usize);
+    let padding = conv_ad_padding_low(
+        params,
+        &[height as i64, width as i64],
+        &[kernel_h as i64, kernel_w as i64],
+        &strides,
+    )?;
+    let (pad_top, pad_left) = (padding[0] as usize, padding[1] as usize);
 
     let lhs_total = batch * height * width * c_in;
     let rhs_total = kernel_h * kernel_w * c_in * c_out;
@@ -14133,6 +14182,67 @@ impl SymbolicJaxprBuilder {
         outputs.into_iter().map(Atom::Var).collect()
     }
 
+    fn emit_equal_sections(&mut self, input: Atom, axis: usize, count: usize) -> Vec<Atom> {
+        let outputs: SmallVec<[VarId; 2]> = (0..count).map(|_| self.fresh_var()).collect();
+        self.equations.push(Equation {
+            primitive: Primitive::Split,
+            inputs: smallvec::smallvec![input],
+            outputs: outputs.clone(),
+            params: BTreeMap::from([
+                ("axis".to_owned(), axis.to_string()),
+                ("num_sections".to_owned(), count.to_string()),
+            ]),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        });
+        outputs.into_iter().map(Atom::Var).collect()
+    }
+
+    fn emit_permutation(&mut self, input: Atom, permutation: &[usize]) -> VarId {
+        self.emit_unary_params(
+            Primitive::Transpose,
+            input,
+            BTreeMap::from([(
+                "permutation".to_owned(),
+                permutation
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]),
+        )
+    }
+
+    /// Pad the spatial axes of a canonical [batch, spatial..., channel] value.
+    /// Signed edge padding implements cropping as well as ordinary padding.
+    fn emit_spatial_pad(
+        &mut self,
+        input: Atom,
+        dtype: DType,
+        low: &[i64],
+        high: &[i64],
+        interior: &[i64],
+    ) -> VarId {
+        let dimensions = |spatial: &[i64]| {
+            std::iter::once(0)
+                .chain(spatial.iter().copied())
+                .chain(std::iter::once(0))
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        self.emit_binary_params(
+            Primitive::Pad,
+            input,
+            Atom::Lit(zero_literal_for_dtype(dtype)),
+            BTreeMap::from([
+                ("padding_low".to_owned(), dimensions(low)),
+                ("padding_high".to_owned(), dimensions(high)),
+                ("padding_interior".to_owned(), dimensions(interior)),
+            ]),
+        )
+    }
+
     fn emit_inline(&mut self, program: &Jaxpr, inputs: &[Atom]) -> Result<Vec<VarId>, AdError> {
         if inputs.len() != program.invars.len() || !program.constvars.is_empty() {
             return Err(AdError::InputArity {
@@ -14374,6 +14484,226 @@ impl SymbolicJaxprBuilder {
         exp_params.insert("axis".to_owned(), "-1".to_owned());
         self.emit_unary_params(Primitive::ExpandDims, Atom::Var(sum_ones), exp_params)
     }
+}
+
+/// Transpose a convolution into two compact convolutions. For one spatial axis,
+/// y[o] = sum_k x[o*s + k*r - p] w[k], with x dilated by l. Its input
+/// pullback convolves the s-dilated cotangent with the reversed kernel and
+/// samples every l positions. Its kernel pullback swaps the batch/channel
+/// axes and contracts the l-dilated input with the s-dilated cotangent.
+///
+/// Pad carries signed cropping and interior dilation explicitly, so all emitted
+/// convolutions use VALID padding. The graph grows with the number of groups,
+/// never with image size, channel count, or kernel area, and remains ordinary
+/// differentiable IR for higher derivatives and batching.
+fn emit_symbolic_conv_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    operands: [Atom; 3],
+    avals: [&AbstractValue; 3],
+    params: &BTreeMap<String, String>,
+    need_input: &[bool],
+) -> Result<Vec<Option<VarId>>, AdError> {
+    let [lhs, rhs, cotangent] = operands;
+    let [lhs_aval, rhs_aval, output_aval] = avals;
+    let rank = lhs_aval.shape.rank();
+    if !(3..=4).contains(&rank) || rhs_aval.shape.rank() != rank || output_aval.shape.rank() != rank
+    {
+        return Err(AdError::EvalFailed(
+            "symbolic conv pullback requires canonical rank-3 or rank-4 operands".to_owned(),
+        ));
+    }
+    let spatial_rank = rank - 2;
+    let strides = conv_ad_factors(params, "strides", spatial_rank)?;
+    let lhs_dilation = conv_ad_factors(params, "lhs_dilation", spatial_rank)?;
+    let rhs_dilation = conv_ad_factors(params, "rhs_dilation", spatial_rank)?;
+    let group_count = |key: &str| {
+        params
+            .get(key)
+            .filter(|raw| !raw.trim().is_empty())
+            .map_or(Ok(1usize), |raw| {
+                raw.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| AdError::EvalFailed(format!("invalid conv {key}: {raw:?}")))
+            })
+    };
+    let feature_groups = group_count("feature_group_count")?;
+    let batch_groups = group_count("batch_group_count")?;
+    if feature_groups > 1 && batch_groups > 1 {
+        return Err(AdError::EvalFailed(
+            "conv cannot combine feature and batch grouping".to_owned(),
+        ));
+    }
+    if avals.iter().any(|aval| aval.shape.dims.contains(&0)) {
+        return Ok(vec![
+            need_input[0].then(|| builder.emit_zeros_like(lhs)),
+            need_input[1].then(|| builder.emit_zeros_like(rhs)),
+        ]);
+    }
+    let groups = feature_groups.max(batch_groups);
+    if groups > 1 {
+        let lhs_axis = if batch_groups > 1 { 0 } else { rank - 1 };
+        let channels = rank - 1;
+        if !(lhs_aval.shape.dims[lhs_axis] as usize).is_multiple_of(groups)
+            || !(rhs_aval.shape.dims[channels] as usize).is_multiple_of(groups)
+            || !(output_aval.shape.dims[channels] as usize).is_multiple_of(groups)
+        {
+            return Err(AdError::EvalFailed(
+                "conv group count must divide its batch/channel axes".to_owned(),
+            ));
+        }
+        let lhs_parts = builder.emit_equal_sections(lhs, lhs_axis, groups);
+        let rhs_parts = builder.emit_equal_sections(rhs, channels, groups);
+        let output_parts = builder.emit_equal_sections(cotangent, channels, groups);
+        let mut lhs_part_aval = lhs_aval.clone();
+        let mut rhs_part_aval = rhs_aval.clone();
+        let mut output_part_aval = output_aval.clone();
+        lhs_part_aval.shape.dims[lhs_axis] /= groups as u32;
+        rhs_part_aval.shape.dims[channels] /= groups as u32;
+        output_part_aval.shape.dims[channels] /= groups as u32;
+        let mut inner_params = params.clone();
+        inner_params.remove("feature_group_count");
+        inner_params.remove("batch_group_count");
+        let mut pieces = [SmallVec::<[Atom; 4]>::new(), SmallVec::<[Atom; 4]>::new()];
+        for ((lhs, rhs), cotangent) in lhs_parts.into_iter().zip(rhs_parts).zip(output_parts) {
+            let gradients = emit_symbolic_conv_pullback(
+                builder,
+                [lhs, rhs, cotangent],
+                [&lhs_part_aval, &rhs_part_aval, &output_part_aval],
+                &inner_params,
+                need_input,
+            )?;
+            for (parts, gradient) in pieces.iter_mut().zip(gradients) {
+                if let Some(gradient) = gradient {
+                    parts.push(Atom::Var(gradient));
+                }
+            }
+        }
+        return Ok(pieces
+            .into_iter()
+            .zip([lhs_axis, channels])
+            .map(|(parts, axis)| {
+                (!parts.is_empty()).then(|| {
+                    builder.emit(
+                        Primitive::Concatenate,
+                        parts,
+                        BTreeMap::from([("dimension".to_owned(), axis.to_string())]),
+                    )
+                })
+            })
+            .collect());
+    }
+
+    let extent = |size: u32, dilation: i64| {
+        i64::from(size - 1)
+            .checked_mul(dilation)
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(|| AdError::EvalFailed("conv dilated extent overflow".to_owned()))
+    };
+    let lhs_extent = (0..spatial_rank)
+        .map(|axis| extent(lhs_aval.shape.dims[axis + 1], lhs_dilation[axis]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rhs_extent = (0..spatial_rank)
+        .map(|axis| extent(rhs_aval.shape.dims[axis], rhs_dilation[axis]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output_extent = (0..spatial_rank)
+        .map(|axis| extent(output_aval.shape.dims[axis + 1], strides[axis]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let padding = conv_ad_padding_low(params, &lhs_extent, &rhs_extent, &strides)?;
+    let checked_pad = |value: i128| {
+        i64::try_from(value)
+            .map_err(|_| AdError::EvalFailed("conv transpose padding overflow".to_owned()))
+    };
+    let dimensions = |values: &[i64]| {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut gradients = vec![None, None];
+    if need_input[0] {
+        let low = (0..spatial_rank)
+            .map(|axis| checked_pad(i128::from(rhs_extent[axis]) - 1 - i128::from(padding[axis])))
+            .collect::<Result<Vec<_>, _>>()?;
+        let high = (0..spatial_rank)
+            .map(|axis| {
+                checked_pad(
+                    i128::from(lhs_extent[axis]) - i128::from(output_extent[axis])
+                        + i128::from(padding[axis]),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let interior = strides.iter().map(|stride| stride - 1).collect::<Vec<_>>();
+        let padded =
+            builder.emit_spatial_pad(cotangent.clone(), output_aval.dtype, &low, &high, &interior);
+        let reversed = builder.emit_unary_params(
+            Primitive::Rev,
+            rhs,
+            BTreeMap::from([(
+                "axes".to_owned(),
+                (0..spatial_rank)
+                    .map(|axis| axis.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]),
+        );
+        let mut permutation = (0..spatial_rank).collect::<Vec<_>>();
+        permutation.extend([rank - 1, rank - 2]);
+        let transposed = builder.emit_permutation(Atom::Var(reversed), &permutation);
+        gradients[0] = Some(builder.emit_binary_params(
+            Primitive::Conv,
+            Atom::Var(padded),
+            Atom::Var(transposed),
+            BTreeMap::from([
+                ("padding".to_owned(), "valid".to_owned()),
+                ("strides".to_owned(), dimensions(&lhs_dilation)),
+                ("rhs_dilation".to_owned(), dimensions(&rhs_dilation)),
+            ]),
+        ));
+    }
+    if need_input[1] {
+        let mut permutation = vec![rank - 1];
+        permutation.extend(1..rank - 1);
+        permutation.push(0);
+        let transposed = builder.emit_permutation(lhs, &permutation);
+        let high = (0..spatial_rank)
+            .map(|axis| {
+                checked_pad(
+                    i128::from(rhs_extent[axis]) - 1 + i128::from(output_extent[axis])
+                        - i128::from(lhs_extent[axis])
+                        - i128::from(padding[axis]),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let interior = lhs_dilation
+            .iter()
+            .map(|dilation| dilation - 1)
+            .collect::<Vec<_>>();
+        let padded = builder.emit_spatial_pad(
+            Atom::Var(transposed),
+            lhs_aval.dtype,
+            &padding,
+            &high,
+            &interior,
+        );
+        let mut permutation = (1..rank - 1).collect::<Vec<_>>();
+        permutation.extend([0, rank - 1]);
+        let transposed_output = builder.emit_permutation(cotangent, &permutation);
+        let contracted = builder.emit_binary_params(
+            Primitive::Conv,
+            Atom::Var(padded),
+            Atom::Var(transposed_output),
+            BTreeMap::from([
+                ("padding".to_owned(), "valid".to_owned()),
+                ("strides".to_owned(), dimensions(&rhs_dilation)),
+                ("rhs_dilation".to_owned(), dimensions(&strides)),
+            ]),
+        );
+        gradients[1] = Some(builder.emit_permutation(Atom::Var(contracted), &permutation));
+    }
+    Ok(gradients)
 }
 
 fn is_symbolic_product(equation: &Equation) -> bool {
@@ -17186,6 +17516,24 @@ fn emit_symbolic_vjp_equation(
                 builder.emit_binary(Primitive::Dot, Atom::Var(at), g())
             });
             Ok(vec![g0, g1])
+        }
+        Primitive::Conv => {
+            let avals = var_avals.ok_or_else(|| {
+                AdError::EvalFailed(
+                    "symbolic convolution derivatives require input shapes; use an AD builder with_avals"
+                        .to_owned(),
+                )
+            })?;
+            let lhs = symbolic_atom_aval(&p(0), avals)?;
+            let rhs = symbolic_atom_aval(&p(1), avals)?;
+            let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
+            emit_symbolic_conv_pullback(
+                builder,
+                [p(0), p(1), g()],
+                [&lhs, &rhs, &output],
+                params,
+                need_input,
+            )
         }
         Primitive::Solve => {
             let at = builder.emit_unary(Primitive::Transpose, p(0));
@@ -28820,6 +29168,311 @@ mod tests {
         assert!(
             vjp_single(Primitive::Conv, &[lhs, rhs], &g, &plain).is_ok(),
             "plain conv VJP must still succeed"
+        );
+    }
+
+    #[test]
+    fn symbolic_conv_pullbacks_match_finite_differences_and_eager() {
+        let cases = [
+            (
+                &[2, 5, 2][..],
+                &[3, 2, 3][..],
+                vec![("padding", "SAME"), ("strides", "2")],
+            ),
+            (
+                &[1, 4, 1][..],
+                &[3, 1, 2][..],
+                vec![("padding", "sAmE_lOwEr"), ("strides", "2")],
+            ),
+            (
+                &[1, 4, 2][..],
+                &[2, 2, 2][..],
+                vec![("padding", "EXPLICIT:3,0"), ("strides", "2")],
+            ),
+            (
+                &[1, 3, 2][..],
+                &[2, 2, 2][..],
+                vec![
+                    ("padding", "2,3"),
+                    ("strides", "3"),
+                    ("lhs_dilation", "2"),
+                    ("rhs_dilation", "2"),
+                ],
+            ),
+            (
+                &[1, 3, 4, 2][..],
+                &[2, 3, 2, 2][..],
+                vec![
+                    ("padding", "SAME_LOWER"),
+                    ("strides", "2,2"),
+                    ("rhs_dilation", "2,1"),
+                ],
+            ),
+            (
+                &[1, 4, 4][..],
+                &[2, 2, 4][..],
+                vec![
+                    ("padding", "SAME_LOWER"),
+                    ("strides", "2"),
+                    ("feature_group_count", "2"),
+                ],
+            ),
+            (
+                &[4, 3, 2][..],
+                &[2, 2, 4][..],
+                vec![
+                    ("padding", "1,2"),
+                    ("strides", "2"),
+                    ("batch_group_count", "2"),
+                ],
+            ),
+            (
+                &[1, 3, 4, 1][..],
+                &[2, 2, 1, 2][..],
+                vec![
+                    ("padding", "((3,0),(0,2))"),
+                    ("strides", "2,1"),
+                    ("lhs_dilation", "2,1"),
+                ],
+            ),
+        ];
+        for (case_index, (lhs_shape, rhs_shape, options)) in cases.into_iter().enumerate() {
+            let params: BTreeMap<String, String> = options
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            let shape_data = |dims: &[u32], offset: usize| {
+                let size: usize = dims.iter().map(|&dim| dim as usize).product();
+                (0..size)
+                    .map(|index| ((index + offset) % 11) as f64 * 0.25 - 1.0)
+                    .collect::<Vec<_>>()
+            };
+            let values = [shape_data(lhs_shape, 2), shape_data(rhs_shape, 5)];
+            let shapes = [lhs_shape, rhs_shape];
+            let mut equation = multi_ad_equation(Primitive::Conv, &[0, 1], &[2]);
+            equation.params = params.clone();
+            let graph = Jaxpr::new(
+                vec![VarId(0), VarId(1)],
+                vec![],
+                vec![VarId(2)],
+                vec![equation],
+            );
+            let mut expected = Vec::new();
+            for dtype in [DType::F64, DType::F32] {
+                let args = [
+                    shaped_ad_value(dtype, lhs_shape, &values[0]),
+                    shaped_ad_value(dtype, rhs_shape, &values[1]),
+                ];
+                let out = eval_primitive(Primitive::Conv, &args, &params).unwrap();
+                let output_shape = &out.as_tensor().unwrap().shape.dims;
+                let cotangent_data = shape_data(output_shape, 1);
+                let cotangent = shaped_ad_value(dtype, output_shape, &cotangent_data);
+                let pullback =
+                    build_vjp_jaxpr_with_avals(&graph, &[0, 1], &symbolic_input_avals(&args))
+                        .unwrap();
+                pullback.validate_well_formed().unwrap();
+                let symbolic = fj_interpreters::eval_jaxpr(
+                    &pullback,
+                    &[args.to_vec(), vec![cotangent.clone()]].concat(),
+                )
+                .unwrap();
+                let eager = vjp_single(Primitive::Conv, &args, &cotangent, &params).unwrap();
+                if dtype == DType::F64 {
+                    let loss = |data: &[Vec<f64>; 2]| {
+                        let args = [
+                            tensor_f64(lhs_shape, &data[0]),
+                            tensor_f64(rhs_shape, &data[1]),
+                        ];
+                        let output = eval_primitive(Primitive::Conv, &args, &params).unwrap();
+                        tensor_f64_values(&output)
+                            .iter()
+                            .zip(&cotangent_data)
+                            .map(|(y, g)| y * g)
+                            .sum::<f64>()
+                    };
+                    for argument in 0..2 {
+                        let mut gradient = Vec::new();
+                        for element in 0..values[argument].len() {
+                            let mut plus = values.clone();
+                            let mut minus = values.clone();
+                            plus[argument][element] += 1e-5;
+                            minus[argument][element] -= 1e-5;
+                            gradient.push((loss(&plus) - loss(&minus)) / 2e-5);
+                        }
+                        expected.push(gradient);
+                    }
+                }
+                for gradients in [&symbolic, &eager] {
+                    for argument in 0..2 {
+                        assert_eq!(gradients[argument].dtype(), dtype);
+                        assert_eq!(
+                            gradients[argument].as_tensor().unwrap().shape.dims,
+                            shapes[argument]
+                        );
+                        for (actual, expected) in tensor_f64_values(&gradients[argument])
+                            .iter()
+                            .zip(&expected[argument])
+                        {
+                            assert!(
+                                (actual - expected).abs() < 2e-6,
+                                "case {case_index}, {dtype:?}, argument {argument}: got {actual}, expected {expected}"
+                            );
+                        }
+                    }
+                }
+                // Argnums pruning must also support a kernel-only pullback.
+                let kernel_only =
+                    build_vjp_jaxpr_with_avals(&graph, &[1], &symbolic_input_avals(&args)).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(
+                        &kernel_only,
+                        &[args.to_vec(), vec![cotangent]].concat()
+                    )
+                    .unwrap(),
+                    vec![symbolic[1].clone()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_conv_hessian_vector_products_include_mixed_input_kernel_terms() {
+        for (lhs_shape, rhs_shape, options) in [
+            (
+                &[1, 4, 2][..],
+                &[2, 2, 2][..],
+                vec![("padding", "3,1"), ("strides", "2"), ("rhs_dilation", "2")],
+            ),
+            (
+                &[1, 3, 3, 2][..],
+                &[2, 2, 1, 2][..],
+                vec![
+                    ("padding", "SAME_LOWER"),
+                    ("strides", "2,1"),
+                    ("lhs_dilation", "1,2"),
+                    ("feature_group_count", "2"),
+                ],
+            ),
+        ] {
+            let params: BTreeMap<String, String> = options
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            let mut equation = multi_ad_equation(Primitive::Conv, &[0, 1], &[2]);
+            equation.params = params;
+            let loss = Jaxpr::new(
+                vec![VarId(0), VarId(1)],
+                vec![],
+                vec![VarId(4)],
+                vec![
+                    equation,
+                    multi_ad_equation(Primitive::Square, &[2], &[3]),
+                    multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+                ],
+            );
+            let values = [lhs_shape, rhs_shape].map(|shape| {
+                let size: usize = shape.iter().map(|&dim| dim as usize).product();
+                (0..size)
+                    .map(|index| (index % 7) as f64 * 0.125 - 0.25)
+                    .collect::<Vec<_>>()
+            });
+            let directions = values.each_ref().map(|values| {
+                (0..values.len())
+                    .map(|index| (index % 3) as f64 * 0.25 - 0.125)
+                    .collect::<Vec<_>>()
+            });
+            let args = [
+                tensor_f64(lhs_shape, &values[0]),
+                tensor_f64(rhs_shape, &values[1]),
+            ];
+            let tangents = [
+                tensor_f64(lhs_shape, &directions[0]),
+                tensor_f64(rhs_shape, &directions[1]),
+            ];
+            let hessian_vector =
+                build_hvp_jaxpr_with_avals(&loss, &[0, 1], &symbolic_input_avals(&args)).unwrap();
+            hessian_vector.validate_well_formed().unwrap();
+            let actual = fj_interpreters::eval_jaxpr(
+                &hessian_vector,
+                &[args.to_vec(), tangents.to_vec()].concat(),
+            )
+            .unwrap();
+            let shifted = |step: f64| {
+                [lhs_shape, rhs_shape]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, shape)| {
+                        let data = values[index]
+                            .iter()
+                            .zip(&directions[index])
+                            .map(|(x, dx)| x + step * dx)
+                            .collect::<Vec<_>>();
+                        tensor_f64(shape, &data)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let plus = grad_jaxpr(&loss, &shifted(1e-5)).unwrap();
+            let minus = grad_jaxpr(&loss, &shifted(-1e-5)).unwrap();
+            for index in 0..2 {
+                for ((actual, plus), minus) in tensor_f64_values(&actual[index])
+                    .iter()
+                    .zip(tensor_f64_values(&plus[index]))
+                    .zip(tensor_f64_values(&minus[index]))
+                {
+                    let expected = (plus - minus) / 2e-5;
+                    assert!(
+                        (actual - expected).abs() < 2e-7,
+                        "HVP argument {index}: got {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_conv_pullbacks_handle_empty_axes_and_keep_graph_compact() {
+        let graph = Jaxpr::new(
+            vec![VarId(0), VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Conv, &[0, 1], &[2])],
+        );
+        let avals = |lhs: &[u32], rhs: &[u32]| {
+            [lhs, rhs].map(|shape| AbstractValue {
+                dtype: DType::F32,
+                shape: Shape {
+                    dims: shape.to_vec(),
+                },
+            })
+        };
+        let small =
+            build_vjp_jaxpr_with_avals(&graph, &[0, 1], &avals(&[1, 5, 2], &[3, 2, 2])).unwrap();
+        let large =
+            build_vjp_jaxpr_with_avals(&graph, &[0, 1], &avals(&[32, 256, 64], &[7, 64, 128]))
+                .unwrap();
+        assert_eq!(small.equations.len(), large.equations.len());
+        assert_eq!(
+            large
+                .equations
+                .iter()
+                .filter(|equation| equation.primitive == Primitive::Conv)
+                .count(),
+            2
+        );
+        let input = shaped_ad_value(DType::F32, &[1, 0, 1], &[]);
+        let kernel = shaped_ad_value(DType::F32, &[2, 1, 1], &[f64::NAN, f64::INFINITY]);
+        let args = [input.clone(), kernel];
+        let pullback =
+            build_vjp_jaxpr_with_avals(&graph, &[0, 1], &symbolic_input_avals(&args)).unwrap();
+        let output = shaped_ad_value(DType::F32, &[1, 0, 1], &[]);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&pullback, &[args.to_vec(), vec![output]].concat())
+                .unwrap(),
+            vec![input, shaped_ad_value(DType::F32, &[2, 1, 1], &[0.0, 0.0])]
+        );
+        assert!(
+            build_vjp_jaxpr(&graph, &[0, 1]).is_err(),
+            "untyped convolution transposition must request shapes"
         );
     }
 
