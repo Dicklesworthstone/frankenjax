@@ -101,6 +101,36 @@ Replay this example with `./scripts/run_api_readme_examples.sh --enforce`.
 
 ### Python callable transforms
 
+Use `fj.asarray` to import NumPy arrays, scalars, or rectangular nested lists.
+`fj.Array.from_numpy` is an alias for the same conversion. NumPy arrays retain
+their supported dtype and shape, including noncontiguous views, rank-zero
+arrays, and empty dimensions:
+
+```python
+import numpy as np
+import frankenjax as fj
+
+samples = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+x = fj.asarray(samples)
+gradient = fj.jit(fj.grad(lambda a: (a * a).sum()))(x)
+result = np.asarray(gradient)
+assert result.dtype == np.float32 and result.shape == samples.shape
+np.testing.assert_array_equal(result, 2 * samples)
+```
+
+Import and export copy data; later NumPy mutations do not change FrankenJAX
+arrays. Conversion preserves native numerical bits, including large unsigned
+integers, signed zeros, and NaN payloads. `fj.asarray(x)` reuses an existing
+FrankenJAX array when its dtype matches; `copy=True` creates a copy, while
+`copy=False` rejects external imports, NumPy exports, and dtype changes.
+`fj.asarray` also preserves or casts tracers inside compiled functions.
+
+Supported dtypes are bool, int32/int64, uint32/uint64, float16/float32/float64,
+complex64/complex128, and bfloat16 when its NumPy dtype is registered. Other
+source dtypes, including int8/int16, object, and structured arrays, require an
+explicit supported `dtype` where NumPy can perform the requested conversion.
+For example, use `fj.asarray(small_integer_data, dtype=np.int32)`.
+
 The `frankenjax` extension also accepts Python callables. Use static arguments
 for values that control Python branches, loop counts, or reshape dimensions:
 

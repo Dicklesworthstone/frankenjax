@@ -2408,6 +2408,18 @@ impl PyValue {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
     }
 
+    /// Import an array-like value, preserving its supported dtype and shape.
+    #[staticmethod]
+    #[pyo3(signature = (obj, dtype=None, *, copy=None))]
+    fn from_numpy(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        dtype: Option<Py<PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        py_asarray(py, obj, dtype, copy)
+    }
+
     fn as_f64(&self) -> Option<f64> {
         self.inner.as_f64_scalar()
     }
@@ -3021,7 +3033,34 @@ impl PyValue {
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
         let _ = context;
-        let value = self.tolist(py)?;
+        self.ensure_not_deleted()?;
+        if copy == Some(false) {
+            return Err(value_error(
+                "converting a FrankenJAX Array to NumPy requires a copy; copy=False cannot be honored",
+            ));
+        }
+        let numpy = py.import("numpy")?;
+        // BF16 may not be registered with NumPy. A requested supported dtype
+        // can still be produced by casting natively before crossing the boundary.
+        let converted = if self.inner.dtype() == DType::BF16 {
+            array_requested_dtype(py, dtype.as_ref().map(|dtype| dtype.bind(py)))?
+                .filter(|dtype| *dtype != DType::BF16)
+                .map(|dtype| cast_value_to_dtype(&self.inner, dtype).map(Self::from_value))
+                .transpose()?
+        } else {
+            None
+        };
+        let source = converted.as_ref().unwrap_or(self);
+        let source_dtype = numpy_dtype_object(py, source.inner.dtype())?;
+        let source_kwargs = PyDict::new(py);
+        source_kwargs.set_item("dtype", source_dtype.bind(py))?;
+        // Export bytes rather than Python scalars: this retains NaN payloads,
+        // signed zeros, integer widths and complex component bits exactly.
+        let bytes = source.tobytes(py, "C")?;
+        let array = numpy
+            .getattr("frombuffer")?
+            .call((bytes.bind(py),), Some(&source_kwargs))?
+            .call_method1("reshape", (self.shape(py)?.bind(py),))?;
         let kwargs = PyDict::new(py);
         if let Some(dtype) = dtype {
             let dtype = dtype.bind(py);
@@ -3029,17 +3068,12 @@ impl PyValue {
                 kwargs.set_item("dtype", dtype)?;
             }
         }
-        if let Some(copy) = copy {
-            kwargs.set_item("copy", copy)?;
-        }
-        let array = py
-            .import("numpy")?
-            .getattr("asarray")?
-            .call((value.bind(py),), Some(&kwargs))?;
-        // Nested lists cannot encode dimensions after an empty axis. Restore
-        // the stored shape explicitly, including rank-zero tensors.
-        Ok(array
-            .call_method1("reshape", (self.shape(py)?.bind(py),))?
+        // The exported buffer is a fresh immutable bytes object. Return an
+        // independently writable ndarray for both copy=None and copy=True.
+        kwargs.set_item("copy", true)?;
+        Ok(numpy
+            .getattr("array")?
+            .call((array,), Some(&kwargs))?
             .unbind())
     }
 
@@ -3870,8 +3904,163 @@ fn numpy_dtype_object(py: Python<'_>, dtype: DType) -> PyResult<Py<PyAny>> {
     Ok(py
         .import("numpy")?
         .getattr("dtype")?
-        .call1((numpy_dtype_name(dtype),))?
+        .call1((numpy_dtype_name(dtype),))
+        .map_err(|error| {
+            if dtype == DType::BF16 {
+                pyo3::exceptions::PyTypeError::new_err(
+                    "NumPy bfloat16 dtype is not registered; register it before conversion or explicitly cast the FrankenJAX array to another supported dtype",
+                )
+            } else {
+                error
+            }
+        })?
         .unbind())
+}
+
+fn array_requested_dtype(
+    py: Python<'_>,
+    dtype: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<DType>> {
+    let Some(dtype) = dtype.filter(|dtype| !dtype.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(name) = dtype.extract::<String>()
+        && let Ok(dtype) = dtype_from_name(&name)
+    {
+        return Ok(Some(dtype));
+    }
+    let name = py
+        .import("numpy")?
+        .getattr("dtype")?
+        .call1((dtype,))?
+        .getattr("name")?
+        .extract::<String>()?;
+    dtype_from_name(&name).map(Some)
+}
+
+/// Convert NumPy arrays or array-like data into owned FrankenJAX storage.
+/// Existing arrays and tracers use native identity/cast paths.
+#[pyfunction(name = "asarray", signature = (obj, dtype=None, *, copy=None))]
+fn py_asarray(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    dtype: Option<Py<PyAny>>,
+    copy: Option<bool>,
+) -> PyResult<Py<PyAny>> {
+    let requested = array_requested_dtype(py, dtype.as_ref().map(|dtype| dtype.bind(py)))?;
+    if let Ok(array) = obj.extract::<PyRef<'_, PyValue>>() {
+        array.ensure_not_deleted()?;
+        let dtype = requested.unwrap_or(array.inner.dtype());
+        if dtype == array.inner.dtype() && copy != Some(true) {
+            return Ok(obj.clone().unbind());
+        }
+        if copy == Some(false) {
+            return Err(value_error("asarray dtype conversion requires a copy"));
+        }
+        let value = if dtype != array.inner.dtype() {
+            cast_value_to_dtype(&array.inner, dtype)?
+        } else {
+            match &array.inner {
+                Value::Scalar(literal) => Value::Scalar(*literal),
+                Value::Tensor(tensor) => Value::Tensor(
+                    TensorValue::new(dtype, tensor.shape.clone(), tensor.elements.to_vec())
+                        .map_err(value_error)?,
+                ),
+            }
+        };
+        return Py::new(py, PyValue::from_value(value)).map(Py::into_any);
+    }
+    if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
+        let dtype = requested.unwrap_or(tracer.inner.aval().dtype);
+        if dtype == tracer.inner.aval().dtype && copy != Some(true) {
+            return Ok(obj.clone().unbind());
+        }
+        if copy == Some(false) {
+            return Err(value_error("asarray dtype conversion requires a copy"));
+        }
+        let output = if dtype == tracer.inner.aval().dtype {
+            tracer.inner.unary_op(fj_core::Primitive::Copy)
+        } else {
+            tracer.inner.convert_element_type(dtype)
+        }
+        .map_err(trace_error_to_py_err)?;
+        return Py::new(py, PyTracer::from_tracer(output)).map(Py::into_any);
+    }
+    if copy == Some(false) {
+        return Err(value_error(
+            "importing external data into a FrankenJAX Array requires a copy; copy=False cannot be honored",
+        ));
+    }
+    let numpy = py.import("numpy")?;
+    let kwargs = PyDict::new(py);
+    if let Some(dtype) = requested {
+        kwargs.set_item("dtype", numpy_dtype_object(py, dtype)?.bind(py))?;
+    }
+    let array = numpy.getattr("asarray")?.call((obj,), Some(&kwargs))?;
+    let numpy_dtype = array.getattr("dtype")?;
+    let dtype = dtype_from_name(&numpy_dtype.getattr("name")?.extract::<String>()?)?;
+    let shape = Shape {
+        dims: array.getattr("shape")?.extract::<Vec<u32>>()?,
+    };
+    // astype preserves rank zero, unlike ascontiguousarray, which promotes
+    // scalars to rank one. Byte-order normalization also handles strided views.
+    let native_dtype = numpy_dtype.call_method1("newbyteorder", ("=",))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("order", "C")?;
+    kwargs.set_item("copy", false)?;
+    let normalized = array.call_method("astype", (native_dtype,), Some(&kwargs))?;
+    let bytes = normalized.call_method1("tobytes", ("C",))?;
+    let bytes = bytes.downcast::<PyBytes>()?.as_bytes();
+    let itemsize = dtype_itemsize(dtype) as usize;
+    let expected = shape
+        .element_count()
+        .and_then(|count| count.checked_mul(itemsize as u64))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| value_error("NumPy array shape exceeds the supported storage size"))?;
+    if bytes.len() != expected {
+        return Err(value_error(
+            "NumPy array bytes do not match its shape and dtype",
+        ));
+    }
+    let elements = bytes
+        .chunks_exact(itemsize)
+        .map(|bytes| literal_from_numpy_bytes(dtype, bytes))
+        .collect::<PyResult<Vec<_>>>()?;
+    let value = TensorValue::new(dtype, shape, elements).map_err(value_error)?;
+    Py::new(py, PyValue::from_value(Value::Tensor(value))).map(Py::into_any)
+}
+
+fn literal_from_numpy_bytes(dtype: DType, bytes: &[u8]) -> PyResult<Literal> {
+    fn fixed<const N: usize>(bytes: &[u8]) -> PyResult<[u8; N]> {
+        bytes
+            .try_into()
+            .map_err(|_| value_error("invalid NumPy element byte width"))
+    }
+    Ok(match dtype {
+        DType::Bool => Literal::Bool(fixed::<1>(bytes)?[0] != 0),
+        DType::I32 => Literal::I32(i32::from_ne_bytes(fixed(bytes)?)),
+        DType::I64 => Literal::I64(i64::from_ne_bytes(fixed(bytes)?)),
+        DType::U32 => Literal::U32(u32::from_ne_bytes(fixed(bytes)?)),
+        DType::U64 => Literal::U64(u64::from_ne_bytes(fixed(bytes)?)),
+        DType::BF16 => Literal::BF16Bits(u16::from_ne_bytes(fixed(bytes)?)),
+        DType::F16 => Literal::F16Bits(u16::from_ne_bytes(fixed(bytes)?)),
+        DType::F32 => Literal::F32Bits(u32::from_ne_bytes(fixed(bytes)?)),
+        DType::F64 => Literal::F64Bits(u64::from_ne_bytes(fixed(bytes)?)),
+        DType::Complex64 => {
+            let (real, imag) = bytes.split_at(bytes.len() / 2);
+            Literal::Complex64Bits(
+                u32::from_ne_bytes(fixed(real)?),
+                u32::from_ne_bytes(fixed(imag)?),
+            )
+        }
+        DType::Complex128 => {
+            let (real, imag) = bytes.split_at(bytes.len() / 2);
+            Literal::Complex128Bits(
+                u64::from_ne_bytes(fixed(real)?),
+                u64::from_ne_bytes(fixed(imag)?),
+            )
+        }
+    })
 }
 
 fn dtype_from_py_arg(py: Python<'_>, dtype: Option<Py<PyAny>>) -> PyResult<DType> {
@@ -5132,13 +5321,13 @@ fn write_tensor_native_bytes(
                             "tobytes computed an out-of-bounds source index",
                         )
                     })?;
-                literal_to_native_bytes(literal, bytes);
+                tensor_literal_to_native_bytes(tensor.dtype, literal, bytes)?;
             }
             Ok(())
         }
         "C" | "A" | "K" => {
             for literal in &tensor.elements {
-                literal_to_native_bytes(*literal, bytes);
+                tensor_literal_to_native_bytes(tensor.dtype, *literal, bytes)?;
             }
             Ok(())
         }
@@ -5146,6 +5335,23 @@ fn write_tensor_native_bytes(
             "order must be one of 'C', 'F', 'A', or 'K' (got {order:?})"
         ))),
     }
+}
+
+fn tensor_literal_to_native_bytes(
+    dtype: DType,
+    literal: Literal,
+    bytes: &mut Vec<u8>,
+) -> PyResult<()> {
+    if dtype == DType::I32 {
+        // Dense I32 tensors use sign-extended I64 literals internally.
+        let value = literal
+            .as_i64()
+            .ok_or_else(|| value_error("invalid signed integer in an I32 tensor"))?;
+        bytes.extend_from_slice(&(value as i32).to_ne_bytes());
+    } else {
+        literal_to_native_bytes(literal, bytes);
+    }
+    Ok(())
 }
 
 fn literal_to_native_bytes(literal: Literal, bytes: &mut Vec<u8>) {
@@ -9814,6 +10020,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(make_jaxpr_add2, m)?)?;
     m.add_function(wrap_pyfunction!(make_jaxpr_add_one, m)?)?;
     m.add_function(wrap_pyfunction!(py_jit_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(py_einsum, m)?)?;
     m.add_function(wrap_pyfunction!(py_grad_entry, m)?)?;
     m.add_function(wrap_pyfunction!(py_jvp, m)?)?;
@@ -11012,6 +11219,233 @@ else:
             .unwrap_or_else(|error| {
                 error.print(py);
                 panic!("shape-preserving Array.tolist failed: {error}");
+            });
+        });
+    }
+
+    fn numpy_test_globals(py: Python<'_>) -> Option<Bound<'_, PyDict>> {
+        let numpy = match py.import("numpy") {
+            Ok(numpy) => numpy,
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py) => {
+                return None;
+            }
+            Err(error) => panic!("NumPy failed to import: {error}"),
+        };
+        let module = PyModule::new(py, "frankenjax").unwrap();
+        frankenjax(&module).unwrap();
+        let globals = PyDict::new(py);
+        globals.set_item("fj", module).unwrap();
+        globals.set_item("np", numpy).unwrap();
+        Some(globals)
+    }
+
+    #[test]
+    fn python_numpy_interop_preserves_dtypes_shapes_and_bits() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let Some(globals) = numpy_test_globals(py) else {
+                return;
+            };
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+cases = [
+    np.array([True, False], dtype=np.bool_),
+    np.array([-(1 << 31), -7, 0, (1 << 31)-1], dtype=np.int32).reshape(2, 2),
+    np.array([-(1 << 63), (1 << 63)-1], dtype=np.int64),
+    np.array([0, (1 << 32)-1], dtype=np.uint32),
+    np.array([(1 << 53)+1, (1 << 63)+1, (1 << 64)-1], dtype=np.uint64),
+    np.array([0x8000, 0x0001, 0x7c00, 0x7e41], dtype=np.uint16).view(np.float16),
+    np.array([0x80000000, 0x00000001, 0x7f800000, 0x7fc12345], dtype=np.uint32).view(np.float32),
+    np.array([0x8000000000000000, 0x0000000000000001, 0x7ff0000000000000,
+              0x7ff8123456789abc], dtype=np.uint64).view(np.float64),
+    np.array([0x80000000, 0x3f800000, 0x7fc12345, 0xff800000], dtype=np.uint32).view(np.complex64).reshape(2, 1),
+    np.array([0x8000000000000000, 0x3ff0000000000000,
+              0x7ff8123456789abc, 0xfff0000000000000], dtype=np.uint64).view(np.complex128),
+    np.array(-0.0, dtype=np.float32),
+    np.array((1 << 64)-1, dtype=np.uint64),
+]
+for dtype in [np.int32, np.uint64, np.float32, np.complex64]:
+    for shape in [(0,), (0, 3), (2, 0, 3), (2, 3, 0)]:
+        cases.append(np.empty(shape, dtype=dtype))
+strided = np.arange(30, dtype=np.float32).reshape(5, 6)[::-2, ::2]
+cases.extend([strided, np.asfortranarray(strided), strided.astype('>f4'),
+              np.array([(1 << 63)+1, (1 << 64)-1], dtype='>u8'),
+              np.array([1+2j, 3-4j], dtype='>c8')])
+for source in cases:
+    expected = source.astype(source.dtype.newbyteorder('='), order='C', copy=False)
+    for convert in (fj.asarray, fj.Array.from_numpy):
+        imported = convert(source)
+        exported = np.asarray(imported)
+        assert imported.shape == source.shape == exported.shape
+        assert exported.dtype == expected.dtype, (source.dtype, exported.dtype)
+        assert imported.nbytes == expected.nbytes
+        assert imported.tobytes() == expected.tobytes(order='C'), source.dtype
+        assert exported.tobytes(order='C') == expected.tobytes(order='C'), source.dtype
+
+# The I32 backing representation is I64, but every serialized element is four bytes.
+ints = fj.asarray(np.array([[-7, 0], [(1 << 31)-1, -(1 << 31)]], dtype=np.int32))
+assert len(ints.tobytes()) == ints.nbytes == 16
+assert ints.tobytes(order='F') == np.asarray(ints).tobytes(order='F')
+
+try:
+    bfloat16 = np.dtype('bfloat16')
+except TypeError:
+    value = fj.Array.scalar_f64(1.0).astype('bfloat16')
+    converted = np.asarray(value, dtype=np.float32)
+    assert converted.dtype == np.float32 and converted.shape == () and converted.item() == 1.0
+    for convert in (lambda: np.asarray(value),
+                    lambda: fj.asarray([1.0], dtype='bfloat16')):
+        try:
+            convert()
+        except TypeError as error:
+            assert 'bfloat16' in str(error) and 'registered' in str(error)
+        else:
+            raise AssertionError('unregistered bfloat16 must not silently widen')
+else:
+    source = np.array([0x8000, 0x0001, 0x7f80, 0x7fc1], dtype=np.uint16).view(bfloat16)
+    imported = fj.asarray(source)
+    assert np.asarray(imported).dtype == bfloat16
+    assert imported.tobytes() == np.asarray(imported).tobytes() == source.tobytes()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("NumPy dtype/shape/bit roundtrip failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_numpy_interop_enforces_copy_and_conversion_contracts() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let Some(globals) = numpy_test_globals(py) else {
+                return;
+            };
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+source = np.array([1.25, -2.5], dtype=np.float32)
+value = fj.asarray(source)
+source[0] = 99.0
+assert value.tolist() == [1.25, -2.5], 'import must own its data'
+exported = np.asarray(value)
+assert exported.flags.writeable and exported.dtype == np.float32
+exported[0] = -99.0
+assert value.tolist() == [1.25, -2.5], 'export must not mutate the source Array'
+assert fj.asarray(value) is value
+assert fj.asarray(value, dtype=np.float32, copy=False) is value
+copied = fj.asarray(value, copy=True)
+assert copied is not value and copied.tobytes() == value.tobytes()
+copied.delete()
+assert not value.is_deleted()
+assert fj.asarray(value, dtype=np.float64).dtype == 'F64'
+assert value.__array__(np.float64, None, True).dtype == np.float64
+assert np.array(value, copy=True).dtype == np.float32
+
+for convert in (
+    lambda: fj.asarray(source, copy=False),
+    lambda: fj.asarray([1.0], copy=False),
+    lambda: fj.Array.from_numpy(source, copy=False),
+    lambda: fj.asarray(value, dtype=np.float64, copy=False),
+    lambda: value.__array__(None, None, False),
+):
+    try:
+        convert()
+    except ValueError as error:
+        assert 'copy' in str(error)
+    else:
+        raise AssertionError('copy=False must reject materialization or a dtype conversion')
+if np.lib.NumpyVersion(np.__version__) >= '2.0.0':
+    try:
+        np.asarray(value, copy=False)
+    except ValueError as error:
+        assert 'copy=False' in str(error)
+    else:
+        raise AssertionError('the NumPy protocol must propagate its copy requirement')
+
+for source in (
+    np.array([1, 2], dtype=np.int8), np.array([1, 2], dtype=np.uint8),
+    np.array([1, 2], dtype=np.int16), np.array([1, 2], dtype=np.uint16),
+    np.array([1, 2], dtype=object), np.zeros(2, dtype=[('value', 'f4')]),
+):
+    try:
+        fj.asarray(source)
+    except TypeError as error:
+        assert 'unsupported dtype' in str(error)
+    else:
+        raise AssertionError('unsupported dtypes need an explicit supported conversion')
+assert fj.asarray(np.array([1, 2], dtype=np.int16), dtype='int32').tolist() == [1, 2]
+assert fj.asarray(np.array([1.5, 2.5], dtype=object), dtype=np.float32).tolist() == [1.5, 2.5]
+assert fj.asarray([[1, 2], [3, 4]], dtype='int32').shape == (2, 2)
+assert fj.asarray(np.float32(2.0)).shape == ()
+assert fj.asarray([], dtype='complex64').dtype == 'Complex64'
+for convert in (lambda: fj.asarray([1], dtype='int16'),
+                lambda: fj.asarray([1], dtype=np.dtype([('x', 'i4')]))):
+    try:
+        convert()
+    except TypeError as error:
+        assert 'unsupported dtype' in str(error)
+    else:
+        raise AssertionError('an explicitly requested unsupported dtype was accepted')
+try:
+    fj.asarray(copied)
+except RuntimeError as error:
+    assert 'deleted' in str(error)
+else:
+    raise AssertionError('asarray accepted a deleted Array')
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("NumPy conversion contract failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_numpy_interop_runs_float32_jit_grad_and_traced_casts() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let Some(globals) = numpy_test_globals(py) else {
+                return;
+            };
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+source = np.array([[1.0, 2.0, 3.0], [-4.0, 5.0, -6.0]], dtype=np.float32)
+value = fj.asarray(source)
+
+@fj.jit
+def loss(x):
+    x = fj.asarray(x, dtype='float32', copy=False)
+    return (x*x).sum()
+
+primal, gradient = fj.jit(fj.value_and_grad(loss))(value)
+assert primal.dtype == 'F32' and primal.item() == 91.0
+result = np.asarray(gradient)
+assert result.dtype == np.float32 and result.shape == (2, 3)
+np.testing.assert_array_equal(result, 2*source)
+converted = fj.jit(lambda x: fj.asarray(x, dtype='float64'))(value)
+assert np.asarray(converted).dtype == np.float64
+np.testing.assert_array_equal(np.asarray(converted), source)
+copied = fj.jit(lambda x: fj.asarray(x, copy=True))(value)
+assert copied is not value and copied.tobytes() == value.tobytes()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("NumPy compiled gradient path failed: {error}");
             });
         });
     }

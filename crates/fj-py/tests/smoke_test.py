@@ -40,6 +40,30 @@ def test_environment_info():
     print("✓ print_environment_info returns and prints CPU-local diagnostics")
 
 
+def test_numpy_dataset_roundtrip():
+    """Import ordinary datasets, differentiate them, and preserve exact exports."""
+    data = np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::-1]
+    array = fj.asarray(data)
+    assert array.shape == data.shape
+    assert array.dtype == "F32"
+    gradient = fj.jit(fj.grad(lambda x: (x * x).sum()))(array)
+    exported = np.asarray(gradient)
+    assert exported.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(exported, 2 * data)
+
+    unsigned = np.array([0, (1 << 63) + 7, (1 << 64) - 1], dtype=np.uint64)
+    exact = np.asarray(fj.Array.from_numpy(unsigned))
+    assert exact.dtype == unsigned.dtype
+    np.testing.assert_array_equal(exact, unsigned)
+
+    empty = np.empty((2, 0, 3), dtype=np.complex64)
+    restored = np.asarray(fj.asarray(empty))
+    assert restored.shape == empty.shape
+    assert restored.dtype == empty.dtype
+    assert fj.asarray([[1, 2], [3, 4]], dtype="float32").dtype == "F32"
+    print("✓ NumPy datasets preserve shape and dtype through JIT/grad and exact round trips")
+
+
 def test_value_scalar():
     """Test scalar value creation and retrieval."""
     assert fj.Array is fj.PyValue
@@ -327,12 +351,7 @@ def test_value_scalar():
     assert v2.imag.as_i64() == 0
     assert abs(v2.astype("float64").as_f64() - 123.0) < 1e-12
     assert v2.round().as_i64() == 123
-    try:
-        v2.round(decimals=-1)
-    except NotImplementedError as exc:
-        assert "unsupported" in str(exc)
-    else:
-        raise AssertionError("integer Array.round should reject decimals < 0")
+    assert v2.round(decimals=-1).as_i64() == 120
     assert v2.tobytes(order="K") == struct.pack("@q", 123)
     assert bool(v2) is True
     assert bool(fj.PyValue.scalar_i64(0)) is False
@@ -1009,12 +1028,12 @@ def test_device_helpers():
     assert sharded_vector.as_i64_list() == [1, 2, 3]
     host_vector = fj.device_get(fj.block_until_ready(fj.device_put(vector)))
     assert host_vector.shape == (3,)
-    assert host_vector.dtype() == "I64"
+    assert host_vector.dtype == "I64"
     assert host_vector.as_i64_list() == [1, 2, 3]
 
     copied_vector = fj.copy_to_host_async(host_vector)
     assert copied_vector.shape == (3,)
-    assert copied_vector.dtype() == "I64"
+    assert copied_vector.dtype == "I64"
     assert copied_vector.as_i64_list() == [1, 2, 3]
     assert fj.effects_barrier() is None
     assert fj.clear_caches() is None
@@ -1890,6 +1909,7 @@ if __name__ == "__main__":
     test_version_metadata()
     test_float0_sentinel()
     test_environment_info()
+    test_numpy_dataset_roundtrip()
     test_value_scalar()
     test_jit_add()
     test_callable_jit_static_arguments()
