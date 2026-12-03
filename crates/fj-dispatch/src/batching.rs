@@ -3320,7 +3320,13 @@ fn batch_cholesky(
         Some(bd) => bd,
     };
 
-    get_batch_size(&input.value, batch_dim)?;
+    let batch_size = get_batch_size(&input.value, batch_dim)?;
+    if batch_size != 0 && input.value.dtype() != DType::F64 {
+        // The optimized kernel below computes and constructs F64 literals.
+        // Native lane kernels preserve lower precision and complex arithmetic.
+        // Empty batches retain the shape-only path without evaluating a lane.
+        return batch_passthrough_leading(Primitive::Cholesky, inputs, params);
+    }
     let value = move_batch_dim_to_front(&input.value, batch_dim)?;
     let tensor = value
         .as_tensor()
@@ -3330,7 +3336,6 @@ fn batch_cholesky(
         return batch_passthrough_leading(Primitive::Cholesky, inputs, params);
     }
 
-    let batch_size = tensor.shape.dims[0] as usize;
     let rows = tensor.shape.dims[1] as usize;
     let cols = tensor.shape.dims[2] as usize;
     if rows != cols {
@@ -3998,6 +4003,11 @@ fn batch_triangular_solve(
     }
 
     let batch_size = get_batch_size(&batched.value, batch_dim)?;
+    if batch_size != 0 && inputs.iter().any(|input| input.value.dtype() != DType::F64) {
+        // Preserve operand promotion and imaginary components in native typed
+        // lane kernels; keep the threaded F64 kernel for homogeneous F64 input.
+        return batch_passthrough_leading(Primitive::TriangularSolve, inputs, params);
+    }
     let values: Result<Vec<Value>, BatchError> = inputs
         .iter()
         .map(|t| match t.batch_dim {
@@ -4359,6 +4369,58 @@ fn passthrough_work_estimate(primitive: Primitive, batched: &Value, batch_size: 
         .saturating_mul(mult)
 }
 
+/// Infer empty matrix results without evaluating a synthetic matrix or RHS.
+/// Captured operands retain their full shape; each mapped operand loses only
+/// its own batch axis before the ordinary primitive inference runs.
+fn infer_empty_matrix_batch(
+    primitive: Primitive,
+    inputs: &[BatchTracer],
+    params: &BTreeMap<String, String>,
+) -> Result<Option<Vec<BatchTracer>>, BatchError> {
+    if !matches!(
+        primitive,
+        Primitive::Cholesky
+            | Primitive::Qr
+            | Primitive::Svd
+            | Primitive::Lu
+            | Primitive::Eigh
+            | Primitive::Eig
+            | Primitive::TriangularSolve
+            | Primitive::Solve
+            | Primitive::Det
+            | Primitive::Slogdet
+    ) {
+        return Ok(None);
+    }
+    let avals = inputs
+        .iter()
+        .map(|input| {
+            let mut aval = fj_trace::ShapedArray::from_value(&input.value);
+            if let Some(axis) = input.batch_dim {
+                let size = get_batch_size(&input.value, axis)?;
+                if size != 0 {
+                    return Err(BatchError::EvalError(format!(
+                        "empty matrix batch requires every mapped axis to have length 0, got {size}"
+                    )));
+                }
+                aval.shape.dims.remove(axis);
+            }
+            Ok(aval)
+        })
+        .collect::<Result<Vec<_>, BatchError>>()?;
+    fj_trace::infer_output_avals(primitive, &avals, params)
+        .map_err(|error| BatchError::EvalError(error.to_string()))?
+        .into_iter()
+        .map(|mut aval| {
+            aval.shape.dims.insert(0, 0);
+            TensorValue::new(aval.dtype, aval.shape, vec![])
+                .map(|tensor| BatchTracer::batched(Value::Tensor(tensor), 0))
+                .map_err(|error| BatchError::TensorError(error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 fn batch_passthrough_leading(
     primitive: Primitive,
     inputs: &[BatchTracer],
@@ -4377,6 +4439,15 @@ fn batch_passthrough_leading(
 
     // Find batch size from any batched input
     let batch_size = get_batch_size(&batched.value, batch_dim)?;
+    if batch_size == 0
+        && let Some(outputs) = infer_empty_matrix_batch(primitive, inputs, params)?
+    {
+        // The single-value primitive API returns the first factor for matrix
+        // decompositions; the multioutput API below retains every factor.
+        return outputs.into_iter().next().ok_or_else(|| {
+            BatchError::EvalError("matrix inference returned no outputs".to_owned())
+        });
+    }
 
     // Move non-leading batched inputs to the front. Inputs already batched on
     // axis 0 can be borrowed directly; cloning them here would copy the full
@@ -4506,6 +4577,11 @@ fn batch_passthrough_leading_multi(
     };
 
     let batch_size = get_batch_size(&batched.value, batch_dim)?;
+    if batch_size == 0
+        && let Some(outputs) = infer_empty_matrix_batch(primitive, inputs, params)?
+    {
+        return Ok(outputs);
+    }
 
     let values: Result<Vec<Value>, BatchError> = inputs
         .iter()
@@ -4515,29 +4591,6 @@ fn batch_passthrough_leading_multi(
         })
         .collect();
     let values = values?;
-    if batch_size == 0 && matches!(primitive, Primitive::Qr | Primitive::Svd) {
-        // No lane can supply the factor shapes. Infer them from the unbatched
-        // operand, including the real singular-value dtype for complex SVD.
-        let avals: Vec<_> = values
-            .iter()
-            .map(|value| {
-                let mut aval = fj_trace::ShapedArray::from_value(value);
-                aval.shape.dims.remove(0);
-                aval
-            })
-            .collect();
-        return fj_trace::infer_output_avals(primitive, &avals, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?
-            .into_iter()
-            .map(|mut aval| {
-                aval.shape.dims.insert(0, 0);
-                TensorValue::new(aval.dtype, aval.shape, vec![])
-                    .map(|t| BatchTracer::batched(Value::Tensor(t), 0))
-                    .map_err(|e| BatchError::TensorError(e.to_string()))
-            })
-            .collect();
-    }
-
     let slice_eval = |i: usize| -> Result<Vec<Value>, BatchError> {
         let slices: Result<Vec<Value>, BatchError> = values
             .iter()
@@ -11485,6 +11538,8 @@ mod tests {
         let elements = data
             .iter()
             .map(|&(re, im)| match dtype {
+                DType::BF16 => Literal::from_bf16_f32(re as f32),
+                DType::F16 => Literal::from_f16_f32(re as f32),
                 DType::F32 => Literal::from_f32(re as f32),
                 DType::F64 => Literal::from_f64(re),
                 DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
@@ -15152,6 +15207,169 @@ mod tests {
     }
 
     #[test]
+    fn empty_eager_matrix_batches_preserve_all_output_shapes_dtypes_and_arity() {
+        for (dtype, real_dtype) in [
+            (DType::F32, DType::F32),
+            (DType::F64, DType::F64),
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+        ] {
+            for primitive in [
+                Primitive::Cholesky,
+                Primitive::Qr,
+                Primitive::Svd,
+                Primitive::Lu,
+                Primitive::Eigh,
+                Primitive::Eig,
+                Primitive::TriangularSolve,
+                Primitive::Solve,
+                Primitive::Det,
+                Primitive::Slogdet,
+            ] {
+                for axis in 0..3 {
+                    let mut shape = vec![2, 2];
+                    shape.insert(axis, 0);
+                    let mut inputs = vec![BatchTracer::batched(
+                        symbolic_numeric_tensor(dtype, &shape, &[]),
+                        axis,
+                    )];
+                    if matches!(primitive, Primitive::TriangularSolve | Primitive::Solve) {
+                        inputs.push(BatchTracer::unbatched(symbolic_numeric_tensor(
+                            dtype,
+                            &[2, 1],
+                            &[(f64::NAN, f64::NAN); 2],
+                        )));
+                    }
+                    let expected = match primitive {
+                        Primitive::Cholesky => vec![(dtype, vec![0, 2, 2])],
+                        Primitive::Qr => vec![(dtype, vec![0, 2, 2]), (dtype, vec![0, 2, 2])],
+                        Primitive::Svd => vec![
+                            (dtype, vec![0, 2, 2]),
+                            (real_dtype, vec![0, 2]),
+                            (dtype, vec![0, 2, 2]),
+                        ],
+                        Primitive::Lu => vec![
+                            (dtype, vec![0, 2, 2]),
+                            (DType::I32, vec![0, 2]),
+                            (DType::I32, vec![0, 2]),
+                        ],
+                        Primitive::Eigh => vec![(real_dtype, vec![0, 2]), (dtype, vec![0, 2, 2])],
+                        Primitive::Eig => vec![
+                            (DType::Complex128, vec![0, 2]),
+                            (DType::Complex128, vec![0, 2, 2]),
+                        ],
+                        Primitive::TriangularSolve | Primitive::Solve => {
+                            vec![(dtype, vec![0, 2, 1])]
+                        }
+                        Primitive::Det => vec![(dtype, vec![0])],
+                        Primitive::Slogdet => vec![(dtype, vec![0]), (real_dtype, vec![0])],
+                        _ => unreachable!(),
+                    };
+                    let outputs =
+                        apply_batch_rule_multi(primitive, &inputs, &BTreeMap::new()).unwrap();
+                    assert_eq!(outputs.len(), expected.len(), "{primitive:?}, {dtype:?}");
+                    for (output, (expected_dtype, expected_shape)) in outputs.iter().zip(expected) {
+                        assert_eq!(output.batch_dim, Some(0));
+                        let tensor = output.value.as_tensor().unwrap();
+                        assert_eq!(tensor.dtype, expected_dtype, "{primitive:?}, {dtype:?}");
+                        assert_eq!(
+                            tensor.shape.dims, expected_shape,
+                            "{primitive:?}, axis {axis}"
+                        );
+                        assert!(tensor.elements.is_empty());
+                    }
+                }
+            }
+        }
+        let outputs = apply_batch_rule_multi(
+            Primitive::Lu,
+            &[BatchTracer::batched(
+                symbolic_numeric_tensor(DType::Complex128, &[3, 0, 2], &[]),
+                1,
+            )],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for (output, shape) in outputs.iter().zip([vec![0, 3, 2], vec![0, 2], vec![0, 3]]) {
+            assert_eq!(output.value.as_tensor().unwrap().shape.dims, shape);
+        }
+    }
+
+    #[test]
+    fn empty_eager_solve_batches_preserve_rhs_shapes_and_validate_logical_operands() {
+        let cases = [
+            (
+                vec![
+                    BatchTracer::unbatched(symbolic_numeric_tensor(
+                        DType::Complex64,
+                        &[2, 2],
+                        &[(f64::NAN, f64::NAN); 4],
+                    )),
+                    BatchTracer::batched(make_f64_tensor(&[2, 0, 3], &[]), 1),
+                ],
+                DType::Complex128,
+                vec![0, 2, 3],
+            ),
+            (
+                vec![
+                    BatchTracer::batched(make_f32_tensor(&[2, 2, 0], &[]), 2),
+                    BatchTracer::unbatched(make_complex128_tensor(
+                        &[2],
+                        &[(f64::NAN, f64::NAN); 2],
+                    )),
+                ],
+                DType::Complex128,
+                vec![0, 2],
+            ),
+            (
+                vec![
+                    BatchTracer::unbatched(make_f64_matrix(1, 1, &[f64::NAN])),
+                    BatchTracer::batched(symbolic_numeric_tensor(DType::Complex64, &[0], &[]), 0),
+                ],
+                DType::Complex128,
+                vec![0, 1],
+            ),
+            (
+                vec![
+                    BatchTracer::batched(make_f32_tensor(&[0, 1, 1], &[]), 0),
+                    BatchTracer::unbatched(Value::Scalar(Literal::from_f32(f32::NAN))),
+                ],
+                DType::F32,
+                vec![0, 1],
+            ),
+        ];
+        for (inputs, dtype, dims) in cases {
+            let output = apply_batch_rule(Primitive::Solve, &inputs, &BTreeMap::new()).unwrap();
+            assert_eq!(output.batch_dim, Some(0));
+            assert_eq!(
+                output.value,
+                Value::Tensor(TensorValue::new(dtype, Shape { dims }, vec![]).unwrap())
+            );
+        }
+
+        for inputs in [
+            vec![
+                BatchTracer::batched(make_f64_tensor(&[0, 2, 3], &[]), 0),
+                BatchTracer::unbatched(make_f64_vector(&[1.0, 2.0])),
+            ],
+            vec![
+                BatchTracer::batched(make_f64_tensor(&[0, 2, 2], &[]), 0),
+                BatchTracer::unbatched(make_f64_vector(&[1.0, 2.0, 3.0])),
+            ],
+            vec![
+                BatchTracer::batched(make_f64_tensor(&[0, 2, 2], &[]), 0),
+                BatchTracer::batched(make_f64_matrix(2, 2, &[1.0; 4]), 0),
+            ],
+            vec![
+                BatchTracer::batched(make_f64_tensor(&[0, 2, 2], &[]), 0),
+                BatchTracer::batched(make_f64_vector(&[1.0, 2.0]), 3),
+            ],
+        ] {
+            assert!(apply_batch_rule(Primitive::Solve, &inputs, &BTreeMap::new()).is_err());
+        }
+    }
+
+    #[test]
     fn batch_svd_parallel_results_match_serial_primitive() {
         let (batch, n) = (32, 24);
         let lanes: Vec<_> = (0..batch)
@@ -18240,6 +18458,157 @@ mod tests {
 
         let err = apply_batch_rule(Primitive::Cholesky, &[input], &BTreeMap::new()).unwrap_err();
         assert!(err.to_string().contains("expected rank-2 tensor"));
+    }
+
+    fn assert_typed_eager_matrix_lanes(
+        primitive: Primitive,
+        lanes: &[Vec<Value>; 2],
+        axes: &[Option<usize>],
+        params: &BTreeMap<String, String>,
+    ) {
+        let inputs: Vec<_> = axes
+            .iter()
+            .enumerate()
+            .map(|(index, axis)| match axis {
+                Some(axis) => {
+                    let stacked = Value::Tensor(
+                        TensorValue::stack_axis0(&[
+                            lanes[0][index].clone(),
+                            lanes[1][index].clone(),
+                        ])
+                        .unwrap(),
+                    );
+                    BatchTracer::batched(move_batch_dim_from_front(&stacked, *axis).unwrap(), *axis)
+                }
+                None => BatchTracer::unbatched(lanes[0][index].clone()),
+            })
+            .collect();
+        let expected: Vec<_> = (0..2)
+            .map(|lane| {
+                let args: Vec<_> = axes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, axis)| {
+                        lanes[if axis.is_some() { lane } else { 0 }][index].clone()
+                    })
+                    .collect();
+                eval_primitive(primitive, &args, params).unwrap()
+            })
+            .collect();
+        let result = apply_batch_rule(primitive, &inputs, params).unwrap();
+        assert_eq!(result.batch_dim, Some(0));
+        assert_eq!(
+            result.value,
+            Value::Tensor(TensorValue::stack_axis0(&expected).unwrap())
+        );
+
+        let empty_inputs: Vec<_> = axes
+            .iter()
+            .enumerate()
+            .map(|(index, axis)| match axis {
+                Some(axis) => {
+                    let mut aval = fj_trace::ShapedArray::from_value(&lanes[0][index]);
+                    aval.shape.dims.insert(*axis, 0);
+                    BatchTracer::batched(
+                        Value::Tensor(TensorValue::new(aval.dtype, aval.shape, vec![]).unwrap()),
+                        *axis,
+                    )
+                }
+                None => BatchTracer::unbatched(lanes[0][index].clone()),
+            })
+            .collect();
+        let result = apply_batch_rule(primitive, &empty_inputs, params).unwrap();
+        let mut aval = fj_trace::ShapedArray::from_value(&expected[0]);
+        aval.shape.dims.insert(0, 0);
+        assert_eq!(result.batch_dim, Some(0));
+        assert_eq!(
+            result.value,
+            Value::Tensor(TensorValue::new(aval.dtype, aval.shape, vec![]).unwrap())
+        );
+    }
+
+    #[test]
+    fn batch_cholesky_preserves_real_and_complex_dtypes_across_axes_and_empty_batches() {
+        for dtype in [
+            DType::BF16,
+            DType::F16,
+            DType::F32,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            let lanes = [
+                vec![symbolic_numeric_tensor(
+                    dtype,
+                    &[2, 2],
+                    &[(4.0, 0.0), (1.0, 0.5), (1.0, -0.5), (3.0, 0.0)],
+                )],
+                vec![symbolic_numeric_tensor(
+                    dtype,
+                    &[2, 2],
+                    &[(6.0, 0.0), (2.0, 0.25), (2.0, -0.25), (5.0, 0.0)],
+                )],
+            ];
+            for axis in 0..3 {
+                assert_typed_eager_matrix_lanes(
+                    Primitive::Cholesky,
+                    &lanes,
+                    &[Some(axis)],
+                    &BTreeMap::new(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_triangular_solve_preserves_mixed_dtypes_partial_mapping_and_parameters() {
+        for (lhs_dtype, rhs_dtype) in [
+            (DType::BF16, DType::BF16),
+            (DType::F16, DType::F16),
+            (DType::F32, DType::F32),
+            (DType::Complex64, DType::Complex64),
+            (DType::Complex128, DType::Complex128),
+            (DType::F32, DType::Complex128),
+            (DType::Complex64, DType::F64),
+            (DType::F64, DType::Complex64),
+        ] {
+            let lanes = [
+                vec![
+                    symbolic_numeric_tensor(
+                        lhs_dtype,
+                        &[2, 2],
+                        &[(2.0, 0.0), (0.5, 0.25), (1.0, -0.5), (3.0, 0.0)],
+                    ),
+                    symbolic_numeric_tensor(rhs_dtype, &[2, 1], &[(6.0, 1.0), (8.0, -2.0)]),
+                ],
+                vec![
+                    symbolic_numeric_tensor(
+                        lhs_dtype,
+                        &[2, 2],
+                        &[(4.0, 0.0), (2.0, -0.5), (1.0, 0.25), (5.0, 0.0)],
+                    ),
+                    symbolic_numeric_tensor(rhs_dtype, &[2, 1], &[(8.0, -1.0), (6.0, 2.0)]),
+                ],
+            ];
+            for lower in [false, true] {
+                for transpose in [false, true] {
+                    for unit in [false, true] {
+                        let params = BTreeMap::from([
+                            ("lower".to_owned(), lower.to_string()),
+                            ("transpose_a".to_owned(), transpose.to_string()),
+                            ("unit_diagonal".to_owned(), unit.to_string()),
+                        ]);
+                        for axes in [[Some(1), Some(2)], [None, Some(1)], [Some(2), None]] {
+                            assert_typed_eager_matrix_lanes(
+                                Primitive::TriangularSolve,
+                                &lanes,
+                                &axes,
+                                &params,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Deterministic symmetric positive-definite `n x n` matrix keyed by `seed`.
