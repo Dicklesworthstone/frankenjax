@@ -199,6 +199,35 @@ value, tangent = fj.jvp(
 assert value["energy"].item() == 9.0 and tangent["energy"].item() == 6.0
 ```
 
+`fj.vjp(fun, primals)` returns the output tree and a reusable pullback. Pass a
+cotangent tree matching the output to obtain a tuple of gradient trees, one
+per positional argument. `fj.linearize(fun, primals)` returns the same primal
+output tree and a reusable pushforward; pass it a tuple or list of tangent
+argument trees to compute another directional derivative at the saved primals:
+
+```python
+def energy(params):
+    return {"energy": (params["w"] * params["w"]).sum() + params["b"] ** 2}
+
+params = {"w": fj.Array.vector_f64([2.0, 3.0]), "b": 1.0}
+value, pullback = fj.vjp(energy, (params,))
+(gradient,) = pullback({"energy": 1.0})
+assert value["energy"].item() == 14.0
+assert gradient["w"].tolist() == [4.0, 6.0] and gradient["b"].item() == 2.0
+
+value, pushforward = fj.linearize(energy, (params,))
+direction = {"w": fj.Array.vector_f64([0.5, -1.0]), "b": 2.0}
+assert pushforward((direction,))["energy"].item() == 0.0
+assert fj.jit(pullback)({"energy": 2.0})[0]["w"].tolist() == [8.0, 12.0]
+```
+
+Both callbacks retain their primal state for repeated eager calls and compose
+with `jit`, `grad`, `jvp`, and `vmap`, including functions that capture outer
+tracers. They preserve nested dictionaries, tuples, lists, `None`, and empty
+containers. Numerical leaves must be floating-point or complex, and every
+cotangent or tangent must match its primal's shape, dtype, and tree structure.
+The `PyJaxpr` and program-name forms continue to use flat lists of values.
+
 `dynamic_slice`, `dynamic_update_slice`, `gather`, and `scatter` support
 mapped indices and shared operands, including nested `vmap`:
 

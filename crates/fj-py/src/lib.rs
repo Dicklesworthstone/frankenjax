@@ -47,6 +47,7 @@ struct PythonCallArgs {
     leaf_ranges: Vec<std::ops::Range<usize>>,
 }
 
+#[derive(Clone)]
 enum PythonTraceInput {
     Value(Value),
     Tracer(fj_trace::TracerRef),
@@ -363,6 +364,30 @@ struct PyCheckpoint {
 #[derive(Clone)]
 struct PyVjpPullback {
     tape: fj_ad::VjpTape,
+}
+
+/// A callable derivative retains its argument/output trees and primal operands.
+/// Captured outer tracers are explicit operands, never frozen example values.
+struct PythonCallableDerivative {
+    jaxpr: Jaxpr,
+    inputs: PythonTree,
+    output: PythonTree,
+    primals: Vec<PythonTraceInput>,
+    input_avals: Vec<fj_core::AbstractValue>,
+    output_avals: Vec<fj_trace::ShapedArray>,
+    explicit_inputs: usize,
+}
+
+#[pyclass(unsendable)]
+struct PyTreeVjpPullback {
+    derivative: PythonCallableDerivative,
+    tape: Option<fj_ad::VjpTape>,
+}
+
+#[pyclass(unsendable)]
+struct PyTreeLinearizedJvp {
+    derivative: PythonCallableDerivative,
+    tape: Option<fj_ad::LinearizedTape>,
 }
 
 #[pyclass]
@@ -2729,7 +2754,11 @@ impl PyValue {
         self.ensure_not_deleted()?;
         match &self.inner {
             Value::Scalar(literal) => literal_to_py_object(py, *literal),
-            Value::Tensor(tensor) => literals_to_py_list(py, &tensor.elements),
+            Value::Tensor(tensor) => shaped_literals_to_py_object(
+                py,
+                &tensor.shape.dims,
+                &mut tensor.elements.iter().copied(),
+            ),
         }
     }
 
@@ -2970,10 +2999,14 @@ impl PyValue {
         if let Some(copy) = copy {
             kwargs.set_item("copy", copy)?;
         }
-        Ok(py
+        let array = py
             .import("numpy")?
             .getattr("asarray")?
-            .call((value.bind(py),), Some(&kwargs))?
+            .call((value.bind(py),), Some(&kwargs))?;
+        // Nested lists cannot encode dimensions after an empty axis. Restore
+        // the stored shape explicitly, including rank-zero tensors.
+        Ok(array
+            .call_method1("reshape", (self.shape(py)?.bind(py),))?
             .unbind())
     }
 
@@ -3053,6 +3086,64 @@ impl PyVjpPullback {
 }
 
 #[pymethods]
+impl PyTreeVjpPullback {
+    /// Apply one cotangent tree with exactly the callable's output structure.
+    /// The result is a tuple containing one gradient tree per primal argument.
+    fn call(&self, py: Python<'_>, cotangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        check_callable_derivative_scope()?;
+        let directions = self.derivative.directions(
+            py,
+            cotangents,
+            &self.derivative.output,
+            &self.derivative.output_avals,
+            "vjp cotangent",
+        )?;
+        let outputs = if self.derivative.explicit_inputs == 0 {
+            Vec::new()
+        } else if fj_trace::is_tracing() {
+            let argnums = (0..self.derivative.explicit_inputs).collect::<Vec<_>>();
+            let program = fj_api::build_vjp_jaxpr_with_avals(
+                &self.derivative.jaxpr,
+                &argnums,
+                &self.derivative.input_avals,
+            )
+            .map_err(runtime_error)?;
+            self.derivative
+                .inline_derivative(py, &program, directions)?
+        } else {
+            let tape = self
+                .tape
+                .as_ref()
+                .ok_or_else(|| runtime_error("a pullback escaped its originating trace"))?;
+            let cotangents = directions
+                .into_iter()
+                .map(PythonTraceInput::into_value)
+                .collect::<PyResult<Vec<_>>>()?;
+            let outputs = tape.backward_multi(&cotangents).map_err(runtime_error)?;
+            check_debug_nans_infs(&outputs)?;
+            python_value_leaves(py, py_values_from_rust(outputs))?
+        };
+        self.derivative.inputs.rebuild(py, &mut outputs.into_iter())
+    }
+
+    fn __call__(&self, py: Python<'_>, cotangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.call(py, cotangents)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.derivative.inputs.visit_keys(&visit)?;
+        self.derivative.output.visit_keys(&visit)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyTreeVjpPullback(num_primal_leaves={})",
+            self.derivative.explicit_inputs
+        )
+    }
+}
+
+#[pymethods]
 impl PyLinearizedJvp {
     fn call(&self, tangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_tangents = py_values_to_rust(tangents);
@@ -3073,6 +3164,84 @@ impl PyLinearizedJvp {
 
     fn __repr__(&self) -> String {
         format!("PyLinearizedJvp(num_primals={})", self.primals.len())
+    }
+}
+
+#[pymethods]
+impl PyTreeLinearizedJvp {
+    /// Apply a tuple or list of tangent argument trees at the saved primals.
+    fn call(&self, py: Python<'_>, tangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        check_callable_derivative_scope()?;
+        // Normalize only the positional-argument container. Container types
+        // within each argument remain part of its exact tree structure.
+        let tangents = if let Ok(list) = tangents.downcast::<PyList>() {
+            PyTuple::new(py, list.iter())?.into_any()
+        } else {
+            tangents.clone()
+        };
+        let avals = self.derivative.input_avals[..self.derivative.explicit_inputs]
+            .iter()
+            .map(|aval| fj_trace::ShapedArray {
+                dtype: aval.dtype,
+                shape: aval.shape.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut directions = self.derivative.directions(
+            py,
+            &tangents,
+            &self.derivative.inputs,
+            &avals,
+            "linearize tangent",
+        )?;
+        let outputs = if fj_trace::is_tracing() {
+            let mut program = fj_api::build_jvp_jaxpr_with_avals(
+                &self.derivative.jaxpr,
+                &self.derivative.input_avals,
+            )
+            .map_err(runtime_error)?;
+            let count = self.derivative.output.num_leaves();
+            program.outvars = program.outvars[count..].to_vec();
+            // Captures are fixed for this linear map. Their values stay in the
+            // graph, so an enclosing gradient still differentiates through them.
+            for aval in &self.derivative.input_avals[self.derivative.explicit_inputs..] {
+                let zero = fj_trace::TracerRef::literal(zero_literal_for_dtype(aval.dtype))
+                    .map_err(trace_error_to_py_err)?;
+                directions.push(PythonTraceInput::Tracer(
+                    zero.broadcast_in_dim(&aval.shape.dims, &[])
+                        .map_err(trace_error_to_py_err)?,
+                ));
+            }
+            self.derivative
+                .inline_derivative(py, &program, directions)?
+        } else {
+            let tape = self.tape.as_ref().ok_or_else(|| {
+                runtime_error("a linearized function escaped its originating trace")
+            })?;
+            let tangents = directions
+                .into_iter()
+                .map(PythonTraceInput::into_value)
+                .collect::<PyResult<Vec<_>>>()?;
+            let outputs = tape.pushforward(&tangents).map_err(runtime_error)?;
+            check_debug_nans_infs(&outputs)?;
+            python_value_leaves(py, py_values_from_rust(outputs))?
+        };
+        self.derivative.output.rebuild(py, &mut outputs.into_iter())
+    }
+
+    fn __call__(&self, py: Python<'_>, tangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.call(py, tangents)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.derivative.inputs.visit_keys(&visit)?;
+        self.derivative.output.visit_keys(&visit)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyTreeLinearizedJvp(num_primal_leaves={})",
+            self.derivative.explicit_inputs
+        )
     }
 }
 
@@ -4861,15 +5030,24 @@ fn complex_to_py_object(py: Python<'_>, re: f64, im: f64) -> PyResult<Py<PyAny>>
     Ok(builtins.getattr("complex")?.call1((re, im))?.unbind())
 }
 
-fn literals_to_py_list(py: Python<'_>, literals: &[Literal]) -> PyResult<Py<PyAny>> {
-    let values = literals
-        .iter()
-        .copied()
-        .map(|literal| literal_to_py_object(py, literal))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(PyList::new(py, values.iter().map(|value| value.bind(py)))?
-        .into_any()
-        .unbind())
+fn shaped_literals_to_py_object(
+    py: Python<'_>,
+    shape: &[u32],
+    literals: &mut impl Iterator<Item = Literal>,
+) -> PyResult<Py<PyAny>> {
+    let Some((&size, remaining)) = shape.split_first() else {
+        let literal = literals
+            .next()
+            .ok_or_else(|| value_error("array shape exceeds its stored elements"))?;
+        return literal_to_py_object(py, literal);
+    };
+    // Walk the shape rather than chunking by element count: [2, 0, 3]
+    // contains two distinct empty lists even though it has no scalar leaves.
+    let values = PyList::empty(py);
+    for _ in 0..size {
+        values.append(shaped_literals_to_py_object(py, remaining, literals)?)?;
+    }
+    Ok(values.into_any().unbind())
 }
 
 fn shape_to_py_tuple(py: Python<'_>, shape: &[u32]) -> PyResult<Py<PyAny>> {
@@ -6145,14 +6323,195 @@ fn vjp(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyVjpPull
     vjp_outputs_and_pullback(&jaxpr.inner, args)
 }
 
+fn check_callable_derivative_scope() -> PyResult<()> {
+    if fj_trace::is_tracing() {
+        if active_scope_bool("no_tracing", false) {
+            return Err(runtime_error(
+                "tracing is disabled by active no_tracing(True) scope",
+            ));
+        }
+    } else if active_scope_bool("no_execution", false) {
+        return Err(runtime_error(
+            "execution is disabled by active no_execution(True) scope",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_callable_derivative_dtype(dtype: DType, operation: &str, leaf: &str) -> PyResult<()> {
+    if matches!(
+        dtype,
+        DType::BF16 | DType::F16 | DType::F32 | DType::F64 | DType::Complex64 | DType::Complex128
+    ) {
+        Ok(())
+    } else {
+        Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "callable {operation} requires floating-point or complex {leaf} leaves; got {dtype:?}, whose float0 tangent space is not supported",
+        )))
+    }
+}
+
+impl PythonCallableDerivative {
+    fn capture(
+        py: Python<'_>,
+        target: &Bound<'_, PyAny>,
+        args: &Bound<'_, PyAny>,
+        operation: &str,
+    ) -> PyResult<Self> {
+        check_callable_derivative_scope()?;
+        if active_scope_bool("no_tracing", false) {
+            return Err(runtime_error(
+                "tracing is disabled by active no_tracing(True) scope",
+            ));
+        }
+        let mut primals = Vec::new();
+        let inputs = flatten_python_tree(args, &mut Vec::new(), &mut |leaf| {
+            primals.push(PythonTraceInput::from_python(leaf)?);
+            Ok(())
+        })?;
+        let (PythonTree::List(trees) | PythonTree::Tuple(trees)) = inputs else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{operation} primals must be a tuple or list of positional arguments",
+            )));
+        };
+        let explicit_inputs = primals.len();
+        let mut avals = primals
+            .iter()
+            .map(PythonTraceInput::aval)
+            .collect::<Vec<_>>();
+        for aval in &avals {
+            validate_callable_derivative_dtype(aval.dtype, operation, "input")?;
+        }
+        let (jaxpr, output, captures) = trace_python_callable(py, target, &trees, avals.clone())?;
+        avals.extend(captures.iter().map(|tracer| tracer.aval().clone()));
+        primals.extend(captures.into_iter().map(PythonTraceInput::Tracer));
+        let var_avals =
+            fj_trace::infer_jaxpr_var_avals(&jaxpr, &avals).map_err(trace_error_to_py_err)?;
+        let output_avals = jaxpr
+            .outvars
+            .iter()
+            .map(|var| {
+                let aval = var_avals
+                    .get(var)
+                    .ok_or_else(|| value_error("missing derivative output shape"))?;
+                validate_callable_derivative_dtype(aval.dtype, operation, "output")?;
+                Ok(aval.clone())
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let input_avals = avals
+            .into_iter()
+            .map(|aval| fj_core::AbstractValue {
+                dtype: aval.dtype,
+                shape: aval.shape,
+            })
+            .collect();
+        Ok(Self {
+            jaxpr,
+            inputs: PythonTree::Tuple(trees),
+            output,
+            primals,
+            input_avals,
+            output_avals,
+            explicit_inputs,
+        })
+    }
+
+    fn directions(
+        &self,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyAny>,
+        expected_tree: &PythonTree,
+        expected_avals: &[fj_trace::ShapedArray],
+        operation: &str,
+    ) -> PyResult<Vec<PythonTraceInput>> {
+        let mut directions = Vec::new();
+        let tree = flatten_python_tree(arguments, &mut Vec::new(), &mut |leaf| {
+            directions.push(PythonTraceInput::from_python(leaf)?);
+            Ok(())
+        })?;
+        if !tree.same_structure(expected_tree, py)? {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{operation} tree structure must match its primal tree",
+            )));
+        }
+        for (index, (direction, expected)) in directions.iter().zip(expected_avals).enumerate() {
+            let actual = direction.aval();
+            if &actual != expected {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{operation} leaf {index} must have primal shape {:?} and dtype {:?}, got shape {:?} and dtype {:?}",
+                    expected.shape.dims, expected.dtype, actual.shape.dims, actual.dtype,
+                )));
+            }
+        }
+        Ok(directions)
+    }
+
+    fn primal_values(&self) -> PyResult<Vec<Value>> {
+        self.primals
+            .iter()
+            .cloned()
+            .map(PythonTraceInput::into_value)
+            .collect()
+    }
+
+    fn inline_derivative(
+        &self,
+        py: Python<'_>,
+        program: &Jaxpr,
+        directions: Vec<PythonTraceInput>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let operands = self
+            .primals
+            .iter()
+            .cloned()
+            .chain(directions)
+            .map(PythonTraceInput::into_tracer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        fj_trace::inline_jaxpr(program, &operands)
+            .map_err(trace_error_to_py_err)?
+            .into_iter()
+            .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+            .collect()
+    }
+}
+
+/// Linearize a callable's reverse pass with parameter and output PyTrees.
+/// The callable form preserves its output tree and returns a pullback accepting
+/// that exact tree; the PyJaxpr/ProgramSpec form retains its flat value lists.
 #[pyfunction(name = "vjp")]
 fn py_vjp(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
-    args: Vec<PyValue>,
-) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    vjp(&PyJaxpr::from_jaxpr(jaxpr), args)
+    args: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !target.is_callable() {
+        let args = args.extract::<Vec<PyValue>>()?;
+        let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
+        return Ok(vjp(&PyJaxpr::from_jaxpr(jaxpr), args)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
+    }
+    let derivative = PythonCallableDerivative::capture(py, target, args, "vjp")?;
+    let (outputs, tape) = if fj_trace::is_tracing() {
+        (
+            derivative.inline_derivative(py, &derivative.jaxpr, Vec::new())?,
+            None,
+        )
+    } else {
+        let (outputs, tape) =
+            fj_ad::record_vjp_tape(&derivative.jaxpr, &derivative.primal_values()?)
+                .map_err(runtime_error)?;
+        check_debug_nans_infs(&outputs)?;
+        (
+            python_value_leaves(py, py_values_from_rust(outputs))?,
+            Some(tape),
+        )
+    };
+    let outputs = derivative.output.rebuild(py, &mut outputs.into_iter())?;
+    let pullback = PyTreeVjpPullback { derivative, tape };
+    Ok((outputs, pullback).into_pyobject(py)?.into_any().unbind())
 }
 
 fn linear_transpose(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyVjpPullback> {
@@ -6186,14 +6545,45 @@ fn linearize(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyL
     ))
 }
 
+/// Evaluate a callable once and retain its primal state for repeated JVPs.
+/// The pushforward accepts a tuple/list of tangent argument trees and returns
+/// the callable's output tree. It can also participate in enclosing transforms.
 #[pyfunction(name = "linearize")]
 fn py_linearize(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
-    args: Vec<PyValue>,
-) -> PyResult<(Vec<PyValue>, PyLinearizedJvp)> {
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    linearize(&PyJaxpr::from_jaxpr(jaxpr), args)
+    args: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !target.is_callable() {
+        let args = args.extract::<Vec<PyValue>>()?;
+        let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
+        return Ok(linearize(&PyJaxpr::from_jaxpr(jaxpr), args)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
+    }
+    let derivative = PythonCallableDerivative::capture(py, target, args, "linearize")?;
+    let (outputs, tape) = if fj_trace::is_tracing() {
+        (
+            derivative.inline_derivative(py, &derivative.jaxpr, Vec::new())?,
+            None,
+        )
+    } else {
+        let (outputs, tape) =
+            fj_ad::linearize_jaxpr(&derivative.jaxpr, &derivative.primal_values()?)
+                .map_err(runtime_error)?;
+        check_debug_nans_infs(&outputs)?;
+        (
+            python_value_leaves(py, py_values_from_rust(outputs))?,
+            Some(tape),
+        )
+    };
+    let outputs = derivative.output.rebuild(py, &mut outputs.into_iter())?;
+    let pushforward = PyTreeLinearizedJvp { derivative, tape };
+    Ok((outputs, pushforward)
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
 #[pyfunction]
@@ -9374,6 +9764,8 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCheckpoint>()?;
     m.add_class::<PyStagedProgram>()?;
     m.add_class::<PyVjpPullback>()?;
+    m.add_class::<PyTreeVjpPullback>()?;
+    m.add_class::<PyTreeLinearizedJvp>()?;
     m.add_class::<PyLinearizedJvp>()?;
     m.add_class::<PyForwardPass>()?;
     m.add_class::<PyBackwardPass>()?;
@@ -10486,6 +10878,112 @@ assert fj.jit(lambda x: fj.jvp(lambda y: y*y, (x,), (1.0,))[1])(3.0).item() == 6
     }
 
     #[test]
+    fn python_array_tolist_preserves_shapes_and_scalar_types() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            for (name, dtype, elements) in [
+                (
+                    "unsigned",
+                    DType::U64,
+                    vec![Literal::U64(u64::MAX), Literal::U64((1_u64 << 63) + 1)],
+                ),
+                (
+                    "complex64",
+                    DType::Complex64,
+                    vec![
+                        Literal::from_complex64(1.25, -2.5),
+                        Literal::from_complex64(-3.0, 4.5),
+                    ],
+                ),
+                (
+                    "complex128",
+                    DType::Complex128,
+                    vec![
+                        Literal::from_complex128(1.25, -2.5),
+                        Literal::from_complex128(-3.0, 4.5),
+                    ],
+                ),
+            ] {
+                let array = PyValue::from_value(Value::Tensor(
+                    TensorValue::new(dtype, Shape { dims: vec![2, 1] }, elements).unwrap(),
+                ));
+                globals.set_item(name, Py::new(py, array).unwrap()).unwrap();
+            }
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+
+matrix = fj.Array.vector_i64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+assert matrix.tolist() == [[1, 2, 3], [4, 5, 6]]
+assert matrix.T.tolist() == [[1, 4], [2, 5], [3, 6]]
+cube = matrix.reshape(2, 1, 3)
+assert cube.tolist() == [[[1, 2, 3]], [[4, 5, 6]]]
+copied = matrix.tolist()
+copied[0][0] = 99
+assert matrix.tolist() == [[1, 2, 3], [4, 5, 6]]
+
+scalar = fj.Array.vector_i64([(1 << 53) + 1]).reshape(())
+assert type(scalar.tolist()) is int and scalar.tolist() == (1 << 53) + 1
+assert fj.Array.scalar_i64(-(1 << 63)).tolist() == -(1 << 63)
+signed = fj.Array.vector_i64([-(1 << 63), (1 << 63) - 1]).reshape(1, 2)
+assert signed.tolist() == [[-(1 << 63), (1 << 63) - 1]]
+assert unsigned.tolist() == [[(1 << 64) - 1], [(1 << 63) + 1]]
+assert all(type(row[0]) is int for row in unsigned.tolist())
+for array in [complex64, complex128]:
+    assert array.tolist() == [[complex(1.25, -2.5)], [complex(-3.0, 4.5)]]
+    assert all(type(row[0]) is complex for row in array.tolist())
+bits = fj.Array.vector_i64([1, 0]).astype("bool").reshape(2, 1)
+assert bits.tolist() == [[True], [False]]
+assert all(type(row[0]) is bool for row in bits.tolist())
+for dtype in ["float32", "float64"]:
+    array = fj.Array.vector_f64([1.25, -2.5]).astype(dtype).reshape(1, 2)
+    assert array.tolist() == [[1.25, -2.5]]
+    assert all(type(value) is float for value in array.tolist()[0])
+    scalar_float = fj.Array.vector_f64([1.25]).astype(dtype).reshape(())
+    assert type(scalar_float.tolist()) is float and scalar_float.tolist() == 1.25
+nonfinite = fj.Array.vector_f64([float("nan"), float("inf"), -float("inf"), -0.0]).reshape(2, 2).tolist()
+assert math.isnan(nonfinite[0][0]) and nonfinite[0][1] == float("inf")
+assert nonfinite[1][0] == -float("inf") and math.copysign(1.0, nonfinite[1][1]) == -1.0
+
+arrays = [matrix, matrix.T, cube, scalar]
+for shape, expected in [
+    ((0,), []), ((0, 3), []), ((2, 0), [[], []]),
+    ((2, 0, 3), [[], []]), ((2, 3, 0), [[[], [], []], [[], [], []]]),
+]:
+    empty = fj.Array.vector_f64([]).reshape(shape)
+    converted = empty.tolist()
+    assert converted == expected, (shape, converted)
+    if shape == (2, 0, 3):
+        converted[0].append(1)
+        assert converted[1] == [] and empty.tolist() == expected
+    arrays.append(empty)
+try:
+    import numpy as np
+except ImportError:
+    pass
+else:
+    for array in arrays:
+        converted = np.asarray(array)
+        assert converted.shape == array.shape, (array.shape, converted.shape)
+        assert converted.tolist() == array.tolist()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("shape-preserving Array.tolist failed: {error}");
+            });
+        });
+    }
+
+    #[test]
     fn python_callable_mapped_indexing_composes_with_jit_and_grad() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
@@ -10500,16 +10998,20 @@ table = fj.Array.vector_f64([10.0, 20.0, 30.0, 40.0])
 indices = fj.Array.vector_i64([-1, 0, 2, 10])
 def lookup_loss(values):
     return fj.vmap(lambda i: values[i])(indices).sum()
-assert fj.jit(lookup_loss)(table).item() == 120.0
-assert fj.jit(fj.grad(lookup_loss))(table).tolist() == [1.0, 0.0, 1.0, 2.0]
+lookup_value = fj.jit(lookup_loss)(table).item()
+assert lookup_value == 120.0, ("mapped lookup value", lookup_value)
+lookup_gradient = fj.jit(fj.grad(lookup_loss))(table).tolist()
+assert lookup_gradient == [1.0, 0.0, 1.0, 2.0], ("mapped lookup gradient", lookup_gradient)
 
 rows = fj.Array.vector_f64([10.0, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0]).reshape(2, 4)
 positions = fj.Array.vector_i64([2, -1])
 read = lambda row, i: row[i]
-assert fj.jit(fj.vmap(read))(rows, positions).tolist() == [30.0, 4.0]
+mapped_values = fj.jit(fj.vmap(read))(rows, positions).tolist()
+assert mapped_values == [30.0, 4.0], ("mapped row values", mapped_values)
 gradients = fj.jit(fj.vmap(fj.grad(read)))(rows, positions)
-assert gradients.shape == (2, 4)
-assert gradients.tolist() == [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+assert gradients.shape == (2, 4), ("mapped row gradient shape", gradients.shape)
+gradient_values = gradients.tolist()
+assert gradient_values == [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]], ("mapped row gradients", gradient_values)
 "#
                 ),
                 Some(&globals),
@@ -10532,6 +11034,178 @@ assert gradients.tolist() == [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
         let grads = pullback.call(vec![PyValue::scalar_f64(1.0)]).unwrap();
         assert_eq!(grads.len(), 1);
         assert!((grads[0].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn python_callable_vjp_preserves_trees_and_reuses_pullbacks() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+calls = []
+def function(p, scale):
+    calls.append(1)
+    return {"energy": (p["w"] * p["w"]).sum() + p["b"] * p["b"],
+            "prediction": (p["w"] * scale + p["b"], None), "empty": []}
+params = {"w": fj.Array.vector_f64([2.0, 3.0]), "b": 1.0}
+y, pullback = fj.vjp(function, (params, 2.0))
+assert y["energy"].item() == 14.0
+assert y["prediction"][0].tolist() == [5.0, 7.0]
+assert y["prediction"][1] is None and y["empty"] == []
+cotangent = {"energy": 2.0,
+             "prediction": (fj.Array.vector_f64([3.0, 4.0]), None), "empty": []}
+for evaluate in (pullback, pullback.call, fj.jit(pullback)):
+    dp, dscale = evaluate(cotangent)
+    assert dp["w"].tolist() == [14.0, 20.0]
+    assert dp["b"].item() == 11.0 and dscale.item() == 18.0
+assert len(calls) == 1, "a reusable pullback must not re-enter the Python body"
+dp, dscale = pullback({"energy": 0.0,
+                      "prediction": (fj.Array.vector_f64([1.0, -1.0]), None), "empty": []})
+assert dp["w"].tolist() == [2.0, -2.0]
+assert dp["b"].item() == 0.0 and dscale.item() == -1.0
+
+empty = {"none": None, "items": []}
+for run in (lambda: fj.vjp(lambda p: {"value": 7.0}, (empty,))[1]({"value": 2.0}),
+            fj.jit(lambda: fj.vjp(lambda p: {"value": 7.0}, (empty,))[1]({"value": 2.0}))):
+    assert run() == (empty,)
+assert fj.vjp(lambda x: empty, (2.0,))[1](empty)[0].item() == 0.0
+
+f32 = fj.Array.vector_f64([2.0, 3.0]).astype("F32")
+y, pullback = fj.vjp(lambda x: x*x, (f32,))
+assert y.dtype == "F32" and pullback(f32)[0].dtype == "F32"
+assert fj.jit(pullback)(f32)[0].tolist() == [8.0, 18.0]
+y, pullback = fj.vjp(lambda z: abs(z), (3.0+4.0j,))
+assert y.item() == 5.0
+assert abs(pullback(2.0)[0].item() - (1.2-1.6j)) < 1e-12
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable VJP trees failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_vjp_composes_with_transforms_and_captured_tracers() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def captured(weight):
+    value, pullback = fj.vjp(lambda x: {"cube": weight*x*x*x}, (3.0,))
+    return pullback({"cube": 2.0})[0]
+assert fj.jit(captured)(4.0).item() == 216.0
+assert fj.jit(fj.grad(captured))(4.0).item() == 54.0
+
+def derivative(x):
+    return fj.vjp(lambda y: y*y*y, (x,))[1](2.0)[0]
+assert fj.jit(fj.grad(derivative))(3.0).item() == 36.0
+y, tangent = fj.jvp(derivative, (3.0,), (2.0,))
+assert y.item() == 54.0 and tangent.item() == 72.0
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0])
+assert fj.jit(fj.vmap(derivative))(batch).tolist() == [6.0, 24.0, 54.0]
+
+def nested(x):
+    _, outer = fj.vjp(lambda y: fj.vjp(lambda z: z*z*z, (y,))[1](1.0)[0], (x,))
+    return outer(2.0)[0]
+assert fj.jit(nested)(3.0).item() == 36.0
+
+def loop_loss(x):
+    return fj.lax.scan(lambda c, sample: (c + sample*sample, None), 0.0, x)[0]
+_, pullback = fj.vjp(loop_loss, (batch,))
+assert pullback(2.0)[0].tolist() == [4.0, 8.0, 12.0]
+assert fj.jit(lambda x: fj.vjp(loop_loss, (x,))[1](2.0)[0])(batch).tolist() == [4.0, 8.0, 12.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable VJP composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_vjp_validates_trees_shapes_dtypes_and_scopes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.Array.vector_f64([2.0, 3.0])
+_, pullback = fj.vjp(lambda x: {"square": (x*x, None)}, (x,))
+for cotangent in [x, {"wrong": (x, None)}, {"square": [x, None]},
+                  {"square": (fj.Array.vector_f64([1.0]), None)},
+                  {"square": (x.astype("F32"), None)}]:
+    for evaluate in (pullback, fj.jit(pullback)):
+        try:
+            evaluate(cotangent)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("invalid pullback cotangent was accepted")
+for function, primals in [(lambda x: x*x, (2,)), (lambda x: 1, (2.0,)),
+                          (lambda x: x > 0.0, (2.0,)), (lambda x: x*x, 2.0)]:
+    try:
+        fj.vjp(function, primals)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("invalid VJP tangent space was accepted")
+def broken(x):
+    raise LookupError("original VJP error")
+try:
+    fj.vjp(broken, (2.0,))
+except LookupError as error:
+    assert str(error) == "original VJP error"
+else:
+    raise AssertionError("body error was swallowed")
+for scope in (fj.no_execution(True), fj.no_tracing(True)):
+    with scope:
+        try:
+            fj.vjp(lambda x: x*x, (2.0,))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("VJP ignored an active scope")
+with fj.no_execution(True):
+    try:
+        pullback({"square": (x, None)})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("pullback ignored no_execution")
+assert fj.jit(lambda x: fj.vjp(lambda y: y*y, (x,))[1](1.0)[0])(3.0).item() == 6.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable VJP validation failed: {error}");
+            });
+        });
     }
 
     #[test]
@@ -10558,6 +11232,218 @@ assert gradients.tolist() == [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
         let scaled_tangents = linearized.call(vec![PyValue::scalar_f64(2.0)]).unwrap();
         assert_eq!(scaled_tangents.len(), 1);
         assert!((scaled_tangents[0].as_f64().unwrap() - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn python_callable_linearize_preserves_trees_and_reuses_primal_state() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+calls = []
+def objective(p):
+    calls.append(1)
+    return {"loss": (p["w"]*p["w"]).sum() + p["b"]*p["b"],
+            "pair": (p["w"]*p["b"], None), "empty": []}
+p = {"w": fj.Array.vector_f64([2.0, 3.0]), "b": 1.0}
+v = {"w": fj.Array.vector_f64([0.5, -1.0]), "b": 2.0}
+y, pushforward = fj.linearize(objective, (p,))
+assert y["loss"].item() == 14.0
+assert y["pair"][0].tolist() == [2.0, 3.0]
+assert y["pair"][1] is None and y["empty"] == []
+for evaluate in (pushforward, pushforward.call, fj.jit(pushforward)):
+    dy = evaluate((v,))
+    assert dy["loss"].item() == 0.0
+    assert dy["pair"][0].tolist() == [4.5, 5.0]
+    assert dy["pair"][1] is None and dy["empty"] == []
+assert len(calls) == 1, "pushforwards must not re-enter the Python body"
+dy = pushforward([{"w": fj.Array.vector_f64([1.0, 0.0]), "b": 0.0}])
+assert dy["loss"].item() == 4.0 and dy["pair"][0].tolist() == [1.0, 0.0]
+
+f32 = fj.Array.vector_f64([2.0, 3.0]).astype("F32")
+y, pushforward = fj.linearize(lambda x: x*x, (f32,))
+assert y.dtype == "F32"
+for evaluate in (pushforward, fj.jit(pushforward)):
+    dy = evaluate((f32,))
+    assert dy.dtype == "F32" and dy.tolist() == [8.0, 18.0]
+y, pushforward = fj.linearize(lambda z: abs(z), (3.0+4.0j,))
+assert y.item() == 5.0 and abs(pushforward((1.0+0.0j,)).item()-0.6) < 1e-12
+
+empty = {"none": None, "items": []}
+y, pushforward = fj.linearize(lambda p: {"value": 7.0, "empty": p}, (empty,))
+assert y["value"].item() == 7.0 and y["empty"] == empty
+assert pushforward((empty,))["value"].item() == 0.0
+assert fj.jit(pushforward)((empty,))["empty"] == empty
+assert fj.linearize(lambda x: empty, (2.0,))[1]((1.0,)) == empty
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable linearize trees failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_linearize_composes_with_transforms_and_captures() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def captured(weight):
+    _, pushforward = fj.linearize(lambda x: {"square": weight*x*x}, (3.0,))
+    return pushforward((2.0,))["square"]
+assert fj.jit(captured)(4.0).item() == 48.0
+assert fj.jit(fj.grad(captured))(4.0).item() == 12.0
+
+def derivative(x):
+    return fj.linearize(lambda y: y*y*y, (x,))[1]((2.0,))
+assert fj.jit(fj.grad(derivative))(3.0).item() == 36.0
+y, tangent = fj.jvp(derivative, (3.0,), (2.0,))
+assert y.item() == 54.0 and tangent.item() == 72.0
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0])
+assert fj.jit(fj.vmap(derivative))(batch).tolist() == [6.0, 24.0, 54.0]
+_, pushforward = fj.linearize(lambda x: x*x*x, (2.0,))
+assert fj.jit(fj.vmap(lambda v: pushforward((v,))))(batch).tolist() == [12.0, 24.0, 36.0]
+
+def mixed(x):
+    _, pushforward = fj.linearize(lambda y: fj.vjp(lambda z: z*z*z, (y,))[1](1.0)[0], (x,))
+    return pushforward((2.0,))
+assert fj.jit(mixed)(3.0).item() == 36.0
+
+def scan_loss(x):
+    return fj.lax.scan(lambda c, sample: (c + sample*sample, None), 0.0, x)[0]
+_, pushforward = fj.linearize(scan_loss, (batch,))
+assert pushforward((batch,)).item() == 28.0
+assert fj.jit(lambda x: fj.linearize(scan_loss, (x,))[1]((x,)))(batch).item() == 28.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable linearize composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_linearize_validates_tangent_contracts_and_scopes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.Array.vector_f64([2.0, 3.0])
+_, pushforward = fj.linearize(lambda p: p["x"][0]*p["x"][0], ({"x": (x, None)},))
+for direction in [x, (x,), ({"wrong": (x, None)},), ({"x": [x, None]},),
+                  ({"x": (fj.Array.vector_f64([1.0]), None)},),
+                  ({"x": (x.astype("F32"), None)},)]:
+    for evaluate in (pushforward, fj.jit(pushforward)):
+        try:
+            evaluate(direction)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("invalid linearized tangent was accepted")
+for function, primals in [(lambda x: x*x, (2,)), (lambda x: 1, (2.0,)),
+                          (lambda x: x > 0.0, (2.0,)), (lambda x: x*x, 2.0)]:
+    try:
+        fj.linearize(function, primals)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("invalid linearize tangent space was accepted")
+def broken(x):
+    raise LookupError("original linearize error")
+try:
+    fj.linearize(broken, (2.0,))
+except LookupError as error:
+    assert str(error) == "original linearize error"
+else:
+    raise AssertionError("body error was swallowed")
+for scope in (fj.no_execution(True), fj.no_tracing(True)):
+    with scope:
+        try:
+            fj.linearize(lambda x: x*x, (2.0,))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("linearize ignored an active scope")
+with fj.no_execution(True):
+    try:
+        pushforward(({"x": (x, None)},))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("pushforward ignored no_execution")
+assert fj.jit(lambda x: fj.linearize(lambda y: y*y, (x,))[1]((1.0,)))(3.0).item() == 6.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable linearize validation failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_derivatives_reject_escaped_tracers() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+for transform, direction in ((fj.vjp, 1.0), (fj.linearize, (1.0,))):
+    leaked = []
+    def save(x):
+        value, derivative = transform(lambda y: y*y, (x,))
+        leaked.append(derivative)
+        return value
+    assert fj.jit(save)(2.0).item() == 4.0
+    for evaluate in (leaked[0], fj.jit(leaked[0])):
+        try:
+            evaluate(direction)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("derivative reused an escaped primal tracer")
+assert fj.jit(lambda x: fj.vjp(lambda y: y*y, (x,))[1](1.0)[0])(3.0).item() == 6.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("escaped callable derivative validation failed: {error}");
+            });
+        });
     }
 
     #[test]
@@ -12239,8 +13125,8 @@ paired_batch = (batch, fj.Array.vector_f64([4.0, 5.0, 6.0, 7.0, 8.0, 9.0]).resha
 assert fj.jit(fj.vmap(paired_loss))(paired_batch).tolist() == [32.0, 74.0]
 left, right = fj.jit(fj.vmap(fj.grad(paired_loss)))(paired_batch)
 assert left.shape == (2, 3) and right.shape == (2, 3)
-assert left.tolist() == [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
-assert right.tolist() == [1.0, 2.0, 3.0, 2.0, 3.0, 4.0]
+assert left.tolist() == [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+assert right.tolist() == [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]]
 "#
                 ),
                 Some(&globals),

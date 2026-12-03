@@ -645,26 +645,26 @@ def test_make_jaxpr_generic():
     reshape = fj.make_jaxpr("lax_reshape_6_to_2x3")
     matrix = fj.jit(reshape, [fj.PyValue.vector_i64([1, 2, 3, 4, 5, 6])])[0]
     assert matrix.shape == (2, 3)
-    assert matrix.real.tolist() == [1, 2, 3, 4, 5, 6]
-    assert matrix.imag.tolist() == [0, 0, 0, 0, 0, 0]
+    assert matrix.real.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert matrix.imag.tolist() == [[0, 0, 0], [0, 0, 0]]
     matrix_t = matrix.T
     assert matrix_t.shape == (3, 2)
-    assert matrix_t.tolist() == [1, 4, 2, 5, 3, 6]
+    assert matrix_t.tolist() == [[1, 4], [2, 5], [3, 6]]
     matrix_call_t = matrix.transpose()
     assert matrix_call_t.shape == (3, 2)
-    assert matrix_call_t.tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.transpose(1, 0).tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.transpose((1, 0)).tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.transpose([1, 0]).tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.transpose(-1, -2).tolist() == [1, 4, 2, 5, 3, 6]
+    assert matrix_call_t.tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.transpose(1, 0).tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.transpose((1, 0)).tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.transpose([1, 0]).tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.transpose(-1, -2).tolist() == [[1, 4], [2, 5], [3, 6]]
     assert matrix.swapaxes(0, 1).shape == (3, 2)
-    assert matrix.swapaxes(0, 1).tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.swapaxes(-1, -2).tolist() == [1, 4, 2, 5, 3, 6]
-    assert matrix.swapaxes(0, 0).tolist() == [1, 2, 3, 4, 5, 6]
+    assert matrix.swapaxes(0, 1).tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.swapaxes(-1, -2).tolist() == [[1, 4], [2, 5], [3, 6]]
+    assert matrix.swapaxes(0, 0).tolist() == [[1, 2, 3], [4, 5, 6]]
     assert matrix.reshape(6).shape == (6,)
     assert matrix.reshape(6).tolist() == [1, 2, 3, 4, 5, 6]
     assert matrix.reshape((3, 2), order="F").shape == (3, 2)
-    assert matrix.reshape((3, 2), order="F").tolist() == [1, 5, 4, 3, 2, 6]
+    assert matrix.reshape((3, 2), order="F").tolist() == [[1, 5], [4, 3], [2, 6]]
     assert matrix.flatten().tolist() == [1, 2, 3, 4, 5, 6]
     assert matrix.flatten(order="F").tolist() == [1, 4, 2, 5, 3, 6]
     assert matrix.ravel(order="F").tolist() == [1, 4, 2, 5, 3, 6]
@@ -712,7 +712,7 @@ def test_make_jaxpr_generic():
         raise AssertionError("Array.swapaxes should reject out-of-bounds axes")
     matrix_mt = matrix.mT
     assert matrix_mt.shape == (3, 2)
-    assert matrix_mt.tolist() == [1, 4, 2, 5, 3, 6]
+    assert matrix_mt.tolist() == [[1, 4], [2, 5], [3, 6]]
 
     complex_value = fj.jit(
         fj.make_jaxpr("lax_complex"),
@@ -780,7 +780,15 @@ def test_multi_output_pullbacks():
         return x, x + x
 
     _, pullback = fj.vjp(linear, [scalar(3.0)])
-    for transpose in [pullback, fj.linear_transpose(linear, [scalar(3.0)])]:
+    try:
+        pullback((scalar(2.0),))
+    except TypeError as err:
+        assert "tree structure" in str(err)
+    else:
+        raise AssertionError("missing output cotangent accepted")
+    assert pullback((scalar(2.0), scalar(4.0)))[0].as_f64() == 10.0
+
+    for transpose in [fj.linear_transpose(linear, [scalar(3.0)])]:
         try:
             transpose([scalar(2.0)])
         except RuntimeError as err:

@@ -9304,7 +9304,12 @@ fn conv_ad_padding_low(
             inputs.len()
         )));
     }
-    Ok(pairs.chunks_exact(2).map(|pair| pair[0]).collect())
+    Ok(pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| pair[0])
+        .collect())
 }
 
 /// Convolution VJP for canonical [batch, spatial..., input-channel] operands
