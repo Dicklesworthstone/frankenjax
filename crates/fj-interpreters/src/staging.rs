@@ -8,7 +8,9 @@
 use fj_core::{Atom, Jaxpr, ProgramSpec, Value, build_program};
 use std::cell::RefCell;
 
-use crate::partial_eval::{PartialEvalError, PartialEvalResult, partial_eval_jaxpr_with_consts};
+use crate::partial_eval::{
+    PartialEvalError, PartialEvalResult, jaxpr_has_effects, partial_eval_jaxpr_with_consts,
+};
 use crate::{InterpreterError, eval_jaxpr, eval_jaxpr_with_consts};
 
 /// A staged program ready for execution with partial evaluation applied.
@@ -152,25 +154,21 @@ pub fn stage_jaxpr_with_consts(
         .filter(|is_unknown| !**is_unknown)
         .count();
 
-    let (known_outputs, residuals) = if !pe_result.jaxpr_known.outvars.is_empty() {
-        let known_eval_outputs = eval_jaxpr_with_consts(
-            &pe_result.jaxpr_known,
-            &pe_result.known_consts,
-            known_values,
-        )
-        .map_err(StagingError::KnownEval)?;
-        if known_eval_outputs.len() < known_output_count {
-            return Err(StagingError::OutputPartition {
-                expected_known: known_output_count,
-                actual_outputs: known_eval_outputs.len(),
-            });
-        }
+    let known_eval_outputs = eval_jaxpr_with_consts(
+        &pe_result.jaxpr_known,
+        &pe_result.known_consts,
+        known_values,
+    )
+    .map_err(StagingError::KnownEval)?;
+    if known_eval_outputs.len() < known_output_count {
+        return Err(StagingError::OutputPartition {
+            expected_known: known_output_count,
+            actual_outputs: known_eval_outputs.len(),
+        });
+    }
 
-        let (known_slice, residual_slice) = known_eval_outputs.split_at(known_output_count);
-        (known_slice.to_vec(), residual_slice.to_vec())
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (known_slice, residual_slice) = known_eval_outputs.split_at(known_output_count);
+    let (known_outputs, residuals) = (known_slice.to_vec(), residual_slice.to_vec());
 
     let staged = StagedProgram {
         jaxpr_known: pe_result.jaxpr_known,
@@ -226,7 +224,7 @@ fn remember_staged_program(
     known_values: &[Value],
     staged: &StagedProgram,
 ) {
-    if !jaxpr_is_effect_free(jaxpr) {
+    if jaxpr_has_effects(jaxpr) {
         return;
     }
 
@@ -240,14 +238,6 @@ fn remember_staged_program(
     STAGED_PROGRAM_CACHE.with(|cache| {
         *cache.borrow_mut() = Some(entry);
     });
-}
-
-fn jaxpr_is_effect_free(jaxpr: &Jaxpr) -> bool {
-    jaxpr.effects.is_empty()
-        && jaxpr
-            .equations
-            .iter()
-            .all(|eqn| eqn.effects.is_empty() && eqn.sub_jaxprs.iter().all(jaxpr_is_effect_free))
 }
 
 /// Execute a staged program with dynamic (unknown) inputs.
@@ -271,7 +261,11 @@ pub fn execute_staged(
     let expected_unknown = staged.out_unknowns.iter().filter(|u| **u).count();
     let expected_known = staged.out_unknowns.len().saturating_sub(expected_unknown);
 
-    if expected_unknown == 0 && staged.jaxpr_unknown.outvars.is_empty() {
+    if expected_unknown == 0
+        && staged.jaxpr_unknown.outvars.is_empty()
+        && staged.jaxpr_unknown.equations.is_empty()
+        && staged.jaxpr_unknown.effects.is_empty()
+    {
         if staged.known_outputs.len() == expected_known {
             return Ok(staged.known_outputs.clone());
         }
@@ -290,14 +284,12 @@ pub fn execute_staged(
         return result;
     }
 
-    let unknown_outputs = if staged.jaxpr_unknown.outvars.is_empty() {
-        Vec::new()
-    } else {
-        // Build inputs for the unknown jaxpr: residuals ++ dynamic_args.
-        let mut unknown_inputs: Vec<Value> = staged.residuals.clone();
-        unknown_inputs.extend(dynamic_args.iter().cloned());
-        eval_jaxpr(&staged.jaxpr_unknown, &unknown_inputs).map_err(StagingError::UnknownEval)?
-    };
+    // Output-free programs can still contain effects. Execute their equations
+    // on every call instead of treating an empty result tree as a no-op.
+    let mut unknown_inputs: Vec<Value> = staged.residuals.clone();
+    unknown_inputs.extend(dynamic_args.iter().cloned());
+    let unknown_outputs =
+        eval_jaxpr(&staged.jaxpr_unknown, &unknown_inputs).map_err(StagingError::UnknownEval)?;
 
     reconstruct_staged_outputs(staged, unknown_outputs)
 }

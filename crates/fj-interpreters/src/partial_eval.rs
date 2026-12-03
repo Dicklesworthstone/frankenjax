@@ -16,6 +16,14 @@ use std::cell::RefCell;
 
 const DCE_ALL_USED_LINEAR_CHAIN_CACHE_LIMIT: usize = 32;
 
+pub(crate) fn jaxpr_has_effects(jaxpr: &Jaxpr) -> bool {
+    !jaxpr.effects.is_empty() || jaxpr.equations.iter().any(equation_has_effects)
+}
+
+fn equation_has_effects(equation: &Equation) -> bool {
+    !equation.effects.is_empty() || equation.sub_jaxprs.iter().any(jaxpr_has_effects)
+}
+
 thread_local! {
     static DCE_ALL_USED_LINEAR_CHAIN_CACHE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -194,9 +202,11 @@ pub fn partial_eval_jaxpr_typed_with_consts(
     }
 
     let any_unknown = unknowns.iter().any(|u| *u);
+    let has_effects = jaxpr_has_effects(jaxpr);
 
-    // Fast path: all-known — everything goes to known jaxpr, no residuals.
-    if !any_unknown {
+    // Effects must execute at runtime even when all their operands are static.
+    // Only pure programs may be folded entirely into the known program.
+    if !any_unknown && !has_effects {
         let out_unknowns = vec![false; jaxpr.outvars.len()];
         return Ok(PartialEvalResult {
             jaxpr_known: Jaxpr::new(
@@ -219,12 +229,7 @@ pub fn partial_eval_jaxpr_typed_with_consts(
         return Ok(PartialEvalResult {
             jaxpr_known: Jaxpr::new(vec![], jaxpr.constvars.clone(), vec![], vec![]),
             known_consts: vec![],
-            jaxpr_unknown: Jaxpr::new(
-                jaxpr.invars.clone(),
-                vec![],
-                jaxpr.outvars.clone(),
-                jaxpr.equations.clone(),
-            ),
+            jaxpr_unknown: jaxpr.clone(),
             out_unknowns,
             residual_avals: vec![],
         });
@@ -233,6 +238,7 @@ pub fn partial_eval_jaxpr_typed_with_consts(
     if const_values.is_empty()
         && jaxpr.constvars.is_empty()
         && in_avals.is_none()
+        && !has_effects
         && let Some(result) = try_partial_eval_two_eq_mixed_residual(jaxpr, unknowns)
     {
         return Ok(result);
@@ -273,7 +279,10 @@ pub fn partial_eval_jaxpr_typed_with_consts(
             Atom::Lit(_) => false,
         });
 
-        if any_input_unknown {
+        // A graph-level effect can lack an equation-level attribution. In that
+        // case defer the whole graph rather than guess which operation is pure.
+        // Nested control-flow effects also make their containing equation live.
+        if any_input_unknown || !jaxpr.effects.is_empty() || equation_has_effects(eqn) {
             for out_var in &eqn.outputs {
                 is_unknown_var[out_var.0 as usize] = true;
             }
@@ -398,7 +407,8 @@ pub fn partial_eval_jaxpr_typed_with_consts(
         .copied()
         .collect();
 
-    let jaxpr_unknown = Jaxpr::new(unknown_invars, vec![], unknown_outvars, unknown_eqns);
+    let mut jaxpr_unknown = Jaxpr::new(unknown_invars, vec![], unknown_outvars, unknown_eqns);
+    jaxpr_unknown.effects = jaxpr.effects.clone();
 
     // Determine which original outputs are unknown.
     let out_unknowns: Vec<bool> = jaxpr
@@ -565,7 +575,7 @@ pub fn dce_jaxpr(jaxpr: &Jaxpr, used_outputs: &[bool]) -> (Jaxpr, Vec<bool>) {
             // dropping it would discard the side effect. This matches JAX's dce_jaxpr,
             // which keeps any equation whose effects are non-empty. Its inputs then
             // become live too (they are needed to perform the effect).
-            if outputs_needed || !eqn.effects.is_empty() {
+            if outputs_needed || !jaxpr.effects.is_empty() || equation_has_effects(eqn) {
                 retain_eqn[eqn_index] = true;
                 retained_count += 1;
                 for atom in &eqn.inputs {
@@ -599,12 +609,13 @@ pub fn dce_jaxpr(jaxpr: &Jaxpr, used_outputs: &[bool]) -> (Jaxpr, Vec<bool>) {
         .map(|(v, _)| *v)
         .collect();
 
-    let new_jaxpr = Jaxpr::new(
+    let mut new_jaxpr = Jaxpr::new(
         jaxpr.invars.clone(),
         jaxpr.constvars.clone(),
         retained_outvars,
         retained_eqns,
     );
+    new_jaxpr.effects = jaxpr.effects.clone();
 
     (new_jaxpr, used_inputs)
 }

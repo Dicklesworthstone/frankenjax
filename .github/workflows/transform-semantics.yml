@@ -59,7 +59,9 @@ jobs:
         run: cargo test --locked -p fj-api --test api_transform_suite --test api_shape_ad_suite --test api_empty_control_flow_suite
       - name: Test differentiation, tracing, and primitives
         if: success() || failure()
-        run: cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib
+        run: |
+          cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib
+          cargo test --locked -p fj-interpreters --test staging_effects
       - name: Test IR identity and compilation cache keys
         if: success() || failure()
         run: cargo test --locked -p frankenjax-core -p fj-cache --lib
