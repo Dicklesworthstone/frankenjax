@@ -9013,6 +9013,112 @@ impl SymbolicBatchBuilder {
         Err(symbolic_batch_error("scan carry layout did not converge"))
     }
 
+    /// Map a matrix kernel without requiring its evaluator to accept an extra
+    /// physical batch dimension. A single scan body reuses the ordinary
+    /// kernel, including mixed output dtypes and shared operands. Capturing
+    /// the operands separately avoids packing unlike dtypes into one tensor.
+    /// The emitted graph has constant size as the mapped axis grows.
+    fn mapped_matrix(
+        &mut self,
+        equation: &Equation,
+        inputs: &[SymbolicBatchValue],
+        outputs: &[fj_trace::ShapedArray],
+    ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
+        if self.axis_size == 0 {
+            // No matrix exists to factor or solve. In particular, do not
+            // fabricate an input whose decomposition may be singular or NaN.
+            return outputs
+                .iter()
+                .map(|output| {
+                    let mut shape = output.shape.dims.clone();
+                    shape.insert(0, 0);
+                    self.broadcast(
+                        &SymbolicBatchValue::literal(symbolic_batch_zero(output.dtype)),
+                        &shape,
+                        &[],
+                        true,
+                    )
+                })
+                .collect();
+        }
+
+        let mut body = Self {
+            next_var: 1,
+            axis_size: self.axis_size,
+            equations: Vec::new(),
+        };
+        let mut capture_ids = Vec::with_capacity(inputs.len());
+        let mut captures = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let id = body.fresh_var()?;
+            capture_ids.push(id);
+            captures.push(SymbolicBatchValue {
+                atom: Atom::Var(id),
+                aval: input.aval.clone(),
+                mapped: false,
+            });
+        }
+        let index_id = body.fresh_var()?;
+        let index = SymbolicBatchValue {
+            atom: Atom::Var(index_id),
+            aval: fj_trace::ShapedArray {
+                dtype: DType::I64,
+                shape: Shape::scalar(),
+            },
+            mapped: false,
+        };
+        let mut lane_inputs = Vec::with_capacity(inputs.len());
+        for (input, capture) in inputs.iter().zip(&captures) {
+            if !input.mapped {
+                lane_inputs.push(capture.clone());
+                continue;
+            }
+            let logical_shape = input.logical_shape()?;
+            let mut slice_sizes = logical_shape.dims.clone();
+            slice_sizes.insert(0, 1);
+            let mut slice_inputs = vec![capture.clone(), index.clone()];
+            slice_inputs.extend(
+                (0..logical_shape.rank()).map(|_| SymbolicBatchValue::literal(Literal::I64(0))),
+            );
+            let slice = body.emit_one(
+                Primitive::DynamicSlice,
+                &slice_inputs,
+                BTreeMap::from([("slice_sizes".to_owned(), format_csv(&slice_sizes))]),
+                false,
+            )?;
+            lane_inputs.push(body.reshape(&slice, &logical_shape.dims)?);
+        }
+        let lane_outputs = body.emit_equation(equation, &lane_inputs, false)?;
+        let output_ids = lane_outputs
+            .iter()
+            .map(|output| match output.atom {
+                Atom::Var(id) => Ok(id),
+                Atom::Lit(_) => Err(symbolic_batch_error("matrix output is not materialized")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = Jaxpr::new(vec![index_id], capture_ids, output_ids, body.equations);
+        let indices = self.emit_one(
+            Primitive::Iota,
+            &[],
+            BTreeMap::from([
+                ("length".to_owned(), self.axis_size.to_string()),
+                ("dtype".to_owned(), "I64".to_owned()),
+            ]),
+            false,
+        )?;
+        let mut scan_inputs = inputs.to_vec();
+        scan_inputs.push(indices);
+        let scan = Equation {
+            primitive: Primitive::Scan,
+            inputs: Default::default(),
+            outputs: (0..outputs.len()).map(|_| VarId(0)).collect(),
+            params: BTreeMap::from([("num_carry".to_owned(), "0".to_owned())]),
+            sub_jaxprs: vec![body],
+            effects: Vec::new(),
+        };
+        self.emit_equation(&scan, &scan_inputs, true)
+    }
+
     fn batch_equation(
         &mut self,
         equation: &Equation,
@@ -9066,6 +9172,21 @@ impl SymbolicBatchBuilder {
         let mut adjusted = equation.clone();
         match equation.primitive {
             Primitive::Dot | Primitive::DotGeneral => self.contraction(equation, inputs, output),
+            Primitive::Cholesky
+            | Primitive::Qr
+            | Primitive::Svd
+            | Primitive::Lu
+            | Primitive::Eigh
+            | Primitive::Eig
+            | Primitive::TriangularSolve
+            | Primitive::Solve
+            | Primitive::Det
+            | Primitive::Slogdet => self.mapped_matrix(equation, inputs, outputs),
+            // FFT evaluators already transform only the trailing axis. The
+            // canonical leading mapped dimension remains an independent slice.
+            Primitive::Fft | Primitive::Ifft | Primitive::Rfft | Primitive::Irfft => {
+                self.emit_equation(equation, inputs, true)
+            }
             Primitive::ReduceSum
             | Primitive::ReduceMax
             | Primitive::ReduceMin
@@ -11360,6 +11481,584 @@ mod tests {
         );
     }
 
+    fn symbolic_numeric_tensor(dtype: DType, dims: &[u32], data: &[(f64, f64)]) -> Value {
+        let elements = data
+            .iter()
+            .map(|&(re, im)| match dtype {
+                DType::F32 => Literal::from_f32(re as f32),
+                DType::F64 => Literal::from_f64(re),
+                DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
+                DType::Complex128 => Literal::from_complex128(re, im),
+                _ => panic!("unsupported test dtype {dtype:?}"),
+            })
+            .collect();
+        Value::Tensor(
+            TensorValue::new(
+                dtype,
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                elements,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn symbolic_primitive_program(
+        primitive: Primitive,
+        inputs: &[Value],
+        params: BTreeMap<String, String>,
+    ) -> Jaxpr {
+        fj_trace::make_jaxpr_fallible(
+            |args| {
+                args[0].primitive_with_params(
+                    primitive,
+                    &args[1..].iter().collect::<Vec<_>>(),
+                    params.clone(),
+                )
+            },
+            inputs
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect(),
+        )
+        .unwrap()
+        .into_executable_jaxpr()
+    }
+
+    fn assert_symbolic_empty_outputs(
+        graph: &Jaxpr,
+        logical_args: &[Value],
+        empty_args: &[Value],
+        axes: &[Option<usize>],
+    ) {
+        let lane_outputs = fj_interpreters::eval_jaxpr(graph, logical_args).unwrap();
+        let out_axes: Vec<_> = lane_outputs
+            .iter()
+            .map(|value| {
+                Some(usize::from(
+                    fj_trace::ShapedArray::from_value(value).shape.rank() > 0,
+                ))
+            })
+            .collect();
+        let lowered = batch_jaxpr_with_avals(
+            graph,
+            &symbolic_batch_input_avals(empty_args),
+            axes,
+            &out_axes,
+            0,
+        )
+        .unwrap();
+        let actual = fj_interpreters::eval_jaxpr(&lowered, empty_args).unwrap();
+        let expected: Vec<_> = lane_outputs
+            .iter()
+            .zip(out_axes)
+            .map(|(value, axis)| {
+                let mut aval = fj_trace::ShapedArray::from_value(value);
+                aval.shape.dims.insert(axis.unwrap(), 0);
+                Value::Tensor(TensorValue::new(aval.dtype, aval.shape, Vec::new()).unwrap())
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn symbolic_batch_matrix_family_preserves_all_outputs_dtypes_and_partial_mapping() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let lanes = [
+                [
+                    symbolic_numeric_tensor(
+                        dtype,
+                        &[2, 2],
+                        &[(4.0, 0.0), (1.0, 0.5), (1.0, -0.5), (3.0, 0.0)],
+                    ),
+                    symbolic_numeric_tensor(dtype, &[2, 1], &[(6.0, 1.0), (8.0, -2.0)]),
+                ],
+                [
+                    symbolic_numeric_tensor(
+                        dtype,
+                        &[2, 2],
+                        &[(6.0, 0.0), (2.0, 0.25), (2.0, -0.25), (5.0, 0.0)],
+                    ),
+                    symbolic_numeric_tensor(dtype, &[2, 1], &[(8.0, -1.0), (6.0, 2.0)]),
+                ],
+            ];
+            for primitive in [
+                Primitive::Cholesky,
+                Primitive::Qr,
+                Primitive::Svd,
+                Primitive::Lu,
+                Primitive::Eigh,
+                Primitive::Eig,
+                Primitive::TriangularSolve,
+                Primitive::Solve,
+                Primitive::Det,
+                Primitive::Slogdet,
+            ] {
+                let binary = matches!(primitive, Primitive::TriangularSolve | Primitive::Solve);
+                let arity = if binary { 2 } else { 1 };
+                let graph =
+                    symbolic_primitive_program(primitive, &lanes[0][..arity], BTreeMap::new());
+                let axis_sets = if binary {
+                    vec![
+                        vec![Some(1), None],
+                        vec![None, Some(2)],
+                        vec![Some(1), Some(2)],
+                    ]
+                } else {
+                    vec![vec![Some(0)], vec![Some(1)], vec![Some(2)]]
+                };
+                for axes in axis_sets {
+                    let args: Vec<_> = axes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, axis)| match axis {
+                            Some(axis) => {
+                                let stacked = Value::Tensor(
+                                    TensorValue::stack_axis0(&[
+                                        lanes[0][index].clone(),
+                                        lanes[1][index].clone(),
+                                    ])
+                                    .unwrap(),
+                                );
+                                move_batch_dim_from_front(&stacked, *axis).unwrap()
+                            }
+                            None => lanes[0][index].clone(),
+                        })
+                        .collect();
+                    let lowered = assert_symbolic_index_lanes(&graph, &args, &axes, 2);
+                    assert_eq!(
+                        lowered
+                            .equations
+                            .iter()
+                            .filter(|eq| eq.primitive == Primitive::Scan)
+                            .count(),
+                        1,
+                        "{primitive:?}, {dtype:?}, axes {axes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_matrix_rectangular_modes_output_axes_and_mixed_solve_operands() {
+        let matrices = [
+            make_complex128_tensor(
+                &[3, 2],
+                &[
+                    (2.0, 1.0),
+                    (1.0, -1.0),
+                    (3.0, 0.0),
+                    (4.0, 2.0),
+                    (1.0, 0.5),
+                    (5.0, 0.0),
+                ],
+            ),
+            make_complex128_tensor(
+                &[3, 2],
+                &[
+                    (3.0, -1.0),
+                    (2.0, 0.0),
+                    (1.0, 1.0),
+                    (5.0, -1.0),
+                    (4.0, 0.0),
+                    (2.0, 2.0),
+                ],
+            ),
+        ];
+        let args = [move_batch_dim_from_front(
+            &Value::Tensor(TensorValue::stack_axis0(&matrices).unwrap()),
+            1,
+        )
+        .unwrap()];
+        for primitive in [Primitive::Qr, Primitive::Svd, Primitive::Lu] {
+            for full in [false, true] {
+                let graph = symbolic_primitive_program(
+                    primitive,
+                    &matrices[..1],
+                    BTreeMap::from([("full_matrices".to_owned(), full.to_string())]),
+                );
+                let front = assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+                let expected: Vec<_> = fj_interpreters::eval_jaxpr(&front, &args)
+                    .unwrap()
+                    .iter()
+                    .map(|value| move_batch_dim_from_front(value, 1).unwrap())
+                    .collect();
+                let lowered = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &[Some(1)],
+                    &vec![Some(1); graph.outvars.len()],
+                    2,
+                )
+                .unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                    expected
+                );
+            }
+        }
+
+        let matrix = make_f32_matrix(2, 2, &[2.0, 1.0, 3.0, 4.0]);
+        let rhs = make_complex128_tensor(&[2, 1], &[(6.0, 2.0), (8.0, -1.0)]);
+        let mapped_rhs = Value::Tensor(
+            TensorValue::stack_axis0(&[
+                rhs.clone(),
+                make_complex128_tensor(&[2, 1], &[(4.0, -2.0), (12.0, 1.0)]),
+            ])
+            .unwrap(),
+        );
+        for primitive in [Primitive::TriangularSolve, Primitive::Solve] {
+            for (lower, transpose, unit) in [
+                (true, false, false),
+                (false, true, true),
+                (false, false, false),
+            ] {
+                let graph = symbolic_primitive_program(
+                    primitive,
+                    &[matrix.clone(), rhs.clone()],
+                    BTreeMap::from([
+                        ("lower".to_owned(), lower.to_string()),
+                        ("transpose_a".to_owned(), transpose.to_string()),
+                        ("unit_diagonal".to_owned(), unit.to_string()),
+                    ]),
+                );
+                assert_symbolic_index_lanes(
+                    &graph,
+                    &[matrix.clone(), mapped_rhs.clone()],
+                    &[None, Some(0)],
+                    2,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_matrix_empty_outputs_preserve_avals_without_executing_a_lane() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let logical = [
+                symbolic_numeric_tensor(
+                    dtype,
+                    &[2, 2],
+                    &[(4.0, 0.0), (1.0, 0.5), (1.0, -0.5), (3.0, 0.0)],
+                ),
+                symbolic_numeric_tensor(dtype, &[2, 1], &[(6.0, 1.0), (8.0, -2.0)]),
+            ];
+            for primitive in [
+                Primitive::Cholesky,
+                Primitive::Qr,
+                Primitive::Svd,
+                Primitive::Lu,
+                Primitive::Eigh,
+                Primitive::Eig,
+                Primitive::TriangularSolve,
+                Primitive::Solve,
+                Primitive::Det,
+                Primitive::Slogdet,
+            ] {
+                let arity = if matches!(primitive, Primitive::TriangularSolve | Primitive::Solve) {
+                    2
+                } else {
+                    1
+                };
+                let graph =
+                    symbolic_primitive_program(primitive, &logical[..arity], BTreeMap::new());
+                let mut args = vec![symbolic_numeric_tensor(dtype, &[2, 0, 2], &[])];
+                let mut axes = vec![Some(1)];
+                if arity == 2 {
+                    args.push(logical[1].clone());
+                    axes.push(None);
+                }
+                assert_symbolic_empty_outputs(&graph, &logical[..arity], &args, &axes);
+            }
+            let graph = symbolic_primitive_program(Primitive::Solve, &logical, BTreeMap::new());
+            assert_symbolic_empty_outputs(
+                &graph,
+                &logical,
+                &[
+                    symbolic_numeric_tensor(dtype, &[2, 2], &[(f64::NAN, 0.0); 4]),
+                    symbolic_numeric_tensor(dtype, &[0, 2, 1], &[]),
+                ],
+                &[None, Some(0)],
+            );
+        }
+        let graph = symbolic_primitive_program(
+            Primitive::Cholesky,
+            &[make_f64_matrix(2, 2, &[4.0, 1.0, 1.0, 3.0])],
+            BTreeMap::new(),
+        );
+        let invalid = [make_f64_tensor(&[0, 2, 3], &[])];
+        assert!(
+            batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&invalid),
+                &[Some(0)],
+                &[Some(0)],
+                0,
+            )
+            .is_err()
+        );
+        let mut effectful = graph;
+        effectful.equations[0].effects.push("callback".to_owned());
+        assert!(
+            batch_jaxpr_with_avals(
+                &effectful,
+                &symbolic_batch_input_avals(&[make_f64_tensor(&[0, 2, 2], &[])]),
+                &[Some(0)],
+                &[Some(0)],
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_matrix_nested_maps_and_graph_size_are_independent_of_batch_length() {
+        fn equation_count(graph: &Jaxpr) -> usize {
+            graph
+                .equations
+                .iter()
+                .map(|equation| {
+                    1 + equation
+                        .sub_jaxprs
+                        .iter()
+                        .map(equation_count)
+                        .sum::<usize>()
+                })
+                .sum()
+        }
+        let first = make_f64_matrix(2, 2, &[4.0, 1.0, 1.0, 3.0]);
+        let second = make_f64_matrix(2, 2, &[6.0, 2.0, 2.0, 5.0]);
+        let graph = symbolic_primitive_program(
+            Primitive::Cholesky,
+            std::slice::from_ref(&first),
+            BTreeMap::new(),
+        );
+        let mut counts = Vec::new();
+        for batch in [1, 7, 1024] {
+            let lowered = batch_jaxpr_with_avals(
+                &graph,
+                &[fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![batch, 2, 2],
+                    },
+                }],
+                &[Some(0)],
+                &[Some(0)],
+                batch as usize,
+            )
+            .unwrap();
+            counts.push(equation_count(&lowered));
+        }
+        assert!(counts.windows(2).all(|pair| pair[0] == pair[1]));
+        let inner_args = [Value::Tensor(
+            TensorValue::stack_axis0(&[first.clone(), second.clone(), first.clone()]).unwrap(),
+        )];
+        let inner = assert_symbolic_index_lanes(&graph, &inner_args, &[Some(0)], 3);
+        let other =
+            Value::Tensor(TensorValue::stack_axis0(&[second.clone(), first, second]).unwrap());
+        let outer_args = [move_batch_dim_from_front(
+            &Value::Tensor(TensorValue::stack_axis0(&[inner_args[0].clone(), other]).unwrap()),
+            2,
+        )
+        .unwrap()];
+        assert_symbolic_index_lanes(&inner, &outer_args, &[Some(2)], 2);
+    }
+
+    #[test]
+    fn symbolic_batch_matrix_solve_gradients_compose_both_orders_with_jit() {
+        fn compiled(graph: &Jaxpr, args: &[Value]) -> Vec<Value> {
+            let mut ledger = fj_core::TraceTransformLedger::new(graph.clone());
+            ledger.push_transform(fj_core::Transform::Jit, "jit");
+            crate::dispatch(crate::DispatchRequest {
+                mode: fj_core::CompatibilityMode::Strict,
+                ledger,
+                args: args.to_vec(),
+                backend: "cpu".to_owned(),
+                compile_options: BTreeMap::new(),
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            })
+            .unwrap()
+            .outputs
+        }
+        let logical = [
+            make_f64_matrix(2, 2, &[2.0, 0.0, 0.0, 4.0]),
+            make_f64_matrix(2, 1, &[6.0, 8.0]),
+        ];
+        let loss = fj_trace::make_jaxpr_fallible(
+            |args| Ok(vec![args[0].solve(&args[1])?.square()?.reduce_sum(None)?]),
+            logical
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect(),
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let gradient = fj_ad::build_grad_jaxpr_with_avals(
+            &loss,
+            &[0, 1],
+            &symbolic_batch_input_avals(&logical),
+        )
+        .unwrap();
+        for shared_matrix in [false, true] {
+            let args = [
+                if shared_matrix {
+                    logical[0].clone()
+                } else {
+                    make_f64_tensor(&[2, 2, 2], &[2.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 2.0])
+                },
+                make_f64_tensor(&[2, 2, 1], &[6.0, 8.0, 8.0, 6.0]),
+            ];
+            let axes = [if shared_matrix { None } else { Some(0) }, Some(0)];
+            let expected_lane_matrix = if shared_matrix {
+                vec![-9.0, -6.0, -3.0, -2.0, -16.0, -6.0, -3.0, -1.125]
+            } else {
+                vec![-9.0, -6.0, -3.0, -2.0, -2.0, -3.0, -6.0, -9.0]
+            };
+            let expected_rhs = if shared_matrix {
+                vec![3.0, 1.0, 4.0, 0.75]
+            } else {
+                vec![3.0, 1.0, 1.0, 3.0]
+            };
+            let mapped_gradient = batch_jaxpr_with_avals(
+                &gradient,
+                &symbolic_batch_input_avals(&args),
+                &axes,
+                &[Some(0); 2],
+                2,
+            )
+            .unwrap();
+            assert_eq!(
+                compiled(&mapped_gradient, &args),
+                vec![
+                    make_f64_tensor(&[2, 2, 2], &expected_lane_matrix),
+                    make_f64_tensor(&[2, 2, 1], &expected_rhs),
+                ]
+            );
+
+            let mut batched_loss = batch_jaxpr_with_avals(
+                &loss,
+                &symbolic_batch_input_avals(&args),
+                &axes,
+                &[Some(0)],
+                2,
+            )
+            .unwrap();
+            let next = VarId(
+                batched_loss
+                    .equations
+                    .iter()
+                    .flat_map(|eq| eq.outputs.iter())
+                    .map(|id| id.0)
+                    .max()
+                    .unwrap()
+                    + 1,
+            );
+            batched_loss.equations.push(Equation {
+                primitive: Primitive::ReduceSum,
+                inputs: smallvec![Atom::Var(batched_loss.outvars[0])],
+                outputs: smallvec![next],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            });
+            batched_loss.outvars = vec![next];
+            let gradient_after_batch = fj_ad::build_grad_jaxpr_with_avals(
+                &batched_loss,
+                &[0, 1],
+                &symbolic_batch_input_avals(&args),
+            )
+            .unwrap();
+            let expected_matrix = if shared_matrix {
+                make_f64_matrix(2, 2, &[-25.0, -12.0, -6.0, -3.125])
+            } else {
+                make_f64_tensor(&[2, 2, 2], &expected_lane_matrix)
+            };
+            assert_eq!(
+                compiled(&gradient_after_batch, &args),
+                vec![expected_matrix, make_f64_tensor(&[2, 2, 1], &expected_rhs),]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_fft_family_preserves_trailing_axes_dtypes_and_empty_batches() {
+        for primitive in [
+            Primitive::Fft,
+            Primitive::Ifft,
+            Primitive::Rfft,
+            Primitive::Irfft,
+        ] {
+            for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+                let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+                if (primitive == Primitive::Rfft && complex)
+                    || (matches!(primitive, Primitive::Ifft | Primitive::Irfft) && !complex)
+                {
+                    continue;
+                }
+                let lanes = [
+                    symbolic_numeric_tensor(
+                        dtype,
+                        &[2, 4],
+                        &[
+                            (1.0, 0.0),
+                            (2.0, 0.5),
+                            (3.0, -1.0),
+                            (4.0, 0.0),
+                            (2.0, 0.0),
+                            (0.0, 1.0),
+                            (-1.0, 0.5),
+                            (3.0, 0.0),
+                        ],
+                    ),
+                    symbolic_numeric_tensor(
+                        dtype,
+                        &[2, 4],
+                        &[
+                            (4.0, 0.0),
+                            (1.0, -0.5),
+                            (-2.0, 1.0),
+                            (3.0, 0.0),
+                            (5.0, 0.0),
+                            (2.0, -1.0),
+                            (1.0, 0.5),
+                            (0.0, 0.0),
+                        ],
+                    ),
+                ];
+                let params = if matches!(primitive, Primitive::Rfft | Primitive::Irfft) {
+                    BTreeMap::from([("fft_length".to_owned(), "6".to_owned())])
+                } else {
+                    BTreeMap::new()
+                };
+                let graph = symbolic_primitive_program(primitive, &lanes[..1], params);
+                let stacked = Value::Tensor(TensorValue::stack_axis0(&lanes).unwrap());
+                for axis in 0..3 {
+                    let args = [move_batch_dim_from_front(&stacked, axis).unwrap()];
+                    let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(axis)], 2);
+                    assert!(lowered.equations.iter().all(|eq| eq.sub_jaxprs.is_empty()));
+                    assert_eq!(
+                        lowered
+                            .equations
+                            .iter()
+                            .filter(|eq| eq.primitive == primitive)
+                            .count(),
+                        1
+                    );
+                }
+                assert_symbolic_empty_outputs(
+                    &graph,
+                    &lanes[..1],
+                    &[symbolic_numeric_tensor(dtype, &[2, 0, 4], &[])],
+                    &[Some(1)],
+                );
+            }
+        }
+    }
+
     #[test]
     fn symbolic_batch_rejects_invalid_axes_effects_and_unsupported_mapped_rules() {
         let identity = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
@@ -11373,12 +12072,12 @@ mod tests {
         let mut effectful = identity.clone();
         effectful.effects.push("callback".to_owned());
         assert!(batch_jaxpr_with_avals(&effectful, &avals, &[Some(0)], &[Some(0)], 2).is_err());
-        let decomposition = Jaxpr::new(
+        let custom_call = Jaxpr::new(
             vec![VarId(1)],
             vec![],
             vec![VarId(2)],
             vec![Equation {
-                primitive: Primitive::Cholesky,
+                primitive: Primitive::CustomCall,
                 inputs: smallvec![Atom::Var(VarId(1))],
                 outputs: smallvec![VarId(2)],
                 params: BTreeMap::new(),
@@ -11393,8 +12092,8 @@ mod tests {
             },
         }];
         assert!(matches!(
-            batch_jaxpr_with_avals(&decomposition, &matrix_avals, &[Some(0)], &[Some(0)], 2,),
-            Err(BatchError::NoBatchRule(Primitive::Cholesky))
+            batch_jaxpr_with_avals(&custom_call, &matrix_avals, &[Some(0)], &[Some(0)], 2,),
+            Err(BatchError::NoBatchRule(Primitive::CustomCall))
         ));
     }
 
