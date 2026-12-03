@@ -11154,30 +11154,6 @@ fn tensor_value<'a>(value: &'a Value, context: &'static str) -> Result<&'a Tenso
 
 // ── Linear algebra matrix helpers ──────────────────────────────────
 
-/// Extract row-major f64 matrix data from a rank-2 tensor Value.
-fn extract_matrix_f64(v: &Value) -> Result<(usize, usize, Vec<f64>), AdError> {
-    let t = v
-        .as_tensor()
-        .ok_or_else(|| AdError::EvalFailed("expected matrix tensor, got scalar".to_owned()))?;
-    if t.rank() != 2 {
-        return Err(AdError::EvalFailed(format!(
-            "expected rank-2 tensor, got rank-{}",
-            t.rank()
-        )));
-    }
-    let m = t.shape.dims[0] as usize;
-    let n = t.shape.dims[1] as usize;
-    let data: Vec<f64> = t
-        .elements
-        .iter()
-        .map(|lit| {
-            lit.as_f64()
-                .ok_or_else(|| AdError::EvalFailed("non-numeric matrix element".to_owned()))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((m, n, data))
-}
-
 /// Build a rank-2 f64 tensor Value from row-major data.
 fn build_matrix_f64(m: usize, n: usize, data: &[f64]) -> Result<Value, AdError> {
     let elements: Vec<Literal> = data.iter().map(|&v| Literal::from_f64(v)).collect();
@@ -11221,94 +11197,109 @@ fn transpose_f64(m: usize, n: usize, a: &[f64]) -> Vec<f64> {
     t
 }
 
-/// Extract lower triangular part (including diagonal) of square matrix.
-fn tril_f64(n: usize, a: &[f64]) -> Vec<f64> {
-    let mut t = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            t[i * n + j] = a[i * n + j];
-        }
-    }
-    t
-}
-
-/// Symmetrize: A → (A + A^T) / 2.
-fn symmetrize_f64(n: usize, a: &[f64]) -> Vec<f64> {
-    let mut s = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            s[i * n + j] = (a[i * n + j] + a[j * n + i]) * 0.5;
-        }
-    }
-    s
-}
-
 // ── Cholesky VJP ───────────────────────────────────────────────────
 
-/// Cholesky VJP: given A = L L^T and cotangent G (for L),
-/// compute dA = sym(L^{-T} tril(L^T G) L^{-1}).
-///
-/// Following JAX's implementation in jax._src.linalg.
+fn cholesky_conjugate(value: &Value) -> Result<Value, AdError> {
+    if is_complex_dtype(value.dtype()) {
+        eval_primitive(
+            Primitive::Conj,
+            std::slice::from_ref(value),
+            &BTreeMap::new(),
+        )
+        .map_err(|error| AdError::EvalFailed(error.to_string()))
+    } else {
+        Ok(value.clone())
+    }
+}
+
+/// Conjugate transpose, retaining the matrix's real or complex dtype.
+fn cholesky_adjoint(value: &Value) -> Result<Value, AdError> {
+    let conjugate = cholesky_conjugate(value)?;
+    eval_primitive(Primitive::Transpose, &[conjugate], &BTreeMap::new())
+        .map_err(|error| AdError::EvalFailed(error.to_string()))
+}
+
+fn cholesky_hermitian_part(value: &Value) -> Result<Value, AdError> {
+    let sum = value_add(value, &cholesky_adjoint(value)?)?;
+    scalar_mul(&scalar_constant_matching_dtype(0.5, value), &sum)
+}
+
+/// Cholesky factors are lower triangular with real diagonals. Project with
+/// typed assignments so ignored upper entries and imaginary diagonal entries
+/// cannot inject NaNs into otherwise valid derivatives.
+fn cholesky_project_lower(value: &Value, halve_diagonal: bool) -> Result<Value, AdError> {
+    let tensor = tensor_value(value, "Cholesky derivative projection")?;
+    let [rows, cols] = tensor.shape.dims.as_slice() else {
+        return Err(AdError::EvalFailed(
+            "Cholesky derivative requires a matrix".to_owned(),
+        ));
+    };
+    if rows != cols {
+        return Err(AdError::EvalFailed(
+            "Cholesky derivative requires a square matrix".to_owned(),
+        ));
+    }
+    let n = *rows as usize;
+    let real = if is_complex_dtype(value.dtype()) {
+        eval_primitive(
+            Primitive::Real,
+            std::slice::from_ref(value),
+            &BTreeMap::new(),
+        )
+        .map_err(|error| AdError::EvalFailed(error.to_string()))?
+    } else {
+        value.clone()
+    };
+    let real = tensor_value(&real, "Cholesky derivative real diagonal")?;
+    let zero = zero_literal_for_dtype(tensor.dtype);
+    let diagonal_scale = if halve_diagonal { 0.5 } else { 1.0 };
+    let elements = tensor
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(index, &literal)| {
+            let (row, col) = (index / n, index % n);
+            Ok(if row > col {
+                literal
+            } else if row == col {
+                let real = real.elements[index].as_f64().ok_or_else(|| {
+                    AdError::EvalFailed("Cholesky derivative has a non-numeric diagonal".to_owned())
+                })?;
+                literal_from_f64_for_dtype(tensor.dtype, real * diagonal_scale)
+            } else {
+                zero
+            })
+        })
+        .collect::<Result<Vec<_>, AdError>>()?;
+    TensorValue::new(tensor.dtype, tensor.shape.clone(), elements)
+        .map(Value::Tensor)
+        .map_err(|error| AdError::EvalFailed(error.to_string()))
+}
+
+/// Cholesky VJP on Hermitian inputs. Convert the JAX pairing Re(sum(g * dx))
+/// to a Hermitian adjoint pairing, solve with L^H on both sides, project back
+/// onto Hermitian perturbations, and conjugate the resulting cotangent.
 fn cholesky_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, AdError> {
-    // L is the output of cholesky(A), but we also have A as input.
-    // We recompute L = cholesky(A) to get the factor.
-    let l_result = eval_primitive(Primitive::Cholesky, inputs, &BTreeMap::new())
+    let l = eval_primitive(Primitive::Cholesky, inputs, &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let (n, n2, l) = extract_matrix_f64(&l_result)?;
-    assert_eq!(n, n2);
-    let (gm, gn, g_data) = extract_matrix_f64(g)?;
-    if gm != n || gn != n {
+    if tensor_value(g, "Cholesky cotangent")?.shape != tensor_value(&l, "Cholesky factor")?.shape {
         return Err(AdError::EvalFailed(
             "gradient shape doesn't match Cholesky factor".to_owned(),
         ));
     }
-
-    // Step 1: L^T @ G
-    let lt = transpose_f64(n, n, &l);
-    let lt_g = matmul_f64(n, n, n, &lt, &g_data);
-
-    // Step 2: Φ(L^T @ G) where Φ keeps lower triangle and halves diagonal
-    // (Murray 2016: the diagonal factor of 1/2 accounts for L appearing in both
-    // L and L^T of A = LL^T)
-    let mut lt_g_tril = tril_f64(n, &lt_g);
-    for i in 0..n {
-        lt_g_tril[i * n + i] *= 0.5;
-    }
-
-    // Step 3: Compute L^{-T} Φ L^{-1} via triangular solves.
-    // First solve L^T X = Φ to get X = L^{-T} Φ, then compute X L^{-1}.
-
-    // Solve L^T X = Φ: back substitution column by column
-    let mut x = vec![0.0_f64; n * n];
-    for col in 0..n {
-        for i in (0..n).rev() {
-            let mut sum = lt_g_tril[i * n + col];
-            for k in (i + 1)..n {
-                sum -= lt[i * n + k] * x[k * n + col];
-            }
-            x[i * n + col] = sum / lt[i * n + i];
-        }
-    }
-
-    // Now compute X @ L^{-1}: solve Z L = X, equivalently L^T Z^T = X^T
-    // Back substitution with L^T
-    let xt = transpose_f64(n, n, &x);
-    let mut zt = vec![0.0_f64; n * n];
-    for col in 0..n {
-        for i in (0..n).rev() {
-            let mut sum = xt[i * n + col];
-            for k in (i + 1)..n {
-                sum -= lt[i * n + k] * zt[k * n + col];
-            }
-            zt[i * n + col] = sum / lt[i * n + i];
-        }
-    }
-    let result = transpose_f64(n, n, &zt);
-
-    // Step 4: Symmetrize
-    let da = symmetrize_f64(n, &result);
-
-    Ok(vec![build_matrix_f64(n, n, &da)?])
+    let projected = cholesky_project_lower(g, false)?;
+    let conjugate = cholesky_conjugate(&projected)?;
+    let lh = cholesky_adjoint(&l)?;
+    let phi = cholesky_project_lower(&matrix_multiply(&lh, &conjugate)?, true)?;
+    let params = BTreeMap::from([("lower".to_owned(), "false".to_owned())]);
+    let solve = |rhs: Value| {
+        eval_primitive(Primitive::TriangularSolve, &[lh.clone(), rhs], &params)
+            .map_err(|error| AdError::EvalFailed(error.to_string()))
+    };
+    let x = solve(phi)?;
+    let zh = solve(cholesky_adjoint(&x)?)?;
+    let gradient = cholesky_hermitian_part(&cholesky_adjoint(&zh)?)?;
+    Ok(vec![cholesky_conjugate(&gradient)?])
 }
 
 fn triangular_mask_options(params: &BTreeMap<String, String>) -> (bool, bool) {
@@ -11447,58 +11438,29 @@ fn solve_vjp(
 
 // ── Cholesky JVP ───────────────────────────────────────────────────
 
-/// Cholesky JVP: given A = L L^T and tangent dA,
-/// dL = L phi(L^{-1} dA_sym L^{-T}) where phi extracts the lower triangle
-/// with diagonal halved.
+/// Cholesky JVP: dL = L phi(L^{-1} herm(dA) L^{-H}), where phi keeps the
+/// strict lower triangle and half the real diagonal. Ordinary transposes
+/// would lose imaginary Hermitian directions and produce complex diagonals.
 fn cholesky_jvp(primals: &[Value], tangents: &[Value]) -> Result<Value, AdError> {
-    let l_result = eval_primitive(Primitive::Cholesky, primals, &BTreeMap::new())
+    require_input_arity(tangents, 1)?;
+    let l = eval_primitive(Primitive::Cholesky, primals, &BTreeMap::new())
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    let (n, _, l) = extract_matrix_f64(&l_result)?;
-    let (_, _, da) = extract_matrix_f64(&tangents[0])?;
-
-    // Symmetrize dA
-    let da_sym = symmetrize_f64(n, &da);
-
-    // Solve L^{-1} dA_sym via forward substitution (row by row)
-    let mut linv_da = vec![0.0_f64; n * n];
-    for col in 0..n {
-        for i in 0..n {
-            let mut sum = da_sym[i * n + col];
-            for k in 0..i {
-                sum -= l[i * n + k] * linv_da[k * n + col];
-            }
-            linv_da[i * n + col] = sum / l[i * n + i];
-        }
+    if tensor_value(&tangents[0], "Cholesky tangent")?.shape
+        != tensor_value(&l, "Cholesky factor")?.shape
+    {
+        return Err(AdError::EvalFailed(
+            "tangent shape doesn't match Cholesky factor".to_owned(),
+        ));
     }
-
-    // Compute linv_da @ L^{-T}: solve middle @ L^T = linv_da
-    // Equivalently: L @ middle^T = linv_da^T (forward substitution)
-    let linv_da_t = transpose_f64(n, n, &linv_da);
-    let mut middle_t = vec![0.0_f64; n * n];
-    for col in 0..n {
-        for i in 0..n {
-            let mut sum = linv_da_t[i * n + col];
-            for k in 0..i {
-                sum -= l[i * n + k] * middle_t[k * n + col];
-            }
-            middle_t[i * n + col] = sum / l[i * n + i];
-        }
-    }
-    let middle = transpose_f64(n, n, &middle_t);
-
-    // phi: extract lower triangle with diagonal halved
-    let mut phi = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..i {
-            phi[i * n + j] = middle[i * n + j];
-        }
-        phi[i * n + i] = middle[i * n + i] * 0.5;
-    }
-
-    // dL = L @ phi
-    let dl = matmul_f64(n, n, n, &l, &phi);
-
-    build_matrix_f64(n, n, &dl)
+    let params = BTreeMap::from([("lower".to_owned(), "true".to_owned())]);
+    let solve = |rhs: Value| {
+        eval_primitive(Primitive::TriangularSolve, &[l.clone(), rhs], &params)
+            .map_err(|error| AdError::EvalFailed(error.to_string()))
+    };
+    let y = solve(cholesky_hermitian_part(&tangents[0])?)?;
+    let mh = solve(cholesky_adjoint(&y)?)?;
+    let phi = cholesky_project_lower(&cholesky_adjoint(&mh)?, true)?;
+    cholesky_project_lower(&matrix_multiply(&l, &phi)?, false)
 }
 
 // ── Solve JVP ──────────────────────────────────────────────────────
@@ -14469,16 +14431,55 @@ impl SymbolicJaxprBuilder {
     }
 
     fn emit_cholesky_phi(&mut self, mat: Atom, m: Atom) -> VarId {
+        self.emit_cholesky_project_lower(mat, m, true)
+    }
+
+    fn emit_cholesky_conjugate(&mut self, m: Atom) -> VarId {
+        // Shape-aware transforms know the Cholesky factor's dtype. Keep the
+        // legacy untyped transform on its existing real-valued path.
+        let primitive = if self.const_dtype.is_some_and(is_complex_dtype) {
+            Primitive::Conj
+        } else {
+            Primitive::Copy
+        };
+        self.emit_unary(primitive, m)
+    }
+
+    fn emit_cholesky_adjoint(&mut self, m: Atom) -> VarId {
+        let conjugate = self.emit_cholesky_conjugate(m);
+        self.emit_unary(Primitive::Transpose, Atom::Var(conjugate))
+    }
+
+    fn emit_cholesky_hermitian_part(&mut self, m: Atom) -> VarId {
+        let mh = self.emit_cholesky_adjoint(m.clone());
+        let sum = self.emit_binary(Primitive::Add, m, Atom::Var(mh));
+        let one = self.emit_ones_like(Atom::Var(sum));
+        let two = self.emit_binary(Primitive::Add, Atom::Var(one), Atom::Var(one));
+        self.emit_binary(Primitive::Div, Atom::Var(sum), Atom::Var(two))
+    }
+
+    fn emit_cholesky_project_lower(&mut self, mat: Atom, m: Atom, halve_diagonal: bool) -> VarId {
         let (rows, cols) = self.emit_row_col_indices(mat);
         let strict_lower = self.emit_binary(Primitive::Gt, Atom::Var(rows), Atom::Var(cols));
         let is_diag = self.emit_binary(Primitive::Eq, Atom::Var(rows), Atom::Var(cols));
         let zero = self.emit_zeros_like(m.clone());
-        let half = self.const_atom(0.5);
-        let half_m = self.emit_binary(Primitive::Mul, m.clone(), half);
+        let primitive = if self.const_dtype.is_some_and(is_complex_dtype) {
+            Primitive::Real
+        } else {
+            Primitive::Copy
+        };
+        let real = self.emit_unary(primitive, m.clone());
+        let diagonal = if halve_diagonal {
+            let one = self.emit_ones_like(Atom::Var(real));
+            let two = self.emit_binary(Primitive::Add, Atom::Var(one), Atom::Var(one));
+            self.emit_binary(Primitive::Div, Atom::Var(real), Atom::Var(two))
+        } else {
+            real
+        };
         let diag_part = self.emit_ternary(
             Primitive::Select,
             Atom::Var(is_diag),
-            Atom::Var(half_m),
+            Atom::Var(diagonal),
             Atom::Var(zero),
         );
         self.emit_ternary(
@@ -16303,10 +16304,7 @@ fn emit_symbolic_jvp_equation(
         }
         Primitive::Cholesky => {
             let l = Atom::Var(p_out[0]);
-            let da_t = builder.emit_unary(Primitive::Transpose, t(0));
-            let da_sum = builder.emit_binary(Primitive::Add, t(0), Atom::Var(da_t));
-            let da_sym =
-                builder.emit_binary(Primitive::Mul, Atom::Var(da_sum), builder.const_atom(0.5));
+            let da_sym = builder.emit_cholesky_hermitian_part(t(0));
             let mut ts_params = BTreeMap::new();
             ts_params.insert("lower".to_owned(), "true".to_owned());
             let linv_da = builder.emit_binary_params(
@@ -16315,16 +16313,17 @@ fn emit_symbolic_jvp_equation(
                 Atom::Var(da_sym),
                 ts_params.clone(),
             );
-            let linv_da_t = builder.emit_unary(Primitive::Transpose, Atom::Var(linv_da));
+            let linv_da_t = builder.emit_cholesky_adjoint(Atom::Var(linv_da));
             let middle_t = builder.emit_binary_params(
                 Primitive::TriangularSolve,
                 l.clone(),
                 Atom::Var(linv_da_t),
                 ts_params,
             );
-            let middle = builder.emit_unary(Primitive::Transpose, Atom::Var(middle_t));
+            let middle = builder.emit_cholesky_adjoint(Atom::Var(middle_t));
             let phi = builder.emit_cholesky_phi(l.clone(), Atom::Var(middle));
-            builder.emit_binary(Primitive::Dot, l, Atom::Var(phi))
+            let dl = builder.emit_binary(Primitive::Dot, l.clone(), Atom::Var(phi));
+            builder.emit_cholesky_project_lower(l, Atom::Var(dl), false)
         }
         Primitive::Reshape => {
             if p_in.len() == 2 && params.get("like").is_some_and(|s| s == "true") {
@@ -17611,28 +17610,29 @@ fn emit_symbolic_vjp_equation(
         }
         Primitive::Cholesky => Ok(vec![need_input[0].then(|| {
             let l = Atom::Var(p_out[0]);
-            let lt = builder.emit_unary(Primitive::Transpose, l.clone());
-            let lt_g = builder.emit_binary(Primitive::Dot, Atom::Var(lt), g());
+            let projected = builder.emit_cholesky_project_lower(l.clone(), g(), false);
+            let conjugate = builder.emit_cholesky_conjugate(Atom::Var(projected));
+            let lh = builder.emit_cholesky_adjoint(l.clone());
+            let lt_g = builder.emit_binary(Primitive::Dot, Atom::Var(lh), Atom::Var(conjugate));
             let phi = builder.emit_cholesky_phi(l.clone(), Atom::Var(lt_g));
             let mut ts_params = BTreeMap::new();
-            ts_params.insert("lower".to_owned(), "true".to_owned());
-            ts_params.insert("transpose_a".to_owned(), "true".to_owned());
+            ts_params.insert("lower".to_owned(), "false".to_owned());
             let x = builder.emit_binary_params(
                 Primitive::TriangularSolve,
-                l.clone(),
+                Atom::Var(lh),
                 Atom::Var(phi),
                 ts_params.clone(),
             );
-            let xt = builder.emit_unary(Primitive::Transpose, Atom::Var(x));
-            let zt =
-                builder.emit_binary_params(Primitive::TriangularSolve, l, Atom::Var(xt), ts_params);
-            let z = builder.emit_unary(Primitive::Transpose, Atom::Var(zt));
-            let z_plus_zt = builder.emit_binary(Primitive::Add, Atom::Var(z), Atom::Var(zt));
-            builder.emit_binary(
-                Primitive::Mul,
-                Atom::Var(z_plus_zt),
-                builder.const_atom(0.5),
-            )
+            let xt = builder.emit_cholesky_adjoint(Atom::Var(x));
+            let zt = builder.emit_binary_params(
+                Primitive::TriangularSolve,
+                Atom::Var(lh),
+                Atom::Var(xt),
+                ts_params,
+            );
+            let z = builder.emit_cholesky_adjoint(Atom::Var(zt));
+            let gradient = builder.emit_cholesky_hermitian_part(Atom::Var(z));
+            builder.emit_cholesky_conjugate(Atom::Var(gradient))
         })]),
         Primitive::ReduceSum => {
             Ok(vec![need_input[0].then(|| {
@@ -38688,6 +38688,243 @@ mod tests {
                 "slogdet VJP elem {idx}: analytic={}, fd={num} (poison sign cotangent must be ignored)",
                 grad[idx]
             );
+        }
+    }
+
+    fn cholesky_ad_test_matrix(dtype: DType, entries: &[(f64, f64)]) -> Value {
+        let elements = entries
+            .iter()
+            .map(|&(real, imag)| match dtype {
+                DType::F32 => Literal::from_f32(real as f32),
+                DType::F64 => Literal::from_f64(real),
+                DType::Complex64 => Literal::from_complex64(real as f32, imag as f32),
+                DType::Complex128 => Literal::from_complex128(real, imag),
+                _ => unreachable!("floating Cholesky test dtype required"),
+            })
+            .collect();
+        Value::Tensor(TensorValue::new(dtype, Shape { dims: vec![2, 2] }, elements).unwrap())
+    }
+
+    #[test]
+    fn cholesky_derivatives_match_hermitian_finite_differences_and_pairing() {
+        let f = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![multi_ad_equation(Primitive::Cholesky, &[0], &[1])],
+        );
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let complex = is_complex_dtype(dtype);
+            let imaginary = if complex { 1.0 } else { 0.0 };
+            let low_precision = matches!(dtype, DType::F32 | DType::Complex64);
+            let epsilon = if low_precision { 2e-3 } else { 1e-5 };
+            let tolerance = if low_precision { 3e-3 } else { 1e-8 };
+            let pairing_tolerance = if low_precision { 5e-5 } else { 1e-11 };
+            let data = [(4.0, 0.0), (1.0, imaginary), (1.0, -imaginary), (3.0, 0.0)];
+            let weights = [
+                (1.0, 0.5 * imaginary),
+                (-7.0, 2.0 * imaginary),
+                (2.0, 3.0 * imaginary),
+                (4.0, -0.75 * imaginary),
+            ];
+            let a = cholesky_ad_test_matrix(dtype, &data);
+            let cotangent = cholesky_ad_test_matrix(dtype, &weights);
+            let avals = symbolic_input_avals(std::slice::from_ref(&a));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let eager_reverse = vjp_jaxpr_multi(
+                &f,
+                std::slice::from_ref(&a),
+                std::slice::from_ref(&cotangent),
+            )
+            .unwrap();
+            let staged_reverse =
+                fj_interpreters::eval_jaxpr(&reverse, &[a.clone(), cotangent.clone()]).unwrap();
+            for gradient in [&eager_reverse[0], &staged_reverse[0]] {
+                assert_eq!(gradient.dtype(), dtype);
+                assert_eq!(
+                    gradient.as_tensor().unwrap().shape,
+                    a.as_tensor().unwrap().shape
+                );
+            }
+            let eager_gradient = extract_complex_elems(&eager_reverse[0]).unwrap();
+            let staged_gradient = extract_complex_elems(&staged_reverse[0]).unwrap();
+            for ((real, imag), (expected_real, expected_imag)) in
+                eager_gradient.iter().zip(&staged_gradient)
+            {
+                assert!((real - expected_real).hypot(imag - expected_imag) < pairing_tolerance);
+            }
+            let mut directions = vec![
+                [
+                    (1.0, 0.0),
+                    (2.0, 3.0 * imaginary),
+                    (2.0, -3.0 * imaginary),
+                    (4.0, 0.0),
+                ],
+                [(1.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+                [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0)],
+                [(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (0.0, 0.0)],
+            ];
+            if complex {
+                directions.push([(0.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.0, 0.0)]);
+            }
+            let pairing = |left: &[(f64, f64)], right: &[(f64, f64)]| -> f64 {
+                left.iter()
+                    .zip(right)
+                    .map(|((lr, li), (rr, ri))| lr * rr - li * ri)
+                    .sum()
+            };
+            for direction in directions {
+                let da = cholesky_ad_test_matrix(dtype, &direction);
+                let direct = jvp(&f, std::slice::from_ref(&a), std::slice::from_ref(&da)).unwrap();
+                let staged = fj_interpreters::eval_jaxpr(&forward, &[a.clone(), da]).unwrap();
+                let shifted = |step: f64| {
+                    let values = data
+                        .iter()
+                        .zip(direction)
+                        .map(|(&(real, imag), (dr, di))| (real + step * dr, imag + step * di))
+                        .collect::<Vec<_>>();
+                    eval_primitive(
+                        Primitive::Cholesky,
+                        &[cholesky_ad_test_matrix(dtype, &values)],
+                        &BTreeMap::new(),
+                    )
+                    .unwrap()
+                };
+                let plus = extract_complex_elems(&shifted(epsilon)).unwrap();
+                let minus = extract_complex_elems(&shifted(-epsilon)).unwrap();
+                let finite_difference = plus
+                    .iter()
+                    .zip(minus)
+                    .map(|(&(pr, pi), (mr, mi))| {
+                        ((pr - mr) / (2.0 * epsilon), (pi - mi) / (2.0 * epsilon))
+                    })
+                    .collect::<Vec<_>>();
+                for tangent in [&direct.tangents[0], &staged[1]] {
+                    assert_eq!(tangent.dtype(), dtype);
+                    let values = extract_complex_elems(tangent).unwrap();
+                    assert_eq!(values[1], (0.0, 0.0));
+                    assert_eq!(values[0].1, 0.0);
+                    assert_eq!(values[3].1, 0.0);
+                    for (&(real, imag), &(expected_real, expected_imag)) in
+                        values.iter().zip(&finite_difference)
+                    {
+                        assert!(
+                            (real - expected_real).hypot(imag - expected_imag) < tolerance,
+                            "{dtype:?} Cholesky JVP: ({real},{imag}) != ({expected_real},{expected_imag})"
+                        );
+                    }
+                    let forward_pairing = pairing(&weights, &values);
+                    for gradient in [&eager_gradient, &staged_gradient] {
+                        assert!(
+                            (forward_pairing - pairing(gradient, &direction)).abs()
+                                < pairing_tolerance,
+                            "{dtype:?} Cholesky JVP/VJP must agree under the complex bilinear pairing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cholesky_pullbacks_ignore_upper_and_imaginary_diagonal_cotangents() {
+        let f = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![multi_ad_equation(Primitive::Cholesky, &[0], &[1])],
+        );
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let a =
+                cholesky_ad_test_matrix(dtype, &[(4.0, 0.0), (1.0, 1.0), (1.0, -1.0), (3.0, 0.0)]);
+            let clean =
+                cholesky_ad_test_matrix(dtype, &[(1.0, 0.0), (0.0, 0.0), (2.0, 3.0), (4.0, 0.0)]);
+            let poison = cholesky_ad_test_matrix(
+                dtype,
+                &[
+                    (1.0, f64::NAN),
+                    (f64::NAN, f64::NAN),
+                    (2.0, 3.0),
+                    (4.0, f64::NAN),
+                ],
+            );
+            let expected = vjp_jaxpr_multi(&f, std::slice::from_ref(&a), &[clean]).unwrap();
+            let direct =
+                vjp_jaxpr_multi(&f, std::slice::from_ref(&a), std::slice::from_ref(&poison))
+                    .unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(
+                &f,
+                &[0],
+                &symbolic_input_avals(std::slice::from_ref(&a)),
+            )
+            .unwrap();
+            let staged = fj_interpreters::eval_jaxpr(&reverse, &[a, poison]).unwrap();
+            let expected = extract_complex_elems(&expected[0]).unwrap();
+            for gradient in [&direct[0], &staged[0]] {
+                assert_eq!(gradient.dtype(), dtype);
+                for ((real, imag), &(expected_real, expected_imag)) in
+                    extract_complex_elems(gradient)
+                        .unwrap()
+                        .iter()
+                        .zip(&expected)
+                {
+                    assert!((real - expected_real).hypot(imag - expected_imag) < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cholesky_derivatives_preserve_empty_shapes_and_reject_mismatched_seeds() {
+        let f = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![multi_ad_equation(Primitive::Cholesky, &[0], &[1])],
+        );
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let empty =
+                Value::Tensor(TensorValue::new(dtype, Shape { dims: vec![0, 0] }, vec![]).unwrap());
+            let avals = symbolic_input_avals(std::slice::from_ref(&empty));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let direct_forward = jvp(
+                &f,
+                std::slice::from_ref(&empty),
+                std::slice::from_ref(&empty),
+            )
+            .unwrap();
+            let direct_reverse = vjp_jaxpr_multi(
+                &f,
+                std::slice::from_ref(&empty),
+                std::slice::from_ref(&empty),
+            )
+            .unwrap();
+            let staged_forward =
+                fj_interpreters::eval_jaxpr(&forward, &[empty.clone(), empty.clone()]).unwrap();
+            let staged_reverse =
+                fj_interpreters::eval_jaxpr(&reverse, &[empty.clone(), empty.clone()]).unwrap();
+            for output in [
+                &direct_forward.tangents[0],
+                &direct_reverse[0],
+                &staged_forward[1],
+                &staged_reverse[0],
+            ] {
+                assert_eq!(output.dtype(), dtype);
+                assert_eq!(output.as_tensor().unwrap().shape.dims, [0, 0]);
+                assert!(output.as_tensor().unwrap().elements.is_empty());
+            }
+            let wrong_shape =
+                Value::Tensor(TensorValue::new(dtype, Shape::vector(0), vec![]).unwrap());
+            assert!(
+                cholesky_jvp(
+                    std::slice::from_ref(&empty),
+                    std::slice::from_ref(&wrong_shape)
+                )
+                .is_err()
+            );
+            assert!(cholesky_vjp(std::slice::from_ref(&empty), &wrong_shape).is_err());
         }
     }
 

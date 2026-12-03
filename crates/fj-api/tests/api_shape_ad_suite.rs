@@ -1685,6 +1685,150 @@ fn full_rank_lstsq_jvp_and_vjp_preserve_repeated_singular_directions() {
 }
 
 #[test]
+fn cholesky_hermitian_model_gradients_compose_through_jit_vmap_and_higher_orders() {
+    // Re(sum(G * chol(A + tD))) exercises the complex bilinear cotangent
+    // convention while t follows a real Hermitian direction. Its independent
+    // 2x2 closed form also supplies a second-derivative finite-difference oracle.
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1), VarId(2), VarId(3)],
+        vec![],
+        vec![VarId(9)],
+        vec![
+            equation(Primitive::Mul, &[1, 3], 4),
+            equation(Primitive::Add, &[0, 4], 5),
+            equation(Primitive::Cholesky, &[5], 6),
+            equation(Primitive::Mul, &[6, 2], 7),
+            equation(Primitive::Real, &[7], 8),
+            equation(Primitive::ReduceSum, &[8], 9),
+        ],
+    );
+    for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+        let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+        let mut loss = loss.clone();
+        if !complex {
+            loss.equations[4].primitive = Primitive::Copy;
+        }
+        let low_precision = matches!(dtype, DType::F32 | DType::Complex64);
+        let real_dtype = if low_precision {
+            DType::F32
+        } else {
+            DType::F64
+        };
+        let imaginary = if complex { 1.0 } else { 0.0 };
+        let tolerance = if low_precision { 3e-4 } else { 2e-5 };
+        let matrix = |entries: &[(f64, f64)]| {
+            let elements = entries
+                .iter()
+                .map(|&(real, imag)| match dtype {
+                    DType::F32 => Literal::from_f32(real as f32),
+                    DType::F64 => Literal::from_f64(real),
+                    DType::Complex64 => Literal::from_complex64(real as f32, imag as f32),
+                    DType::Complex128 => Literal::from_complex128(real, imag),
+                    _ => unreachable!(),
+                })
+                .collect();
+            Value::Tensor(TensorValue::new(dtype, Shape { dims: vec![2, 2] }, elements).unwrap())
+        };
+        let a = matrix(&[(4.0, 0.0), (1.0, imaginary), (1.0, -imaginary), (3.0, 0.0)]);
+        let direction = matrix(&[
+            (1.0, 0.0),
+            (2.0, 3.0 * imaginary),
+            (2.0, -3.0 * imaginary),
+            (4.0, 0.0),
+        ]);
+        let weights = matrix(&[
+            (1.0, 0.5 * imaginary),
+            (-7.0, 2.0 * imaginary),
+            (2.0, 3.0 * imaginary),
+            (4.0, -0.75 * imaginary),
+        ]);
+        let oracle = |t: f64| {
+            let l00 = (4.0 + t).sqrt();
+            let l10_real = (1.0 + 2.0 * t) / l00;
+            let l10_imag = -imaginary * (1.0 + 3.0 * t) / l00;
+            let l11 = (3.0 + 4.0 * t - l10_real.powi(2) - l10_imag.powi(2)).sqrt();
+            l00 + 2.0 * l10_real - 3.0 * imaginary * l10_imag + 4.0 * l11
+        };
+        let first = |t| (oracle(t + 1e-5) - oracle(t - 1e-5)) / 2e-5;
+        let t = 0.2;
+        let second = (oracle(t + 1e-3) - 2.0 * oracle(t) + oracle(t - 1e-3)) / 1e-6;
+        let args = vec![
+            a.clone(),
+            direction.clone(),
+            weights.clone(),
+            product_scalar(real_dtype, t),
+        ];
+        let check = |value: &Value, expected: f64| {
+            assert_eq!(value.dtype(), real_dtype);
+            let actual = value.as_f64_scalar().unwrap();
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "{dtype:?} Cholesky model derivative: {actual} != {expected}"
+            );
+        };
+        check(&jit(loss.clone()).call(args.clone()).unwrap()[0], oracle(t));
+        let eager = grad(loss.clone())
+            .with_argnums(&[3])
+            .call(args.clone())
+            .unwrap();
+        check(&eager[0], first(t));
+        let compiled = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+            .with_grad_argnums(&[3])
+            .with_finite_diff_grad_fallback(false)
+            .call_with_evidence(args.clone())
+            .unwrap();
+        check(&compiled.outputs[0], first(t));
+        compiled.composition_proof.verify().unwrap();
+
+        let avals = input_avals(&args);
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[3], &avals).unwrap();
+        let zero = matrix(&[(0.0, 0.0); 4]);
+        let seeded = args
+            .iter()
+            .cloned()
+            .chain([
+                zero.clone(),
+                zero.clone(),
+                zero,
+                product_scalar(real_dtype, 1.0),
+            ])
+            .collect();
+        check(&jit(hvp).call(seeded).unwrap()[0], second);
+        let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[3], &avals).unwrap();
+        let second_gradient = fj_api::build_grad_jaxpr_with_avals(&gradient, &[3], &avals).unwrap();
+        check(&jit(second_gradient).call(args).unwrap()[0], second);
+
+        // Shared complex matrices and a mapped real parameter require batching
+        // the factorization and both triangular solves emitted by its pullback.
+        let parameters = [0.1, t];
+        let mapped = compose(
+            loss.clone(),
+            vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+        )
+        .with_grad_argnums(&[3])
+        .with_vmap_in_axes("none,none,none,0")
+        .with_vmap_out_axes("0")
+        .with_finite_diff_grad_fallback(false)
+        .call(vec![
+            a,
+            direction,
+            weights,
+            tensor(real_dtype, &[2], &parameters),
+        ])
+        .unwrap();
+        assert_eq!(mapped[0].dtype(), real_dtype);
+        assert_eq!(mapped[0].as_tensor().unwrap().shape.dims, [2]);
+        for (actual, parameter) in numbers(&mapped[0]).into_iter().zip(parameters) {
+            assert!(
+                (actual - first(parameter)).abs() < tolerance,
+                "{dtype:?} batched Cholesky model derivative: {actual} != {}",
+                first(parameter)
+            );
+        }
+    }
+}
+
+#[test]
 fn complex_rectangular_lstsq_differentiates_matrix_phase_and_residual() {
     for dtype in [DType::Complex64, DType::Complex128] {
         let array = |dims: &[u32], pairs: &[(f64, f64)]| {
