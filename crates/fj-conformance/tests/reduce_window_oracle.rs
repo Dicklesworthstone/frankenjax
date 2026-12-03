@@ -961,11 +961,9 @@ fn property_reduce_window_preserves_float_dtypes() {
 
 #[test]
 fn reduce_window_rejects_unknown_reduce_op() {
-    // reduce_window implements only sum/max/min. An unknown reduce_op ("mul"/"prod" or a
-    // typo) must fail closed, not silently fall through to the sum accumulator (the
-    // combiner's `_ => wrapping_add` default would otherwise compute a wrong result).
+    // An unknown reducer must fail closed rather than silently compute a sum.
     let input = make_f64_tensor(&[5], vec![1.0, 2.0, 3.0, 4.0, 5.0]);
-    let params = window_params("mul", "2", "1", "valid");
+    let params = window_params("mean", "2", "1", "valid");
     let err = eval_primitive(Primitive::ReduceWindow, &[input], &params)
         .expect_err("unknown reduce_window reduce_op must be rejected");
     let msg = err.to_string();
@@ -973,4 +971,16 @@ fn reduce_window_rejects_unknown_reduce_op() {
         msg.contains("reduce_op") || msg.contains("reduce_window"),
         "unexpected error for unknown reduce_op: {err:?}"
     );
+}
+
+#[test]
+fn reduce_window_product_aliases_compute_products() {
+    let input = make_f64_tensor(&[5], vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    let expected = make_f64_tensor(&[4], vec![2.0, 6.0, 12.0, 20.0]);
+    for reduce_op in ["prod", "mul"] {
+        let params = window_params(reduce_op, "2", "1", "valid");
+        let result = eval_primitive(Primitive::ReduceWindow, &[input.clone()], &params)
+            .expect("both product aliases must be supported");
+        assert_eq!(result, expected, "reduce_op={reduce_op}");
+    }
 }

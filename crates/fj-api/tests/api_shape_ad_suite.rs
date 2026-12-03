@@ -98,6 +98,76 @@ fn traced_dilated_pooling_composes_with_jit_vmap_and_grad() {
 }
 
 #[test]
+fn traced_explicit_dilated_pooling_gradients_compose_with_jit_and_vmap() {
+    for dtype in [DType::F32, DType::F64] {
+        for (reducer, expected_loss, expected, second) in [
+            ("sum", 4.0, [-0.5, 1.0, 2.0], [-0.5, 1.0, 2.0]),
+            ("max", 5.0, [-0.5, 0.0, 2.0], [0.5, 1.0, 0.0]),
+            ("min", 0.0, [0.5, 1.0, 0.0], [-0.5, 0.0, 2.0]),
+            ("prod", -3.0, [1.5, 4.0, -2.0], [-3.5, 4.0, 8.0]),
+        ] {
+            // Explicit low padding and both dilations give the windows
+            // [x0], [x0,x1], [x1,x2]. Nonuniform weights expose shifted adjoints.
+            let loss = fj_api::make_jaxpr_fallible(
+                |xs| {
+                    let pooled = xs[0].reduce_window_dilated(
+                        reducer,
+                        &[2],
+                        &[2],
+                        "EXPLICIT:2,1",
+                        &[2],
+                        &[2],
+                    )?;
+                    Ok(vec![pooled.mul_op(&xs[1])?.reduce_sum(None)?])
+                },
+                vec![
+                    fj_api::ShapedArray {
+                        dtype,
+                        shape: Shape::vector(3),
+                    };
+                    2
+                ],
+            )
+            .unwrap()
+            .into_executable_jaxpr();
+            let weights = tensor(dtype, &[3], &[0.5, -1.0, 2.0]);
+            let inputs = vec![tensor(dtype, &[3], &[2.0, -1.0, 3.0]), weights.clone()];
+            assert_values(
+                &jit(loss.clone()).call(inputs.clone()).unwrap()[0],
+                &[expected_loss],
+            );
+            let eager = grad(loss.clone())
+                .with_argnums(&[0])
+                .call(inputs.clone())
+                .unwrap();
+            assert_values(&eager[0], &expected);
+            let compiled = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+                .with_grad_argnums(&[0])
+                .with_finite_diff_grad_fallback(false)
+                .call(inputs)
+                .unwrap();
+            assert_eq!(compiled[0].dtype(), dtype);
+            assert_values(&compiled[0], &expected);
+
+            let mapped = compose(loss, vec![Transform::Jit, Transform::Vmap, Transform::Grad])
+                .with_grad_argnums(&[0])
+                .with_vmap_in_axes("0,none")
+                .with_vmap_out_axes("0")
+                .with_finite_diff_grad_fallback(false)
+                .call(vec![
+                    tensor(dtype, &[2, 3], &[2.0, -1.0, 3.0, -2.0, 4.0, 1.0]),
+                    weights,
+                ])
+                .unwrap();
+            assert_eq!(mapped[0].dtype(), dtype);
+            assert_eq!(mapped[0].as_tensor().unwrap().shape.dims, [2, 3]);
+            let expected = expected.into_iter().chain(second).collect::<Vec<_>>();
+            assert_values(&mapped[0], &expected);
+        }
+    }
+}
+
+#[test]
 fn default_hessian_preserves_large_f32_parameter_and_bias_curvature() {
     // A 1e-5 finite-difference step disappears at this F32 magnitude. The
     // larger case also exceeds the old graph-size threshold for exact AD.

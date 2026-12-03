@@ -7514,7 +7514,7 @@ fn vjp_reduce_window(
         .map(|d| *d as usize)
         .collect();
     let out_dims: Vec<usize> = g_tensor.shape.dims.iter().map(|d| *d as usize).collect();
-    // SAME-padding low offsets (using the effective dilated window); the forward maps
+    // Padding low offsets (using the effective dilated window); the forward maps
     // output tap (out,win) to input out*stride + win*dilation - pad_low, so the
     // gradient must scatter to the same positions.
     let pad_lows = reduce_window_grad_pad_lows(
@@ -7524,7 +7524,7 @@ fn vjp_reduce_window(
         &window_dims,
         &window_dilation,
         &strides,
-    );
+    )?;
 
     let total_input = ad_checked_usize_product("reduce_window input", &input_dims)?;
 
@@ -7842,7 +7842,7 @@ fn jvp_reduce_window_prod(
         &window_dims,
         &window_dilation,
         &strides,
-    );
+    )?;
 
     let input_cow = vjp_extract_dense_f64(input_tensor);
     let input_vals: &[f64] = &input_cow;
@@ -7977,7 +7977,7 @@ fn jvp_reduce_window_select(
         &window_dims,
         &window_dilation,
         &strides,
-    );
+    )?;
 
     let input_cow = vjp_extract_dense_f64(input_tensor);
     let input_vals: &[f64] = &input_cow;
@@ -8032,11 +8032,7 @@ fn jvp_reduce_window_select(
     Ok(Value::Tensor(out))
 }
 
-/// SAME/SAME_LOWER low-padding per dim for a reduce_window gradient, matching the
-/// fj-lax forward geometry (reduce_window_same_geometry): pad_total =
-/// (out-1)*stride + window - input; pad_low = pad_total/2 (SAME) or ceil/2
-/// (SAME_LOWER). VALID (and any other) padding gives all-zero offsets.
-/// Parse `window_dilation` for a reduce_window gradient as `rank` per-dim factors
+/// Parse `base_dilation` for a reduce_window gradient as `rank` per-dim factors
 /// (absent => all 1s; a single value broadcasts). Matches the fj-lax forward parse.
 fn parse_reduce_window_base_dilation(params: &BTreeMap<String, String>, rank: usize) -> Vec<usize> {
     let parsed: Vec<usize> = params
@@ -8079,14 +8075,48 @@ fn reduce_window_grad_pad_lows(
     window_dims: &[usize],
     window_dilation: &[usize],
     strides: &[usize],
-) -> Vec<usize> {
+) -> Result<Vec<usize>, AdError> {
     let p = padding.trim();
+    if p.eq_ignore_ascii_case("valid") {
+        return Ok(vec![0; input_dims.len()]);
+    }
     let lower = p.eq_ignore_ascii_case("same_lower");
     let same = lower || p.eq_ignore_ascii_case("same");
     if !same {
-        return vec![0; input_dims.len()];
+        // Match the primal's explicit per-axis (low, high) parser. The low
+        // offset locates every tap; high padding affects only output shape.
+        // Treating explicit padding as VALID shifts both JVPs and VJPs.
+        let body = p
+            .strip_prefix("EXPLICIT:")
+            .or_else(|| p.strip_prefix("explicit:"))
+            .unwrap_or(p);
+        let invalid = || {
+            AdError::EvalFailed(format!(
+                "reduce_window explicit padding must contain {} non-negative low/high pairs: {padding:?}",
+                input_dims.len()
+            ))
+        };
+        let numbers = body
+            .split(|ch: char| !(ch.is_ascii_digit() || ch == '-'))
+            .filter(|part| !part.is_empty())
+            .map(str::parse::<isize>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid())?;
+        if numbers.is_empty() || numbers.len() != 2 * input_dims.len() {
+            return Err(invalid());
+        }
+        return numbers
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| {
+                let low = usize::try_from(low).map_err(|_| invalid())?;
+                usize::try_from(high).map_err(|_| invalid())?;
+                Ok(low)
+            })
+            .collect();
     }
-    (0..input_dims.len())
+    Ok((0..input_dims.len())
         .map(|d| {
             // SAME geometry uses the effective (dilated) window extent (w-1)*d+1.
             let eff_window = (window_dims[d].max(1) - 1) * window_dilation[d] + 1;
@@ -8094,7 +8124,7 @@ fn reduce_window_grad_pad_lows(
             let total = covered.saturating_sub(input_dims[d]);
             if lower { total.div_ceil(2) } else { total / 2 }
         })
-        .collect()
+        .collect())
 }
 
 /// Compute the flat input index for a given output position and window offset.
@@ -32472,6 +32502,194 @@ mod tests {
                     gx[j]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reduce_window_explicit_padding_derivatives_match_finite_differences() {
+        for (dims, window, strides, base_dilation, window_dilation, padding) in [
+            (vec![4], "3", "1", "1", "1", "EXPLICIT:2,0"),
+            (vec![4], "2", "2", "2", "2", "(2,1)"),
+            (vec![4], "3", "1", "2", "1", "explicit:1,0"),
+            (vec![2, 3], "2,2", "1,2", "1,2", "1,2", "((1,0),(0,2))"),
+        ] {
+            let count = dims.iter().map(|&dim| dim as usize).product::<usize>();
+            let data = [1.25, -2.0, 3.5, 0.75, -1.5, 2.25][..count].to_vec();
+            let direction = (0..count)
+                .map(|index| (index as f64 + 1.0) * if index % 2 == 0 { 0.125 } else { -0.25 })
+                .collect::<Vec<_>>();
+            let input = |values: &[f64]| {
+                Value::Tensor(
+                    TensorValue::new_f64_values(Shape { dims: dims.clone() }, values.to_vec())
+                        .unwrap(),
+                )
+            };
+            for reduce_op in ["sum", "max", "min", "prod"] {
+                let params = BTreeMap::from([
+                    ("window_dimensions".to_owned(), window.to_owned()),
+                    ("window_strides".to_owned(), strides.to_owned()),
+                    ("base_dilation".to_owned(), base_dilation.to_owned()),
+                    ("window_dilation".to_owned(), window_dilation.to_owned()),
+                    ("padding".to_owned(), padding.to_owned()),
+                    ("reduce_op".to_owned(), reduce_op.to_owned()),
+                ]);
+                let evaluate = |values: &[f64]| {
+                    eval_primitive(Primitive::ReduceWindow, &[input(values)], &params).unwrap()
+                };
+                let primal = evaluate(&data);
+                let output = primal.as_tensor().unwrap();
+                assert!(
+                    tensor_f64_values(&primal)
+                        .iter()
+                        .all(|value| value.is_finite())
+                );
+                let weights = (0..output.elements.len())
+                    .map(|index| (index as f64 + 1.0) * if index % 2 == 0 { 0.5 } else { -0.25 })
+                    .collect::<Vec<_>>();
+                let cotangent = Value::Tensor(
+                    TensorValue::new_f64_values(output.shape.clone(), weights.clone()).unwrap(),
+                );
+                let gradient = vjp_single(
+                    Primitive::ReduceWindow,
+                    &[input(&data)],
+                    &cotangent,
+                    &params,
+                )
+                .unwrap();
+                assert_eq!(gradient[0].as_tensor().unwrap().shape.dims, dims);
+                let gradient = tensor_f64_values(&gradient[0]);
+                let loss = |values: &[f64]| -> f64 {
+                    tensor_f64_values(&evaluate(values))
+                        .iter()
+                        .zip(&weights)
+                        .map(|(value, weight)| value * weight)
+                        .sum()
+                };
+                let epsilon = 1e-6;
+                for index in 0..count {
+                    let (mut plus, mut minus) = (data.clone(), data.clone());
+                    plus[index] += epsilon;
+                    minus[index] -= epsilon;
+                    let expected = (loss(&plus) - loss(&minus)) / (2.0 * epsilon);
+                    assert!(
+                        (gradient[index] - expected).abs() < 1e-6,
+                        "{reduce_op} {padding} {dims:?} VJP[{index}]: {} != {expected}",
+                        gradient[index]
+                    );
+                }
+
+                let tangent = jvp_rule(
+                    Primitive::ReduceWindow,
+                    &[input(&data)],
+                    &[input(&direction)],
+                    &params,
+                )
+                .unwrap();
+                assert_eq!(tangent.as_tensor().unwrap().shape, output.shape);
+                let tangent = tensor_f64_values(&tangent);
+                let plus = data
+                    .iter()
+                    .zip(&direction)
+                    .map(|(value, direction)| value + epsilon * direction)
+                    .collect::<Vec<_>>();
+                let minus = data
+                    .iter()
+                    .zip(&direction)
+                    .map(|(value, direction)| value - epsilon * direction)
+                    .collect::<Vec<_>>();
+                for ((actual, plus), minus) in tangent
+                    .iter()
+                    .zip(tensor_f64_values(&evaluate(&plus)))
+                    .zip(tensor_f64_values(&evaluate(&minus)))
+                {
+                    let expected = (plus - minus) / (2.0 * epsilon);
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "{reduce_op} {padding} {dims:?} JVP: {actual} != {expected}"
+                    );
+                }
+                let forward_pairing: f64 = tangent.iter().zip(&weights).map(|(a, b)| a * b).sum();
+                let reverse_pairing: f64 =
+                    gradient.iter().zip(&direction).map(|(a, b)| a * b).sum();
+                assert!(
+                    (forward_pairing - reverse_pairing).abs() < 1e-12,
+                    "{reduce_op} {padding} JVP/VJP must be transposes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_window_explicit_padding_only_windows_have_zero_derivative() {
+        for dtype in [DType::F32, DType::F64] {
+            let vector = |values: &[f64]| {
+                Value::Tensor(
+                    TensorValue::new(
+                        dtype,
+                        Shape::vector(values.len() as u32),
+                        values
+                            .iter()
+                            .map(|&value| literal_from_f64_for_dtype(dtype, value))
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+            };
+            for reduce_op in ["sum", "max", "min", "prod"] {
+                // The first two windows contain only padding; the last reads x0.
+                let params = BTreeMap::from([
+                    ("window_dimensions".to_owned(), "2".to_owned()),
+                    ("padding".to_owned(), "EXPLICIT:3,0".to_owned()),
+                    ("reduce_op".to_owned(), reduce_op.to_owned()),
+                ]);
+                let gradient = vjp_single(
+                    Primitive::ReduceWindow,
+                    &[vector(&[2.0])],
+                    &vector(&[2.0, -3.0, 5.0]),
+                    &params,
+                )
+                .unwrap();
+                assert_eq!(gradient[0].dtype(), dtype);
+                assert_eq!(tensor_f64_values(&gradient[0]), [5.0]);
+                let tangent = jvp_rule(
+                    Primitive::ReduceWindow,
+                    &[vector(&[2.0])],
+                    &[vector(&[7.0])],
+                    &params,
+                )
+                .unwrap();
+                assert_eq!(tangent.dtype(), dtype);
+                assert_eq!(tensor_f64_values(&tangent), [0.0, 0.0, 7.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_window_explicit_padding_vjp_rejects_invalid_pairs() {
+        for padding in ["", "mirror", "EXPLICIT:-1,0", "1,-1", "1", "1,0,0,0"] {
+            let params = BTreeMap::from([
+                ("window_dimensions".to_owned(), "2".to_owned()),
+                ("padding".to_owned(), padding.to_owned()),
+            ]);
+            let input = f64_tensor_1d(&[1.0, 2.0, 3.0]);
+            assert!(
+                eval_primitive(
+                    Primitive::ReduceWindow,
+                    std::slice::from_ref(&input),
+                    &params
+                )
+                .is_err()
+            );
+            assert!(
+                vjp_single(
+                    Primitive::ReduceWindow,
+                    &[input],
+                    &f64_tensor_1d(&[1.0, 2.0, 3.0]),
+                    &params,
+                )
+                .is_err(),
+                "invalid explicit padding {padding:?} must not become VALID in the transpose"
+            );
         }
     }
 
