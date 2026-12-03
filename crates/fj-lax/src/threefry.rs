@@ -910,6 +910,11 @@ pub fn random_logistic(key: PRNGKey, count: usize, loc: f64, scale: f64) -> Vec<
 /// which is exactly the biased float-cast approach JAX rejects and diverged
 /// from JAX per-sample. `random_split` and `random_bits` are both oracle-pinned
 /// to JAX (see `random_determinism` fixtures), so this is bit-exact for int32.
+///
+/// Intervals wider than `u32::MAX` use the same reduction with 64-bit words.
+/// Each word concatenates the two ThreeFry outputs, as in JAX's partitionable
+/// 64-bit random-bit stream. Narrow intervals retain the established 32-bit
+/// stream, including intervals shifted outside the int32 range.
 #[must_use]
 pub fn random_randint(key: PRNGKey, count: usize, minval: i64, maxval: i64) -> Vec<i64> {
     // JAX: span = 1 when maxval <= minval, so every sample reduces to minval.
@@ -917,11 +922,32 @@ pub fn random_randint(key: PRNGKey, count: usize, minval: i64, maxval: i64) -> V
         return vec![minval; count];
     }
     let (k1, k2) = random_split(key);
+    // The positive mathematical difference may exceed i64::MAX, but it always
+    // fits u64 for two ordered i64 endpoints.
+    let span = maxval.wrapping_sub(minval) as u64;
+    if span > u64::from(u32::MAX) {
+        let half = (1_u64 << 32) % span;
+        let multiplier = half.wrapping_mul(half) % span;
+        return (0..count)
+            .map(|index| {
+                let counter = index as u64;
+                let data = [(counter >> 32) as u32, counter as u32];
+                let [hi0, hi1] = threefry2x32(k1.0, data);
+                let [lo0, lo1] = threefry2x32(k2.0, data);
+                let higher = (u64::from(hi0) << 32) | u64::from(hi1);
+                let lower = (u64::from(lo0) << 32) | u64::from(lo1);
+                let offset = (higher % span)
+                    .wrapping_mul(multiplier)
+                    .wrapping_add(lower % span)
+                    % span;
+                minval.wrapping_add(offset as i64)
+            })
+            .collect();
+    }
     let higher = generate_u32_bits(k1, count);
     let lower = generate_u32_bits(k2, count);
 
-    // span fits u32: maxval/minval are int32-range, so 0 < maxval - minval < 2^32.
-    let span = (maxval - minval) as u32;
+    let span = span as u32;
     // multiplier = 2^32 mod span, computed as (2^16 mod span)^2 mod span with a
     // wrapping u32 multiply (the square overflows u32 for span > 2^16).
     let half = (1u32 << 16) % span;
@@ -3201,6 +3227,68 @@ mod tests {
         let c = random_randint(random_key(2), 64, 0, 1000);
         assert_eq!(a, b, "randint must be deterministic per key");
         assert_ne!(a, c, "different keys should produce different draws");
+    }
+
+    #[test]
+    fn test_randint_full_width_intervals() {
+        let key = random_key(42);
+        // Fixed vectors from an independent scalar ThreeFry reference, checked
+        // against the existing key/split/fold_in oracle fixtures first.
+        assert_eq!(
+            random_randint(key, 8, 0, 1_i64 << 32),
+            [
+                129_218_101,
+                1_168_365_246,
+                567_757_975,
+                289_976_367,
+                3_895_272_353,
+                714_897_346,
+                3_471_455_040,
+                68_019_029,
+            ]
+        );
+        assert_eq!(
+            random_randint(key, 8, i64::MIN, i64::MAX),
+            [
+                4_466_307_427_195_926_069,
+                869_870_568_124_700_350,
+                -8_118_644_187_909_895_017,
+                -3_282_265_486_791_233_489,
+                8_391_861_063_664_870_305,
+                -7_402_815_350_181_693_502,
+                2_287_330_264_825_344_832,
+                -6_986_408_543_380_446_379,
+            ]
+        );
+
+        for (minval, maxval) in [
+            (0, 1_i64 << 32),
+            (-(1_i64 << 62), (1_i64 << 62) + 17),
+            (i64::MIN, i64::MAX),
+            (i64::MIN, i64::MIN + 17),
+            (i64::MAX - 17, i64::MAX),
+        ] {
+            let values = random_randint(key, 257, minval, maxval);
+            assert!(
+                values
+                    .iter()
+                    .all(|&value| (minval..maxval).contains(&value))
+            );
+            assert_eq!(values, random_randint(key, 257, minval, maxval));
+        }
+        assert_eq!(
+            random_randint(key, 8, i64::MAX - 16, i64::MAX),
+            random_randint(key, 8, 0, 16)
+                .into_iter()
+                .map(|value| i64::MAX - 16 + value)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            random_randint(key, 3, i64::MIN, i64::MIN + 1),
+            [i64::MIN; 3]
+        );
+        assert!(random_randint(key, 0, i64::MIN, i64::MAX).is_empty());
+        assert_eq!(random_randint(key, 3, i64::MAX, i64::MIN), [i64::MAX; 3]);
     }
 
     #[test]
