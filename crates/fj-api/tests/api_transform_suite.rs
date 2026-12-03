@@ -2782,7 +2782,7 @@ fn grouped_attention_keeps_batches_heads_and_masks_independent() {
         assert_eq!(out.shape.dims, shape(4));
         let data = out.to_f64_vec().unwrap();
         let expected = [2.0, 3.0, 13.0, 12.0, 0.0, 0.0, 10.0, 10.0];
-        for (batch_id, row) in data.chunks_exact(8).enumerate() {
+        for (batch_id, row) in data.as_chunks::<8>().0.iter().enumerate() {
             for (&actual, reference) in row.iter().zip(expected) {
                 assert!((actual - (reference + 100.0 * batch_id as f64)).abs() < 1e-10);
             }

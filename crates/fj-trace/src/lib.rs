@@ -2842,118 +2842,20 @@ impl SimpleTraceContext {
                 let input = &inputs[0];
                 let rank = input.shape.rank();
 
-                // Parse window_dimensions with strict validation
-                let window_dims: Vec<usize> = if let Some(s) = params.get("window_dimensions") {
-                    let parsed: Result<Vec<usize>, _> = s
-                        .split(',')
-                        .map(|x| {
-                            x.trim()
-                                .parse::<usize>()
-                                .map_err(|_| format!("invalid window_dimensions token: '{x}'"))
-                        })
-                        .collect();
-                    let dims = parsed.map_err(|e| TraceError::ShapeInferenceFailed {
-                        primitive,
-                        detail: e,
-                    })?;
-                    if dims.len() != rank {
-                        return Err(TraceError::ShapeInferenceFailed {
-                            primitive,
-                            detail: format!(
-                                "window_dimensions length {} != input rank {rank}",
-                                dims.len()
-                            ),
-                        });
-                    }
-                    if dims.contains(&0) {
-                        return Err(TraceError::ShapeInferenceFailed {
-                            primitive,
-                            detail: "window_dimensions must be positive".to_owned(),
-                        });
-                    }
-                    dims
-                } else {
-                    vec![2; rank]
-                };
-
-                // Parse window_strides with strict validation
-                let strides: Vec<usize> = if let Some(s) = params.get("window_strides") {
-                    let parsed: Result<Vec<usize>, _> = s
-                        .split(',')
-                        .map(|x| {
-                            x.trim()
-                                .parse::<usize>()
-                                .map_err(|_| format!("invalid window_strides token: '{x}'"))
-                        })
-                        .collect();
-                    let st = parsed.map_err(|e| TraceError::ShapeInferenceFailed {
-                        primitive,
-                        detail: e,
-                    })?;
-                    if st.len() != rank {
-                        return Err(TraceError::ShapeInferenceFailed {
-                            primitive,
-                            detail: format!(
-                                "window_strides length {} != input rank {rank}",
-                                st.len()
-                            ),
-                        });
-                    }
-                    if st.contains(&0) {
-                        return Err(TraceError::ShapeInferenceFailed {
-                            primitive,
-                            detail: "window_strides must be positive".to_owned(),
-                        });
-                    }
-                    st
-                } else {
-                    vec![1; rank]
-                };
-
-                let padding = parse_reduce_window_padding_param(primitive, params)?;
-
-                // window_dilation (atrous pooling) IS supported by eval_reduce_window —
-                // infer the dilated output shape (effective window extent (w-1)*d+1).
-                // base_dilation (input dilation) is unsupported; reject it.
-                if params
-                    .get("base_dilation")
-                    .is_some_and(|v| v.split(',').any(|p| !matches!(p.trim(), "" | "1")))
-                {
+                let reduce_op = params.get("reduce_op").map(String::as_str).unwrap_or("sum");
+                if !matches!(reduce_op, "sum" | "add" | "prod" | "mul" | "max" | "min") {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
-                        detail: "reduce_window base_dilation is not supported".to_owned(),
+                        detail: format!("unsupported reduce_window reduce_op {reduce_op:?}"),
                     });
                 }
-                let window_dilation: Vec<usize> = if let Some(s) = params.get("window_dilation") {
-                    let parsed: Result<Vec<usize>, _> = s
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .map(|x| {
-                            x.parse::<usize>()
-                                .ok()
-                                .filter(|&v| v >= 1)
-                                .ok_or_else(|| format!("invalid window_dilation token: '{x}'"))
-                        })
-                        .collect();
-                    let wd = parsed.map_err(|e| TraceError::ShapeInferenceFailed {
-                        primitive,
-                        detail: e,
-                    })?;
-                    match wd.len() {
-                        0 => vec![1; rank],
-                        1 => vec![wd[0]; rank],
-                        n if n == rank => wd,
-                        n => {
-                            return Err(TraceError::ShapeInferenceFailed {
-                                primitive,
-                                detail: format!("window_dilation length {n} != input rank {rank}"),
-                            });
-                        }
-                    }
-                } else {
-                    vec![1; rank]
-                };
+                // Keep all four geometry vectors rank-exact, matching the evaluator.
+                let window_dims = parse_reduce_window_sizes(params, "window_dimensions", rank, 2)?;
+                let strides = parse_reduce_window_sizes(params, "window_strides", rank, 1)?;
+                let base_dilation = parse_reduce_window_sizes(params, "base_dilation", rank, 1)?;
+                let window_dilation =
+                    parse_reduce_window_sizes(params, "window_dilation", rank, 1)?;
+                let padding = parse_reduce_window_padding_param(primitive, params)?;
 
                 if let ReduceWindowPadding::Explicit(pairs) = &padding
                     && pairs.len() != rank
@@ -2969,11 +2871,39 @@ impl SimpleTraceContext {
                 let mut out_dims = Vec::with_capacity(rank);
                 for d in 0..rank {
                     let input_dim = input.shape.dims[d] as usize;
-                    let win = (window_dims[d].max(1) - 1) * window_dilation[d] + 1;
+                    let extent = |size: usize, dilation: usize| {
+                        if size == 0 {
+                            Ok(0)
+                        } else {
+                            (size - 1)
+                                .checked_mul(dilation)
+                                .and_then(|n| n.checked_add(1))
+                                .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                                    primitive,
+                                    detail: format!(
+                                        "reduce_window dilated extent overflow on axis {d}"
+                                    ),
+                                })
+                        }
+                    };
+                    let input_dim = extent(input_dim, base_dilation[d])?;
+                    let win = extent(window_dims[d], window_dilation[d])?;
                     let stride = strides[d];
                     let out_dim = match &padding {
                         ReduceWindowPadding::Same | ReduceWindowPadding::SameLower => {
-                            input_dim.div_ceil(stride)
+                            let output = input_dim.div_ceil(stride);
+                            if output > 0 {
+                                (output - 1)
+                                    .checked_mul(stride)
+                                    .and_then(|span| span.checked_add(win))
+                                    .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                                        primitive,
+                                        detail: format!(
+                                            "reduce_window SAME padding extent overflow on axis {d}"
+                                        ),
+                                    })?;
+                            }
+                            output
                         }
                         ReduceWindowPadding::Valid => {
                             if input_dim >= win {
@@ -2983,8 +2913,16 @@ impl SimpleTraceContext {
                             }
                         }
                         ReduceWindowPadding::Explicit(pairs) => {
-                            let (lo, hi) = pairs.get(d).copied().unwrap_or((0, 0));
-                            let padded = input_dim.saturating_add(lo).saturating_add(hi);
+                            let (lo, hi) = pairs[d];
+                            let padded = input_dim
+                                .checked_add(lo)
+                                .and_then(|n| n.checked_add(hi))
+                                .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                                    primitive,
+                                    detail: format!(
+                                        "reduce_window padded extent overflow on axis {d}"
+                                    ),
+                                })?;
                             if padded >= win {
                                 (padded - win) / stride + 1
                             } else {
@@ -2992,7 +2930,14 @@ impl SimpleTraceContext {
                             }
                         }
                     };
-                    out_dims.push(out_dim as u32);
+                    out_dims.push(u32::try_from(out_dim).map_err(|_| {
+                        TraceError::ShapeInferenceFailed {
+                            primitive,
+                            detail: format!(
+                                "reduce_window output dimension {out_dim} exceeds u32::MAX"
+                            ),
+                        }
+                    })?);
                 }
 
                 Ok(vec![ShapedArray {
@@ -3545,6 +3490,44 @@ enum ReduceWindowPadding {
     /// `ReduceWindowPadding::Explicit`. Output uses the valid formula on the padded
     /// size. Unlike conv, reduce_window pads ALL dims (one pair per tensor dim).
     Explicit(Vec<(usize, usize)>),
+}
+
+fn parse_reduce_window_sizes(
+    params: &BTreeMap<String, String>,
+    key: &str,
+    rank: usize,
+    default: usize,
+) -> Result<Vec<usize>, TraceError> {
+    let error = |detail| TraceError::ShapeInferenceFailed {
+        primitive: Primitive::ReduceWindow,
+        detail,
+    };
+    let Some(raw) = params.get(key) else {
+        return Ok(vec![default; rank]);
+    };
+    if raw.trim().is_empty() && rank == 0 {
+        return Ok(Vec::new());
+    }
+    let values = raw
+        .split(',')
+        .map(|token| {
+            let value = token
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| error(format!("invalid {key} token: '{token}'")))?;
+            if value == 0 {
+                return Err(error(format!("{key} must be positive")));
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() != rank {
+        return Err(error(format!(
+            "{key} length {} != input rank {rank}",
+            values.len()
+        )));
+    }
+    Ok(values)
 }
 
 fn parse_reduce_window_padding_param(
@@ -5986,19 +5969,49 @@ impl TracerRef {
     /// Windowed reduction / pooling (`Primitive::ReduceWindow`).
     pub fn reduce_window(
         &self,
-        mode: &str,
+        reduce_op: &str,
         window_dimensions: &[usize],
         window_strides: &[usize],
         padding: &str,
     ) -> Result<TracerRef, TraceError> {
+        self.reduce_window_dilated(
+            reduce_op,
+            window_dimensions,
+            window_strides,
+            padding,
+            &[],
+            &[],
+        )
+    }
+
+    /// Windowed reduction with operand and window dilation.
+    ///
+    /// Each nonempty geometry slice must contain one positive value per input
+    /// axis. Empty dilation slices select unit dilation. Holes in a dilated
+    /// operand use the reducer's identity, just like padding.
+    pub fn reduce_window_dilated(
+        &self,
+        reduce_op: &str,
+        window_dimensions: &[usize],
+        window_strides: &[usize],
+        padding: &str,
+        base_dilation: &[usize],
+        window_dilation: &[usize],
+    ) -> Result<TracerRef, TraceError> {
         let mut params = BTreeMap::new();
-        params.insert("mode".to_owned(), mode.to_owned());
+        params.insert("reduce_op".to_owned(), reduce_op.to_owned());
         params.insert(
             "window_dimensions".to_owned(),
             join_slice(window_dimensions),
         );
         params.insert("window_strides".to_owned(), join_slice(window_strides));
         params.insert("padding".to_owned(), padding.to_owned());
+        if !base_dilation.is_empty() {
+            params.insert("base_dilation".to_owned(), join_slice(base_dilation));
+        }
+        if !window_dilation.is_empty() {
+            params.insert("window_dilation".to_owned(), join_slice(window_dilation));
+        }
         self.single_output_with_params(Primitive::ReduceWindow, &[], params)
     }
 
@@ -8160,7 +8173,10 @@ mod tests {
                     [outer[1].id(), outer[0].id()]
                 );
                 assert_eq!(closed.jaxpr.invars.len(), 3);
-                assert_eq!(closed.const_values.as_slice(), std::slice::from_ref(&weights));
+                assert_eq!(
+                    closed.const_values.as_slice(),
+                    std::slice::from_ref(&weights)
+                );
                 let args = [outer[0].clone(), captures[0].clone(), captures[1].clone()];
                 let mut outputs = super::inline_jaxpr(&closed.into_executable_jaxpr(), &args)?;
                 // Finalizing the child must retain the parent's concrete binding.
@@ -13916,6 +13932,174 @@ mod tests {
     }
 
     // ======================== ReduceWindow trace validation ========================
+
+    #[test]
+    fn traced_reduce_window_preserves_requested_reducer() {
+        let input = Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape::vector(4),
+                [2.0, -3.0, 4.0, 5.0]
+                    .into_iter()
+                    .map(Literal::from_f64)
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        for (reducer, expected) in [
+            ("sum", vec![-1.0, 1.0, 9.0]),
+            ("max", vec![2.0, 4.0, 5.0]),
+            ("min", vec![-3.0, -3.0, 4.0]),
+            ("prod", vec![-6.0, -12.0, 20.0]),
+            ("mul", vec![-6.0, -12.0, 20.0]),
+        ] {
+            let closed = make_jaxpr_fallible(
+                |xs| Ok(vec![xs[0].reduce_window(reducer, &[2], &[1], "VALID")?]),
+                vec![ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(4),
+                }],
+            )
+            .unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&closed.jaxpr, std::slice::from_ref(&input)).unwrap();
+            assert_eq!(
+                outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                expected,
+                "traced {reducer} must retain the requested window reducer"
+            );
+        }
+        assert!(
+            make_jaxpr_fallible(
+                |xs| Ok(vec![xs[0].reduce_window("mean", &[2], &[1], "VALID")?]),
+                vec![ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(4),
+                }],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn traced_reduce_window_dilation_infers_and_executes_exact_geometry() {
+        let input = Value::Tensor(
+            TensorValue::new(
+                DType::F64,
+                Shape::vector(3),
+                [1.0, 2.0, 3.0].into_iter().map(Literal::from_f64).collect(),
+            )
+            .unwrap(),
+        );
+        // Base dilation gives [1,0,2,0,3]; window dilation reads positions i,i+2.
+        for (padding, expected) in [
+            ("VALID", vec![3.0, 0.0, 5.0]),
+            ("SAME", vec![0.0, 3.0, 0.0, 5.0, 0.0]),
+            ("SAME_LOWER", vec![0.0, 3.0, 0.0, 5.0, 0.0]),
+            ("EXPLICIT:2,0", vec![1.0, 0.0, 3.0, 0.0, 5.0]),
+        ] {
+            let closed = make_jaxpr_fallible(
+                |xs| {
+                    let output =
+                        xs[0].reduce_window_dilated("sum", &[2], &[1], padding, &[2], &[2])?;
+                    assert_eq!(output.aval.shape, Shape::vector(expected.len() as u32));
+                    Ok(vec![output])
+                },
+                vec![ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(3),
+                }],
+            )
+            .unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&closed.jaxpr, std::slice::from_ref(&input)).unwrap();
+            assert_eq!(
+                outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                expected,
+                "{padding}"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_reduce_window_dilation_checks_rank_zero_empty_and_overflow() {
+        for key in ["base_dilation", "window_dilation"] {
+            for value in ["", "0,1", "1", "1,1,1", "2,no", "2,,1"] {
+                let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                    dtype: DType::F32,
+                    shape: Shape { dims: vec![3, 4] },
+                }]);
+                let params = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+                assert!(
+                    ctx.process_primitive(Primitive::ReduceWindow, &[TracerId(1)], params)
+                        .is_err(),
+                    "invalid {key}={value:?} must fail during tracing"
+                );
+            }
+        }
+        for (shape, params, expected) in [
+            (
+                Shape::scalar(),
+                BTreeMap::from([
+                    ("window_dimensions".to_owned(), String::new()),
+                    ("window_strides".to_owned(), String::new()),
+                ]),
+                Shape::scalar(),
+            ),
+            (
+                Shape { dims: vec![0, 3] },
+                BTreeMap::from([
+                    ("base_dilation".to_owned(), "4,2".to_owned()),
+                    ("padding".to_owned(), "SAME".to_owned()),
+                ]),
+                Shape { dims: vec![0, 5] },
+            ),
+        ] {
+            let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                dtype: DType::F32,
+                shape,
+            }]);
+            let out = ctx
+                .process_primitive(Primitive::ReduceWindow, &[TracerId(1)], params)
+                .unwrap();
+            assert_eq!(ctx.tracer_aval(out[0]).unwrap().shape, expected);
+        }
+        for (shape, key, value) in [
+            (Shape::vector(3), "base_dilation", usize::MAX.to_string()),
+            (Shape::vector(3), "window_dilation", usize::MAX.to_string()),
+            (Shape::vector(u32::MAX), "base_dilation", "2".to_owned()),
+        ] {
+            let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                dtype: DType::F32,
+                shape,
+            }]);
+            assert!(
+                ctx.process_primitive(
+                    Primitive::ReduceWindow,
+                    &[TracerId(1)],
+                    BTreeMap::from([(key.to_owned(), value)]),
+                )
+                .is_err(),
+                "unrepresentable dilated geometry must fail during tracing"
+            );
+        }
+        let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+            dtype: DType::F32,
+            shape: Shape::vector(2),
+        }]);
+        assert!(
+            ctx.process_primitive(
+                Primitive::ReduceWindow,
+                &[TracerId(1)],
+                BTreeMap::from([
+                    ("window_dimensions".to_owned(), usize::MAX.to_string()),
+                    ("padding".to_owned(), "SAME".to_owned()),
+                ]),
+            )
+            .is_err(),
+            "SAME padding must reject an overflowing covered extent"
+        );
+    }
 
     #[test]
     fn test_infer_reduce_window_rejects_zero_stride() {

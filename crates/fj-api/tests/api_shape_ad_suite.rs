@@ -31,6 +31,73 @@ fn bias_loss() -> Jaxpr {
 }
 
 #[test]
+fn traced_pooling_reducers_match_eager_under_jit() {
+    let input = Value::vector_f64(&[2.0, -3.0, 4.0, 5.0]).unwrap();
+    for (reducer, expected) in [
+        ("sum", [-1.0, 1.0, 9.0]),
+        ("max", [2.0, 4.0, 5.0]),
+        ("min", [-3.0, -3.0, 4.0]),
+        ("prod", [-6.0, -12.0, 20.0]),
+        ("mul", [-6.0, -12.0, 20.0]),
+    ] {
+        let program = fj_api::make_jaxpr_fallible(
+            |xs| Ok(vec![xs[0].reduce_window(reducer, &[2], &[1], "VALID")?]),
+            vec![fj_api::ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::vector(4),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let compiled = jit(program);
+        for _ in 0..2 {
+            let outputs = compiled.call(vec![input.clone()]).unwrap();
+            assert_values(&outputs[0], &expected);
+        }
+    }
+}
+
+#[test]
+fn traced_dilated_pooling_composes_with_jit_vmap_and_grad() {
+    let input = Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap();
+    let trace = |reduce_output: bool| {
+        fj_api::make_jaxpr_fallible(
+            |xs| {
+                let pooled = xs[0].reduce_window_dilated("sum", &[2], &[1], "VALID", &[2], &[2])?;
+                Ok(vec![if reduce_output {
+                    pooled.reduce_sum(None)?
+                } else {
+                    pooled
+                }])
+            },
+            vec![fj_api::ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::vector(3),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr()
+    };
+    let program = trace(false);
+    let shapes = fj_api::eval_shape(&program, std::slice::from_ref(&input)).unwrap();
+    assert_eq!(shapes[0].shape, Shape::vector(3));
+    let output = jit(program.clone()).call(vec![input.clone()]).unwrap();
+    assert_values(&output[0], &[3.0, 0.0, 5.0]);
+
+    let batched = tensor(DType::F64, &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let output = fj_api::vmap(program)
+        .compose_jit()
+        .call(vec![batched])
+        .unwrap();
+    assert_eq!(output[0].as_tensor().unwrap().shape.dims, vec![2, 3]);
+    assert_values(&output[0], &[3.0, 0.0, 5.0, 9.0, 0.0, 11.0]);
+
+    // L = (x0 + x1) + (x1 + x2), so every input cotangent is known exactly.
+    let gradient = grad(trace(true)).call(vec![input]).unwrap();
+    assert_values(&gradient[0], &[1.0, 2.0, 1.0]);
+}
+
+#[test]
 fn default_hessian_preserves_large_f32_parameter_and_bias_curvature() {
     // A 1e-5 finite-difference step disappears at this F32 magnitude. The
     // larger case also exceeds the old graph-size threshold for exact AD.

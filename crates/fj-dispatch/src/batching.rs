@@ -3182,8 +3182,6 @@ fn batch_reduce_window(
         Some(raw) if is_empty_list(raw) => vec![1_usize; window_dims.len()],
         Some(raw) => parse_usize_list(raw, "window_strides")?,
     };
-    let padding_str = params.get("padding").cloned().unwrap_or_default();
-
     // Prepend size-1, stride-1 for batch dimension
     let mut new_window_dims = vec![1_usize];
     new_window_dims.extend_from_slice(&window_dims);
@@ -3194,11 +3192,19 @@ fn batch_reduce_window(
     new_params.insert("window_dimensions".to_owned(), format_csv(&new_window_dims));
     new_params.insert("window_strides".to_owned(), format_csv(&new_strides));
 
-    // Handle padding: prepend (0,0) for batch dim
-    if !padding_str.is_empty() && padding_str != "VALID" && padding_str != "SAME" {
-        // Custom padding format
-        let new_padding = format!("(0,0),{}", padding_str);
-        new_params.insert("padding".to_owned(), new_padding);
+    // Named padding modes apply to the new size-one batch window unchanged.
+    // Match the evaluator's case/whitespace rules; only explicit per-axis pairs
+    // need an additional (0,0) entry for the batch dimension.
+    if let Some(raw) = params.get("padding") {
+        let padding = raw.trim();
+        if let Some(canonical) = ["VALID", "SAME", "SAME_LOWER"]
+            .into_iter()
+            .find(|mode| padding.eq_ignore_ascii_case(mode))
+        {
+            new_params.insert("padding".to_owned(), canonical.to_owned());
+        } else if !padding.is_empty() {
+            new_params.insert("padding".to_owned(), format!("(0,0),{padding}"));
+        }
     }
 
     // Dilations: prepend a no-dilation (1) entry for the prepended batch axis. Both
@@ -16403,6 +16409,71 @@ mod tests {
                     "{key}={val} op={op} values"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn batch_reduce_window_preserves_named_padding_and_lower_alignment() {
+        // Base dilation produces [1,0,2,0,3]. With a width-two window, SAME
+        // pads on the right, while SAME_LOWER pads on the left. The asymmetric
+        // expected values distinguish the modes rather than just their shapes.
+        for (padding, expected_row) in [
+            ("VALID", vec![1.0, 2.0, 2.0, 3.0]),
+            ("  valid ", vec![1.0, 2.0, 2.0, 3.0]),
+            ("SAME", vec![1.0, 2.0, 2.0, 3.0, 3.0]),
+            (" sAmE\t", vec![1.0, 2.0, 2.0, 3.0, 3.0]),
+            ("SAME_LOWER", vec![1.0, 1.0, 2.0, 2.0, 3.0]),
+            (" same_lower\n", vec![1.0, 1.0, 2.0, 2.0, 3.0]),
+            ("EXPLICIT:1,0", vec![1.0, 1.0, 2.0, 2.0, 3.0]),
+        ] {
+            let params = BTreeMap::from([
+                ("reduce_op".to_owned(), "sum".to_owned()),
+                ("window_dimensions".to_owned(), "2".to_owned()),
+                ("base_dilation".to_owned(), "2".to_owned()),
+                ("padding".to_owned(), padding.to_owned()),
+            ]);
+            for input in [
+                BatchTracer::batched(make_f64_matrix(2, 3, &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]), 0),
+                BatchTracer::batched(make_f64_matrix(3, 2, &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0]), 1),
+            ] {
+                let inputs = std::slice::from_ref(&input);
+                let result = apply_batch_rule(Primitive::ReduceWindow, inputs, &params)
+                    .unwrap_or_else(|error| panic!("padding {padding:?}: {error}"));
+                let per_lane =
+                    batch_passthrough_leading(Primitive::ReduceWindow, inputs, &params).unwrap();
+                assert_eq!(result.batch_dim, Some(0));
+                assert_eq!(
+                    result.value.as_tensor().unwrap().shape.dims,
+                    vec![2, expected_row.len() as u32]
+                );
+                let expected = expected_row
+                    .iter()
+                    .copied()
+                    .chain(expected_row.iter().map(|value| value * 10.0))
+                    .collect::<Vec<_>>();
+                assert_eq!(extract_f64_vec(&result.value), expected, "{padding:?}");
+                assert_eq!(result.value, per_lane.value, "{padding:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_reduce_window_still_rejects_invalid_padding() {
+        let input = BatchTracer::batched(make_f64_matrix(2, 3, &[1.0; 6]), 0);
+        for padding in ["", "mirror", "EXPLICIT:-1,0", "EXPLICIT:1,0,2,0"] {
+            let params = BTreeMap::from([
+                ("window_dimensions".to_owned(), "2".to_owned()),
+                ("padding".to_owned(), padding.to_owned()),
+            ]);
+            assert!(
+                apply_batch_rule(
+                    Primitive::ReduceWindow,
+                    std::slice::from_ref(&input),
+                    &params
+                )
+                .is_err(),
+                "invalid padding {padding:?} must remain rejected after batching"
+            );
         }
     }
 
