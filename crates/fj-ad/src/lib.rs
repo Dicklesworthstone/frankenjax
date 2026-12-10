@@ -18190,63 +18190,104 @@ fn emit_symbolic_vjp_equation(
             }
             builder.emit_unary_params(Primitive::AllToAll, g(), rev_params)
         })]),
-        Primitive::BroadcastInDim => Ok(vec![need_input[0].then(|| {
-            let out_rank = params
+        Primitive::BroadcastInDim => {
+            if !need_input[0] {
+                return Ok(vec![None]);
+            }
+            let input_shape = var_avals
+                .map(|avals| symbolic_atom_aval(&p(0), avals).map(|aval| aval.shape))
+                .transpose()?;
+            let output_dimensions: Vec<u32> = params
                 .get("shape")
-                .map(|s| {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        0
+                .map(|raw| {
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        Ok(Vec::new())
                     } else {
-                        t.split(',').count()
+                        raw.split(',')
+                            .map(|dimension| {
+                                dimension.trim().parse::<u32>().map_err(|_| {
+                                    AdError::EvalFailed(format!(
+                                        "invalid broadcast output dimension: {dimension:?}"
+                                    ))
+                                })
+                            })
+                            .collect::<Result<_, _>>()
                     }
                 })
-                .unwrap_or(0);
-            let bdims: Vec<usize> = params
-                .get("broadcast_dimensions")
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|v| v.trim().parse::<usize>().ok())
-                        .collect()
-                })
+                .transpose()?
                 .unwrap_or_default();
-            if out_rank == 0 || bdims.is_empty() {
-                let sum_g = builder.emit_unary(Primitive::ReduceSum, g());
-                let mut reshape_params = BTreeMap::new();
-                reshape_params.insert("like".to_owned(), "true".to_owned());
-                builder.emit_binary_params(
-                    Primitive::Reshape,
-                    Atom::Var(sum_g),
-                    p(0),
-                    reshape_params,
-                )
+            let out_rank = output_dimensions.len();
+            let bdims: Vec<usize> = match params.get("broadcast_dimensions") {
+                Some(raw) if raw.trim().is_empty() => Vec::new(),
+                Some(raw) => raw
+                    .split(',')
+                    .map(|axis| {
+                        axis.trim().parse::<usize>().map_err(|_| {
+                            AdError::EvalFailed(format!("invalid broadcast dimension: {axis:?}"))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                None => {
+                    let in_rank = input_shape.as_ref().map_or(0, Shape::rank);
+                    let first = out_rank.checked_sub(in_rank).ok_or_else(|| {
+                        AdError::EvalFailed(
+                            "broadcast output rank is smaller than input rank".to_owned(),
+                        )
+                    })?;
+                    (first..out_rank).collect()
+                }
+            };
+            if bdims.iter().any(|&axis| axis >= out_rank)
+                || bdims.windows(2).any(|pair| pair[0] >= pair[1])
+                || input_shape
+                    .as_ref()
+                    .is_some_and(|shape| shape.rank() != bdims.len())
+            {
+                return Err(AdError::EvalFailed(
+                    "broadcast dimensions must map each input axis in increasing output order"
+                        .to_owned(),
+                ));
+            }
+            // Transpose both inserted axes and expanded singleton dimensions.
+            // Reshaping first loses the repetition count (and fails outright
+            // for [1, N] -> [B, N]), before generic unbroadcasting can run.
+            // Length-one output axes need only reshaping: summing them would
+            // needlessly replace an identity cotangent's negative zero.
+            let reduce_axes: Vec<usize> = (0..out_rank)
+                .filter(|axis| {
+                    output_dimensions[*axis] != 1
+                        && match bdims.iter().position(|dim| dim == axis) {
+                            None => true,
+                            Some(input_axis) => input_shape
+                                .as_ref()
+                                .is_some_and(|shape| shape.dims[input_axis] == 1),
+                        }
+                })
+                .collect();
+            let reduced = if reduce_axes.is_empty() {
+                g_var
             } else {
-                let reduce_axes: Vec<usize> =
-                    (0..out_rank).filter(|ax| !bdims.contains(ax)).collect();
-                let current = if reduce_axes.is_empty() {
-                    g_var
-                } else {
-                    let mut r_params = BTreeMap::new();
-                    r_params.insert(
+                builder.emit_unary_params(
+                    Primitive::ReduceSum,
+                    g(),
+                    BTreeMap::from([(
                         "axes".to_owned(),
                         reduce_axes
                             .iter()
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join(","),
-                    );
-                    builder.emit_unary_params(Primitive::ReduceSum, g(), r_params)
-                };
-                let mut reshape_params = BTreeMap::new();
-                reshape_params.insert("like".to_owned(), "true".to_owned());
-                builder.emit_binary_params(
-                    Primitive::Reshape,
-                    Atom::Var(current),
-                    p(0),
-                    reshape_params,
+                    )]),
                 )
-            }
-        })]),
+            };
+            Ok(vec![Some(builder.emit_binary_params(
+                Primitive::Reshape,
+                Atom::Var(reduced),
+                p(0),
+                BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+            ))])
+        }
         Primitive::Cumsum => Ok(vec![need_input[0].then(|| {
             let mut rev_params = params.clone();
             let was_rev = params.get("reverse").is_some_and(|s| s == "true");
@@ -26908,6 +26949,181 @@ mod tests {
     }
 
     // ── BroadcastInDim VJP tests ───────────────────────────────
+
+    #[test]
+    fn symbolic_broadcast_transpose_reduces_mapped_singletons_and_inserted_axes() {
+        let cases: &[(&[u32], &[u32], Option<&str>, &[f64])] = &[
+            (&[1, 3], &[4, 3], Some("0,1"), &[22.0, 26.0, 30.0]),
+            (&[2, 1], &[3, 2, 4], Some("1,2"), &[126.0, 174.0]),
+            (
+                &[2, 1, 3],
+                &[2, 4, 3],
+                None,
+                &[22.0, 26.0, 30.0, 70.0, 74.0, 78.0],
+            ),
+            (&[0, 1], &[3, 0, 4], Some("1,2"), &[]),
+            (&[1, 2], &[0, 2], Some("0,1"), &[0.0, 0.0]),
+        ];
+        for dtype in [DType::F32, DType::F64] {
+            for &(input_dims, output_dims, mapping, expected) in cases {
+                let mut equation = multi_ad_equation(Primitive::BroadcastInDim, &[1], &[2]);
+                equation.params.insert(
+                    "shape".to_owned(),
+                    output_dims
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                if let Some(mapping) = mapping {
+                    equation
+                        .params
+                        .insert("broadcast_dimensions".to_owned(), mapping.to_owned());
+                }
+                let f = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(2)], vec![equation]);
+                let input_count: usize = input_dims.iter().map(|&dim| dim as usize).product();
+                let output_count: usize = output_dims.iter().map(|&dim| dim as usize).product();
+                let input = shaped_ad_value(dtype, input_dims, &vec![2.0; input_count]);
+                let weights: Vec<_> = (1..=output_count).map(|i| i as f64).collect();
+                let cotangent = shaped_ad_value(dtype, output_dims, &weights);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                reverse.validate_well_formed().unwrap();
+                let gradients =
+                    fj_interpreters::eval_jaxpr(&reverse, &[input.clone(), cotangent]).unwrap();
+                assert_eq!(gradients[0].dtype(), dtype);
+                assert_tensor_f64(&gradients[0], input_dims, expected);
+
+                // Check the transpose identity with nonuniform directions and
+                // cotangents, including empty contractions and a default map.
+                let directions: Vec<_> = (0..input_count).map(|i| i as f64 - 2.0).collect();
+                let direction = shaped_ad_value(dtype, input_dims, &directions);
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let outputs = fj_interpreters::eval_jaxpr(&forward, &[input, direction]).unwrap();
+                let lhs: f64 = tensor_f64_values(&outputs[1])
+                    .iter()
+                    .zip(&weights)
+                    .map(|(tangent, weight)| tangent * weight)
+                    .sum();
+                let rhs: f64 = tensor_f64_values(&gradients[0])
+                    .iter()
+                    .zip(&directions)
+                    .map(|(gradient, direction)| gradient * direction)
+                    .sum();
+                assert_eq!(lhs, rhs);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_broadcast_gradient_matches_finite_differences_and_second_derivatives() {
+        let mut broadcast = multi_ad_equation(Primitive::BroadcastInDim, &[1], &[2]);
+        broadcast.params = BTreeMap::from([
+            ("shape".to_owned(), "3,2,4".to_owned()),
+            ("broadcast_dimensions".to_owned(), "1,2".to_owned()),
+        ]);
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                broadcast,
+                multi_ad_equation(Primitive::Square, &[2], &[3]),
+                multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+            ],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let input = shaped_ad_value(dtype, &[2, 1], &[1.25, -2.0]);
+            let direction = shaped_ad_value(dtype, &[2, 1], &[0.5, -1.25]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let gradient = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_tensor_f64(&outputs[0], &[2, 1], &[30.0, -48.0]);
+
+            let forward = build_jvp_jaxpr_with_avals(&gradient, &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), direction]).unwrap();
+            assert_eq!(outputs[1].dtype(), dtype);
+            assert_tensor_f64(&outputs[1], &[2, 1], &[12.0, -30.0]);
+
+            let mut summed_gradient = gradient;
+            let sum_var = VarId(max_var_id_in_jaxpr(&summed_gradient) + 1);
+            summed_gradient.equations.push(multi_ad_equation(
+                Primitive::ReduceSum,
+                &[summed_gradient.outvars[0].0],
+                &[sum_var.0],
+            ));
+            summed_gradient.outvars = vec![sum_var];
+            let second = build_grad_jaxpr_with_avals(&summed_gradient, &[0], &avals).unwrap();
+            let outputs = fj_interpreters::eval_jaxpr(&second, &[input]).unwrap();
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_tensor_f64(&outputs[0], &[2, 1], &[24.0, 24.0]);
+        }
+
+        let epsilon = 1e-5;
+        for (axis, expected) in [(0, 30.0), (1, -48.0)] {
+            let mut plus = [1.25, -2.0];
+            let mut minus = plus;
+            plus[axis] += epsilon;
+            minus[axis] -= epsilon;
+            let evaluate = |values: &[f64]| {
+                fj_interpreters::eval_jaxpr(&f, &[shaped_ad_value(DType::F64, &[2, 1], values)])
+                    .unwrap()[0]
+                    .as_f64_scalar()
+                    .unwrap()
+            };
+            let derivative = (evaluate(&plus) - evaluate(&minus)) / (2.0 * epsilon);
+            assert!((derivative - expected).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn symbolic_broadcast_scalar_identity_and_invalid_maps() {
+        let mut equation = multi_ad_equation(Primitive::BroadcastInDim, &[1], &[2]);
+        equation.params = BTreeMap::from([
+            ("shape".to_owned(), String::new()),
+            ("broadcast_dimensions".to_owned(), String::new()),
+        ]);
+        let mut f = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(2)], vec![equation]);
+        let input = Value::scalar_f32(2.0);
+        let reverse =
+            build_vjp_jaxpr_with_avals(&f, &[0], &symbolic_input_avals(&[input.clone()])).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&reverse, &[input, Value::scalar_f32(3.0)]).unwrap(),
+            vec![Value::scalar_f32(3.0)]
+        );
+        for dtype in [DType::F32, DType::F64] {
+            for (shape, mapping, output_dims) in [("1", "0", vec![1]), ("1,1", "1", vec![1, 1])] {
+                f.equations[0].params = BTreeMap::from([
+                    ("shape".to_owned(), shape.to_owned()),
+                    ("broadcast_dimensions".to_owned(), mapping.to_owned()),
+                ]);
+                let input = shaped_ad_value(dtype, &[1], &[2.0]);
+                let reverse = build_vjp_jaxpr_with_avals(
+                    &f,
+                    &[0],
+                    &symbolic_input_avals(std::slice::from_ref(&input)),
+                )
+                .unwrap();
+                let seed = shaped_ad_value(dtype, &output_dims, &[-0.0]);
+                let outputs = fj_interpreters::eval_jaxpr(&reverse, &[input, seed]).unwrap();
+                assert!(tensor_f64_values(&outputs[0])[0].is_sign_negative());
+            }
+        }
+        let input = shaped_ad_value(DType::F64, &[1, 3], &[1.0, 2.0, 3.0]);
+        let avals = symbolic_input_avals(&[input]);
+        f.equations[0]
+            .params
+            .insert("shape".to_owned(), "4,3".to_owned());
+        for invalid in ["0,0", "1,0", "0,2", "0,nope", ""] {
+            f.equations[0]
+                .params
+                .insert("broadcast_dimensions".to_owned(), invalid.to_owned());
+            assert!(build_vjp_jaxpr_with_avals(&f, &[0], &avals).is_err());
+        }
+    }
 
     #[test]
     fn vjp_broadcast_scalar_to_vector() {

@@ -5008,4 +5008,113 @@ mod tests {
             vec![4.0, 3.0, 1.0, 1.0]
         );
     }
+
+    fn typed_transform_tensor(dtype: DType, dims: &[u32], values: &[f64]) -> Value {
+        Value::Tensor(
+            fj_core::TensorValue::new(
+                dtype,
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                values
+                    .iter()
+                    .map(|&value| match dtype {
+                        DType::F32 => fj_core::Literal::from_f32(value as f32),
+                        DType::F64 => fj_core::Literal::from_f64(value),
+                        _ => unreachable!("test helper only accepts real floating types"),
+                    })
+                    .collect(),
+            )
+            .expect("valid test tensor"),
+        )
+    }
+
+    #[test]
+    fn explicit_singleton_broadcast_composes_with_jit_grad_and_hvp() {
+        for dtype in [DType::F32, DType::F64] {
+            for rows in [0, 4] {
+                let input = typed_transform_tensor(dtype, &[1, 3], &[1.0, -2.0, 3.0]);
+                let direction = typed_transform_tensor(dtype, &[1, 3], &[0.5, 1.0, -1.5]);
+                let program = trace_jaxpr_for_values(
+                    |args| {
+                        let expanded = args[0].broadcast_in_dim(&[rows, 3], &[0, 1])?;
+                        Ok(vec![expanded.mul_op(&expanded)?.reduce_sum(None)?])
+                    },
+                    std::slice::from_ref(&input),
+                )
+                .expect("trace an explicitly expanded singleton dimension");
+                let compiled_gradient =
+                    compose(program.clone(), vec![Transform::Jit, Transform::Grad])
+                        .with_finite_diff_grad_fallback(false);
+                let outputs = compiled_gradient
+                    .call(vec![input.clone()])
+                    .expect("exact compiled broadcast gradient");
+                let scale = 2.0 * f64::from(rows);
+                assert_eq!(outputs[0].dtype(), dtype);
+                assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [1, 3]);
+                assert_eq!(
+                    outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                    vec![scale, -2.0 * scale, 3.0 * scale]
+                );
+                compiled_gradient
+                    .last_composition_proof()
+                    .expect("compiled gradient proof")
+                    .verify()
+                    .expect("broadcast lowering preserves the transform proof");
+
+                let input_avals = [AbstractValue {
+                    dtype,
+                    shape: Shape { dims: vec![1, 3] },
+                }];
+                let hvp_program = hessian(program)
+                    .to_hvp_jaxpr_with_avals(&input_avals)
+                    .expect("lower exact broadcast curvature");
+                let products = jit(hvp_program)
+                    .call(vec![input, direction])
+                    .expect("compiled broadcast Hessian-vector product");
+                assert_eq!(products[0].dtype(), dtype);
+                assert_eq!(products[0].as_tensor().unwrap().shape.dims, [1, 3]);
+                assert_eq!(
+                    products[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                    vec![0.5 * scale, scale, -1.5 * scale]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_singleton_broadcast_composes_with_jit_vmap_grad() {
+        for dtype in [DType::F32, DType::F64] {
+            let example = typed_transform_tensor(dtype, &[1, 3], &[1.0, -2.0, 3.0]);
+            let program = trace_jaxpr_for_values(
+                |args| {
+                    let expanded = args[0].broadcast_in_dim(&[4, 3], &[0, 1])?;
+                    Ok(vec![expanded.mul_op(&expanded)?.reduce_sum(None)?])
+                },
+                &[example],
+            )
+            .expect("trace per-example broadcast loss");
+            let batch =
+                typed_transform_tensor(dtype, &[2, 1, 3], &[1.0, -2.0, 3.0, 0.5, 4.0, -1.0]);
+            let compiled = compose(
+                program,
+                vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+            )
+            .with_finite_diff_grad_fallback(false);
+            let outputs = compiled
+                .call(vec![batch])
+                .expect("compiled per-example broadcast gradients");
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [2, 1, 3]);
+            assert_eq!(
+                outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                vec![8.0, -16.0, 24.0, 4.0, 32.0, -8.0]
+            );
+            compiled
+                .last_composition_proof()
+                .expect("compiled batched gradient proof")
+                .verify()
+                .expect("batched broadcast lowering preserves the transform proof");
+        }
+    }
 }
