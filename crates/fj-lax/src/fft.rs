@@ -5544,7 +5544,7 @@ fn rfft_rows_into(
 
 /// Compute the 1D complex-to-real inverse FFT along the last axis.
 ///
-/// Input: rank-1+ complex tensor with last dim = n/2 + 1 (half-spectrum).
+/// Input: rank-1+ complex tensor, truncated or zero-padded to n/2 + 1 bins.
 /// Output: real tensor with last dim = fft_length.
 ///
 /// Reconstructs the full spectrum from Hermitian symmetry, computes IDFT,
@@ -5577,20 +5577,26 @@ fn vectorized_irfft_pow2_block(
     // Transpose into SoA with the radix-2 bit-reversal, reconstructing the full
     // Hermitian spectrum value at source index `j` on the fly:
     //   j < copy_len                                  -> half_spectrum[j]
-    //   j >= input_last and (n-j) < input_last        -> conj(half_spectrum[n-j])
+    //   j >= n/2+1 and (n-j) < copy_len              -> conj(half_spectrum[n-j])
     //   otherwise                                     -> 0
     // (identical to `irfft_rows_f64_into`'s full-spectrum fill, where
     //  full[..copy_len] = hs, the tail is zero-filled, and the upper half mirrors
-    //  the conjugate.)
+    //  the conjugate.) DC and the even-length Nyquist bin are real-valued.
+    let half_len = n / 2 + 1;
     let bitrev = &plan.bit_reversed;
     for b in 0..batch {
         let hs = &elements[b * input_last..b * input_last + input_last];
         for (i, &j) in bitrev.iter().enumerate() {
             let (vr, vi) = if j < copy_len {
-                hs[j]
-            } else if j >= input_last {
+                let (r, im2) = hs[j];
+                if j == 0 || (n.is_multiple_of(2) && j == n / 2) {
+                    (r, 0.0)
+                } else {
+                    (r, im2)
+                }
+            } else if j >= half_len {
                 let m = n - j;
-                if m < input_last {
+                if m < copy_len {
                     let (r, im2) = hs[m];
                     (r, -im2)
                 } else {
@@ -5701,14 +5707,18 @@ fn irfft_rows_f64_into(
 
         full[..copy_len].copy_from_slice(&half_spectrum[..copy_len]);
         full[copy_len..].fill((0.0, 0.0));
+        full[0].1 = 0.0;
+        if fft_length.is_multiple_of(2) {
+            full[fft_length / 2].1 = 0.0;
+        }
         for (k, slot) in full
             .iter_mut()
             .enumerate()
             .take(fft_length)
-            .skip(input_last)
+            .skip(fft_length / 2 + 1)
         {
             let mirror = fft_length - k;
-            if mirror < input_last {
+            if mirror < copy_len {
                 let (re, im) = half_spectrum[mirror];
                 *slot = (re, -im);
             }
@@ -5783,7 +5793,9 @@ pub(crate) fn eval_irfft(
     let out_shape = Shape { dims: out_dims };
     let output_count = checked_output_element_count(primitive, batch_size, fft_length)?;
 
-    let copy_len = fft_length.min(input_last);
+    // The requested real length determines the independent frequency bins.
+    // Extra input bins must not replace the conjugate negative frequencies.
+    let copy_len = (fft_length / 2 + 1).min(input_last);
     // Build the inverse per-row plan ONCE for the whole batch and reuse it across
     // rows. Pow2 lengths get the cached `Radix2Plan` (bit-reversal + twiddles) instead
     // of `ifft_1d_into` rebuilding them every row (the same per-row-rebuild fix already
@@ -5871,15 +5883,19 @@ pub(crate) fn eval_irfft(
 
         full[..copy_len].copy_from_slice(&half_spectrum[..copy_len]);
         full[copy_len..].fill((0.0, 0.0));
+        full[0].1 = 0.0;
+        if fft_length.is_multiple_of(2) {
+            full[fft_length / 2].1 = 0.0;
+        }
 
         for (k, slot) in full
             .iter_mut()
             .enumerate()
             .take(fft_length)
-            .skip(input_last)
+            .skip(fft_length / 2 + 1)
         {
             let mirror = fft_length - k;
-            if mirror < input_last {
+            if mirror < copy_len {
                 let (re, im) = half_spectrum[mirror];
                 *slot = (re, -im); // conjugate
             }
@@ -7928,7 +7944,7 @@ mod tests {
             let r2 = plan_batch.as_pow2().expect("pow2 plan");
             let input_lasts = [fft_len / 2 + 1, fft_len / 2 + 3, (fft_len / 4).max(1)];
             for &input_last in &input_lasts {
-                let copy_len = fft_len.min(input_last);
+                let copy_len = (fft_len / 2 + 1).min(input_last);
                 for &batch in &[1usize, 3, 8, 17, 40] {
                     let elements: Vec<(f64, f64)> = (0..batch * input_last)
                         .map(|i| {
@@ -9121,6 +9137,114 @@ mod tests {
     }
 
     // ── IRFFT tests ──────────────────────────────────────────
+
+    #[test]
+    fn irfft_resized_half_spectra_match_real_fourier_series() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            for fft_length in [1_usize, 2, 3, 4, 5, 8, 13] {
+                let half_len = fft_length / 2 + 1;
+                for input_last in [1, half_len.saturating_sub(1).max(1), half_len, fft_length + 2] {
+                    // Eight or more rows exercise the vectorized power-of-two path.
+                    for rows in [1_usize, 8, 17] {
+                        let data: Vec<_> = (0..rows * input_last)
+                            .map(|i| {
+                                let (row, k) = (i / input_last, i % input_last);
+                                (
+                                    1.0 + row as f64 / 8.0 - k as f64 / 4.0,
+                                    k as f64 / 8.0 - 0.5,
+                                )
+                            })
+                            .collect();
+                        let input = Value::Tensor(
+                            TensorValue::new_complex_values(
+                                dtype,
+                                Shape {
+                                    dims: vec![rows as u32, input_last as u32],
+                                },
+                                data.clone(),
+                            )
+                            .unwrap(),
+                        );
+                        let params =
+                            BTreeMap::from([("fft_length".to_owned(), fft_length.to_string())]);
+                        let output = eval_irfft(&[input], &params).unwrap();
+                        assert_eq!(output.dtype(), real_dtype_for(dtype));
+                        assert_eq!(
+                            output.as_tensor().unwrap().shape.dims,
+                            [rows as u32, fft_length as u32]
+                        );
+                        let actual = extract_f64_elements(&output);
+                        for (index, got) in actual.into_iter().enumerate() {
+                            let (row, sample) = (index / fft_length, index % fft_length);
+                            let spectrum = &data[row * input_last..(row + 1) * input_last];
+                            // Independent real Fourier-series formula: DC and
+                            // Nyquist occur once; other positive frequencies twice.
+                            let mut expected = spectrum[0].0;
+                            for (k, &(re, im)) in
+                                spectrum.iter().enumerate().take(half_len).skip(1)
+                            {
+                                let angle = 2.0 * PI * (k * sample) as f64 / fft_length as f64;
+                                expected +=
+                                    if fft_length.is_multiple_of(2) && k == fft_length / 2 {
+                                        re * angle.cos()
+                                    } else {
+                                        2.0 * (re * angle.cos() - im * angle.sin())
+                                    };
+                            }
+                            expected /= fft_length as f64;
+                            let tolerance = if dtype == DType::Complex64 {
+                                1e-6
+                            } else {
+                                1e-11
+                            };
+                            assert!(
+                                (got - expected).abs() <= tolerance * expected.abs().max(1.0),
+                                "{dtype:?}, n={fft_length}, input={input_last}, rows={rows}, index={index}: {got} != {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn irfft_ignores_discarded_bins_and_endpoint_imaginary_parts() {
+        // The meaningful spectrum is [10, -2+2i, -2], the transform of [1,2,3,4].
+        // Neither discarded frequencies nor imaginary DC/Nyquist values may leak
+        // into the real result, even when those unused values are non-finite.
+        let row = [
+            (10.0, f64::NAN),
+            (-2.0, 2.0),
+            (-2.0, f64::INFINITY),
+            (f64::NAN, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::NAN),
+        ];
+        for dtype in [DType::Complex64, DType::Complex128] {
+            for rows in [1_usize, 8] {
+                let input = Value::Tensor(
+                    TensorValue::new_complex_values(
+                        dtype,
+                        Shape {
+                            dims: vec![rows as u32, row.len() as u32],
+                        },
+                        row.repeat(rows),
+                    )
+                    .unwrap(),
+                );
+                let params = BTreeMap::from([("fft_length".to_owned(), "4".to_owned())]);
+                let output = eval_irfft(&[input], &params).unwrap();
+                let actual = extract_f64_elements(&output);
+                for (index, got) in actual.into_iter().enumerate() {
+                    let expected = [1.0, 2.0, 3.0, 4.0][index % 4];
+                    assert!(
+                        (got - expected).abs() < 1e-10,
+                        "{dtype:?}, rows={rows}, index={index}: {got} != {expected}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn irfft_basic() {
