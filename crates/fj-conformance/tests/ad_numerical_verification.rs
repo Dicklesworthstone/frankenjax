@@ -2253,21 +2253,11 @@ fn rfft_vjp_numerical_f32() {
     for i in 0..4 {
         let mut plus = x_data;
         plus[i] += eps_f32;
-        let loss_plus = loss_bilinear(
-            Primitive::Rfft,
-            &make_f32_input(&plus),
-            &g,
-            &params,
-        );
+        let loss_plus = loss_bilinear(Primitive::Rfft, &make_f32_input(&plus), &g, &params);
 
         let mut minus = x_data;
         minus[i] -= eps_f32;
-        let loss_minus = loss_bilinear(
-            Primitive::Rfft,
-            &make_f32_input(&minus),
-            &g,
-            &params,
-        );
+        let loss_minus = loss_bilinear(Primitive::Rfft, &make_f32_input(&minus), &g, &params);
 
         numerical[i] = (loss_plus - loss_minus) / (2.0 * f64::from(eps_f32));
     }
@@ -2813,7 +2803,12 @@ fn ifft_vjp_numerical() {
     // positive phase and 1/n normalization, without conjugating the seed.
     assert_complex_gradients_close(
         &analytical,
-        &[(0.3125, 0.125), (-0.8125, 0.0), (0.9375, 0.25), (0.0625, 0.875)],
+        &[
+            (0.3125, 0.125),
+            (-0.8125, 0.0),
+            (0.9375, 0.25),
+            (0.0625, 0.875),
+        ],
         1e-10,
         "IFFT bilinear transpose",
     );

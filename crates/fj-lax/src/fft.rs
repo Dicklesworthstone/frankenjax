@@ -9143,7 +9143,12 @@ mod tests {
         for dtype in [DType::Complex64, DType::Complex128] {
             for fft_length in [1_usize, 2, 3, 4, 5, 8, 13] {
                 let half_len = fft_length / 2 + 1;
-                for input_last in [1, half_len.saturating_sub(1).max(1), half_len, fft_length + 2] {
+                for input_last in [
+                    1,
+                    half_len.saturating_sub(1).max(1),
+                    half_len,
+                    fft_length + 2,
+                ] {
                     // Eight or more rows exercise the vectorized power-of-two path.
                     for rows in [1_usize, 8, 17] {
                         let data: Vec<_> = (0..rows * input_last)
@@ -9180,16 +9185,14 @@ mod tests {
                             // Independent real Fourier-series formula: DC and
                             // Nyquist occur once; other positive frequencies twice.
                             let mut expected = spectrum[0].0;
-                            for (k, &(re, im)) in
-                                spectrum.iter().enumerate().take(half_len).skip(1)
+                            for (k, &(re, im)) in spectrum.iter().enumerate().take(half_len).skip(1)
                             {
                                 let angle = 2.0 * PI * (k * sample) as f64 / fft_length as f64;
-                                expected +=
-                                    if fft_length.is_multiple_of(2) && k == fft_length / 2 {
-                                        re * angle.cos()
-                                    } else {
-                                        2.0 * (re * angle.cos() - im * angle.sin())
-                                    };
+                                expected += if fft_length.is_multiple_of(2) && k == fft_length / 2 {
+                                    re * angle.cos()
+                                } else {
+                                    2.0 * (re * angle.cos() - im * angle.sin())
+                                };
                             }
                             expected /= fft_length as f64;
                             let tolerance = if dtype == DType::Complex64 {

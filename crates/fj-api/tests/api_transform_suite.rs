@@ -479,12 +479,9 @@ fn api_symbolic_vmap_convolution_gradients_compile_in_both_transform_orders() {
         &example,
     )
     .unwrap();
-    let derivative = fj_api::build_grad_jaxpr_with_avals(
-        &loss,
-        &[0, 1],
-        &input_abstract_values(&example),
-    )
-    .unwrap();
+    let derivative =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0, 1], &input_abstract_values(&example))
+            .unwrap();
     let expected_dx = shaped_f64(
         &[2, 1, 4, 1],
         &[0.0, 4.0, 6.0, -4.0, -16.0, -4.0, 26.0, -10.0],
@@ -501,8 +498,7 @@ fn api_symbolic_vmap_convolution_gradients_compile_in_both_transform_orders() {
         ];
         let axes = [Some(0), if shared_kernel { None } else { Some(0) }];
         let avals = input_abstract_values(&args);
-        let batched =
-            fj_api::batch_jaxpr_with_avals(&loss, &avals, &axes, &[Some(0)], 2).unwrap();
+        let batched = fj_api::batch_jaxpr_with_avals(&loss, &avals, &axes, &[Some(0)], 2).unwrap();
         // VALID cross-correlations are [0,1,2] and [-4,-3,5], so their
         // squared losses are 5 and 50. These constants are independent of
         // either batching implementation or an AD-generated reference.
@@ -514,8 +510,7 @@ fn api_symbolic_vmap_convolution_gradients_compile_in_both_transform_orders() {
         // vmap(grad(loss)): each example retains its own kernel cotangent,
         // including when all examples used a shared primal kernel.
         let per_example =
-            fj_api::batch_jaxpr_with_avals(&derivative, &avals, &axes, &[Some(0); 2], 2)
-                .unwrap();
+            fj_api::batch_jaxpr_with_avals(&derivative, &avals, &axes, &[Some(0); 2], 2).unwrap();
         assert_eq!(
             jit(per_example).call(args.clone()).unwrap(),
             vec![expected_dx.clone(), expected_lane_dk.clone()]
@@ -549,7 +544,14 @@ fn api_symbolic_vmap_convolution_gradients_compile_in_both_transform_orders() {
 fn api_symbolic_vmap_sum_pooling_jvp_compiles_in_both_transform_orders() {
     let example = vec![Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap()];
     let pooling = fj_api::trace_jaxpr_for_values(
-        |inputs| Ok(vec![inputs[0].reduce_window("sum", &[2], &[1], "SAME_LOWER")?]),
+        |inputs| {
+            Ok(vec![inputs[0].reduce_window(
+                "sum",
+                &[2],
+                &[1],
+                "SAME_LOWER",
+            )?])
+        },
         &example,
     )
     .unwrap();

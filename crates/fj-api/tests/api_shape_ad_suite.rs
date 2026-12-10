@@ -167,6 +167,471 @@ fn traced_explicit_dilated_pooling_gradients_compose_with_jit_and_vmap() {
     }
 }
 
+struct SumPoolingCase<'a> {
+    shape: &'a [u32],
+    window: &'a [usize],
+    strides: &'a [usize],
+    padding: &'a str,
+    base_dilation: &'a [usize],
+    window_dilation: &'a [usize],
+    windows: &'a [&'a [usize]],
+}
+
+fn sum_pooling_quadratic(case: &SumPoolingCase<'_>, dtype: DType, reducer: &str) -> Jaxpr {
+    fj_api::make_jaxpr_fallible(
+        |xs| {
+            Ok(vec![
+                xs[0]
+                    .reduce_window_dilated(
+                        reducer,
+                        case.window,
+                        case.strides,
+                        case.padding,
+                        case.base_dilation,
+                        case.window_dilation,
+                    )?
+                    .square()?
+                    .reduce_sum(None)?,
+            ])
+        },
+        vec![fj_api::ShapedArray {
+            dtype,
+            shape: Shape {
+                dims: case.shape.to_vec(),
+            },
+        }],
+    )
+    .unwrap()
+    .into_executable_jaxpr()
+}
+
+struct SumPoolingDerivatives {
+    value: f64,
+    gradient: Vec<f64>,
+    hvp: Vec<f64>,
+    second: Vec<f64>,
+}
+
+// Each test supplies the actual input indices in each window. Differentiate
+// that explicit quadratic polynomial, independently of pooling geometry and
+// the padding-based transpose implementation.
+fn sum_pooling_derivatives(
+    values: &[f64],
+    direction: &[f64],
+    windows: &[&[usize]],
+) -> SumPoolingDerivatives {
+    let mut result = SumPoolingDerivatives {
+        value: 0.0,
+        gradient: vec![0.0; values.len()],
+        hvp: vec![0.0; values.len()],
+        second: vec![0.0; values.len()],
+    };
+    for window in windows {
+        let pooled: f64 = window.iter().map(|&index| values[index]).sum();
+        let tangent: f64 = window.iter().map(|&index| direction[index]).sum();
+        result.value += pooled * pooled;
+        for &index in *window {
+            result.gradient[index] += 2.0 * pooled;
+            result.hvp[index] += 2.0 * tangent;
+            result.second[index] += 2.0 * window.len() as f64;
+        }
+    }
+    result
+}
+
+#[test]
+fn sum_pooling_has_exact_compiled_gradients_hvp_and_reverse_over_reverse() {
+    let cases = [
+        SumPoolingCase {
+            shape: &[5],
+            window: &[3],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1, 2], &[2, 3, 4]],
+        },
+        SumPoolingCase {
+            shape: &[4],
+            window: &[3],
+            strides: &[2],
+            padding: "SAME",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1, 2], &[2, 3]],
+        },
+        SumPoolingCase {
+            shape: &[4],
+            window: &[3],
+            strides: &[2],
+            padding: "SAME_LOWER",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1], &[1, 2, 3]],
+        },
+        SumPoolingCase {
+            shape: &[3],
+            window: &[2],
+            strides: &[2],
+            padding: "EXPLICIT:2,1",
+            base_dilation: &[2],
+            window_dilation: &[2],
+            windows: &[&[0], &[0, 1], &[1, 2]],
+        },
+        SumPoolingCase {
+            // Padding-only output windows require signed cropping in the
+            // transpose; a crop must preserve the cotangent's stride phase.
+            shape: &[2],
+            window: &[2],
+            strides: &[2],
+            padding: "EXPLICIT:5,4",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[], &[], &[0], &[1], &[]],
+        },
+        SumPoolingCase {
+            shape: &[4],
+            window: &[2],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[2],
+            window_dilation: &[1],
+            windows: &[&[0], &[1], &[2]],
+        },
+        SumPoolingCase {
+            shape: &[3, 4],
+            window: &[2, 2],
+            strides: &[2, 1],
+            padding: "VALID",
+            base_dilation: &[1, 2],
+            window_dilation: &[2, 1],
+            windows: &[&[0, 8], &[1, 9], &[1, 9], &[2, 10], &[2, 10], &[3, 11]],
+        },
+        SumPoolingCase {
+            shape: &[2, 3],
+            window: &[2, 2],
+            strides: &[1, 2],
+            padding: "EXPLICIT:1,0,2,1",
+            base_dilation: &[2, 1],
+            window_dilation: &[1, 2],
+            windows: &[&[0], &[0, 2], &[0], &[0, 2], &[3], &[3, 5]],
+        },
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for (case_index, case) in cases.iter().enumerate() {
+            let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
+            let values: Vec<_> = (0..size).map(|index| (index as f64 - 2.0) * 0.5).collect();
+            let direction: Vec<_> = (0..size)
+                .map(|index| (index % 5) as f64 * 0.25 - 0.5)
+                .collect();
+            let expected = sum_pooling_derivatives(&values, &direction, case.windows);
+            let reducer = if case_index % 2 == 0 { "sum" } else { "add" };
+            let loss = sum_pooling_quadratic(case, dtype, reducer);
+            let args = vec![tensor(dtype, case.shape, &values)];
+            assert_values(
+                &jit(loss.clone()).call(args.clone()).unwrap()[0],
+                &[expected.value],
+            );
+            check_indexed_derivatives(
+                loss,
+                args,
+                vec![tensor(dtype, case.shape, &direction)],
+                &[expected.gradient],
+                &[expected.hvp],
+                &[expected.second],
+            );
+        }
+    }
+}
+
+#[test]
+fn sum_pooling_transposes_handle_empty_axes_and_scalar_windows() {
+    let cases = [
+        SumPoolingCase {
+            shape: &[0],
+            window: &[3],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[2],
+            window_dilation: &[2],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[3],
+            window: &[5],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[0, 3],
+            window: &[2, 2],
+            strides: &[1, 2],
+            padding: "SAME_LOWER",
+            base_dilation: &[2, 2],
+            window_dilation: &[2, 1],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[0],
+            window: &[3],
+            strides: &[1],
+            padding: "EXPLICIT:2,2",
+            base_dilation: &[2],
+            window_dilation: &[1],
+            windows: &[&[], &[]],
+        },
+        SumPoolingCase {
+            shape: &[],
+            window: &[],
+            strides: &[],
+            padding: "VALID",
+            base_dilation: &[],
+            window_dilation: &[],
+            windows: &[&[0]],
+        },
+        SumPoolingCase {
+            // A one-element axis never materializes stride/dilation holes.
+            shape: &[1],
+            window: &[1],
+            strides: &[usize::MAX],
+            padding: "SAME",
+            base_dilation: &[usize::MAX],
+            window_dilation: &[usize::MAX],
+            windows: &[&[0]],
+        },
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for case in &cases {
+            let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
+            let values = vec![2.0; size];
+            let direction = vec![-3.0; size];
+            let expected = sum_pooling_derivatives(&values, &direction, case.windows);
+            check_indexed_derivatives(
+                sum_pooling_quadratic(case, dtype, "sum"),
+                vec![tensor(dtype, case.shape, &values)],
+                vec![tensor(dtype, case.shape, &direction)],
+                &[expected.gradient],
+                &[expected.hvp],
+                &[expected.second],
+            );
+        }
+        // Empty output has zero derivatives even for nonfinite unused input.
+        let case = &cases[1];
+        let args = vec![tensor(
+            dtype,
+            case.shape,
+            &[f64::NAN, f64::INFINITY, -f64::INFINITY],
+        )];
+        let loss = sum_pooling_quadratic(case, dtype, "sum");
+        let gradient =
+            fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_avals(&args)).unwrap();
+        assert_values(&jit(gradient).call(args).unwrap()[0], &[0.0; 3]);
+    }
+}
+
+#[test]
+fn sum_pooling_nested_symbolic_vmap_commutes_with_gradient_and_hvp() {
+    let case = SumPoolingCase {
+        shape: &[3],
+        window: &[2],
+        strides: &[2],
+        padding: "EXPLICIT:2,1",
+        base_dilation: &[2],
+        window_dilation: &[2],
+        windows: &[&[0], &[0, 1], &[1, 2]],
+    };
+    for dtype in [DType::F32, DType::F64] {
+        let loss = sum_pooling_quadratic(&case, dtype, "sum");
+        let logical = [AbstractValue {
+            dtype,
+            shape: Shape::vector(3),
+        }];
+        let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+        let inner_avals = [AbstractValue {
+            dtype,
+            shape: Shape { dims: vec![3, 2] },
+        }];
+        // First map a nonleading axis, then map an outer axis. Both levels are
+        // lowered to ordinary IR before JIT; there is no per-lane AD fallback.
+        let inner_gradient =
+            fj_api::batch_jaxpr_with_avals(&gradient, &inner_avals, &[Some(1)], &[Some(1)], 2)
+                .unwrap();
+        let inner_hvp = fj_api::batch_jaxpr_with_avals(
+            &hvp,
+            &[inner_avals[0].clone(), inner_avals[0].clone()],
+            &[Some(1); 2],
+            &[Some(1)],
+            2,
+        )
+        .unwrap();
+        let inner_loss =
+            fj_api::batch_jaxpr_with_avals(&loss, &inner_avals, &[Some(1)], &[Some(0)], 2).unwrap();
+        for outer_size in [0_u32, 2] {
+            let shape = [outer_size, 3, 2];
+            let values: Vec<_> = (0..outer_size * 6)
+                .map(|index| f64::from(index) + 1.0)
+                .collect();
+            let direction: Vec<_> = (0..outer_size * 6)
+                .map(|index| f64::from(index % 4) - 1.5)
+                .collect();
+            let mut expected_gradient = vec![0.0; values.len()];
+            let mut expected_hvp = vec![0.0; values.len()];
+            for outer in 0..outer_size as usize {
+                for lane in 0..2 {
+                    let indices = [outer * 6 + lane, outer * 6 + 2 + lane, outer * 6 + 4 + lane];
+                    let expected = sum_pooling_derivatives(
+                        &indices.map(|index| values[index]),
+                        &indices.map(|index| direction[index]),
+                        case.windows,
+                    );
+                    for (row, index) in indices.into_iter().enumerate() {
+                        expected_gradient[index] = expected.gradient[row];
+                        expected_hvp[index] = expected.hvp[row];
+                    }
+                }
+            }
+            let args = vec![tensor(dtype, &shape, &values)];
+            let avals = input_avals(&args);
+            let mapped_gradient = fj_api::batch_jaxpr_with_avals(
+                &inner_gradient,
+                &avals,
+                &[Some(0)],
+                &[Some(0)],
+                outer_size as usize,
+            )
+            .unwrap();
+            let output = jit(mapped_gradient).call(args.clone()).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_eq!(output[0].as_tensor().unwrap().shape.dims, shape);
+            assert_values(&output[0], &expected_gradient);
+
+            let mapped_hvp = fj_api::batch_jaxpr_with_avals(
+                &inner_hvp,
+                &[avals[0].clone(), avals[0].clone()],
+                &[Some(0); 2],
+                &[Some(0)],
+                outer_size as usize,
+            )
+            .unwrap();
+            let mut seeded = args.clone();
+            seeded.push(tensor(dtype, &shape, &direction));
+            let output = jit(mapped_hvp).call(seeded).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_values(&output[0], &expected_hvp);
+
+            // Reverse the transform order: differentiate the sum of both
+            // levels of mapped losses and recover the same per-example result.
+            let mut mapped_loss = fj_api::batch_jaxpr_with_avals(
+                &inner_loss,
+                &avals,
+                &[Some(0)],
+                &[Some(0)],
+                outer_size as usize,
+            )
+            .unwrap();
+            let next = mapped_loss
+                .equations
+                .iter()
+                .flat_map(|eq| eq.outputs.iter())
+                .map(|var| var.0)
+                .max()
+                .unwrap()
+                + 1;
+            mapped_loss.equations.push(equation(
+                Primitive::ReduceSum,
+                &[mapped_loss.outvars[0].0],
+                next,
+            ));
+            mapped_loss.outvars = vec![VarId(next)];
+            let after_batch =
+                fj_api::build_grad_jaxpr_with_avals(&mapped_loss, &[0], &avals).unwrap();
+            let output = jit(after_batch).call(args).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_values(&output[0], &expected_gradient);
+        }
+    }
+}
+
+#[test]
+fn sum_pooling_symbolic_transpose_graph_is_independent_of_window_and_input_sizes() {
+    let mut counts = Vec::new();
+    for (size, window) in [(8, 2), (65_536, 257)] {
+        let case = SumPoolingCase {
+            shape: &[size],
+            window: &[window],
+            strides: &[4],
+            padding: "SAME",
+            base_dilation: &[2],
+            window_dilation: &[3],
+            windows: &[],
+        };
+        let loss = sum_pooling_quadratic(&case, DType::F64, "sum");
+        let avals = [AbstractValue {
+            dtype: DType::F64,
+            shape: Shape::vector(size),
+        }];
+        let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        assert_eq!(
+            gradient
+                .equations
+                .iter()
+                .filter(|eq| eq.primitive == Primitive::ReduceWindow)
+                .count(),
+            2,
+        );
+        assert!(gradient.equations.len() < 48);
+        counts.push((gradient.equations.len(), hvp.equations.len()));
+    }
+    assert_eq!(counts[0], counts[1]);
+
+    // Shape-only validation rejects an unrepresentable intermediate without
+    // allocating the enormous primal or wrapping its padded dimension.
+    let case = SumPoolingCase {
+        shape: &[u32::MAX],
+        window: &[2],
+        strides: &[u32::MAX as usize],
+        padding: "VALID",
+        base_dilation: &[1],
+        window_dilation: &[1],
+        windows: &[],
+    };
+    let loss = sum_pooling_quadratic(&case, DType::F64, "sum");
+    let error = fj_api::build_grad_jaxpr_with_avals(
+        &loss,
+        &[0],
+        &[AbstractValue {
+            dtype: DType::F64,
+            shape: Shape::vector(u32::MAX),
+        }],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("intermediate extent"), "{error}");
+
+    // An empty axis cannot hide malformed geometry on a different axis.
+    let mut invalid = equation(Primitive::ReduceWindow, &[0], 1);
+    invalid.params = [
+        ("window_dimensions".to_owned(), "1,1".to_owned()),
+        ("base_dilation".to_owned(), format!("1,{}", usize::MAX)),
+    ]
+    .into();
+    let invalid = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(2)],
+        vec![invalid, equation(Primitive::ReduceSum, &[1], 2)],
+    );
+    let avals = [AbstractValue {
+        dtype: DType::F64,
+        shape: Shape { dims: vec![0, 2] },
+    }];
+    assert!(fj_api::build_grad_jaxpr_with_avals(&invalid, &[0], &avals).is_err());
+}
+
 #[test]
 fn default_hessian_preserves_large_f32_parameter_and_bias_curvature() {
     // A 1e-5 finite-difference step disappears at this F32 magnitude. The
@@ -1234,7 +1699,11 @@ fn resized_rfft_spectral_loss_has_exact_compiled_gradient_and_curvature() {
             let direction = [1.0, -2.0, 3.0, 4.0, 9.0, 8.0];
             let args = vec![tensor(dtype, &[len as u32], &values[..len])];
             let loss = fj_api::trace_jaxpr_for_values(
-                |xs| Ok(vec![xs[0].rfft(Some(4))?.imag()?.square()?.reduce_sum(None)?]),
+                |xs| {
+                    Ok(vec![
+                        xs[0].rfft(Some(4))?.imag()?.square()?.reduce_sum(None)?,
+                    ])
+                },
                 &args,
             )
             .unwrap();
@@ -1258,7 +1727,10 @@ fn resized_rfft_spectral_loss_has_exact_compiled_gradient_and_curvature() {
             let compiled = jit(derivative).call(args.clone()).unwrap();
             assert_eq!(compiled[0].dtype(), dtype);
             assert_values(&compiled[0], &gradient);
-            assert_values(&grad(loss.clone()).call(args.clone()).unwrap()[0], &gradient);
+            assert_values(
+                &grad(loss.clone()).call(args.clone()).unwrap()[0],
+                &gradient,
+            );
 
             let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
             let mut seeded = args;
@@ -1280,7 +1752,11 @@ fn resized_irfft_loss_differentiates_real_and_imaginary_parameters() {
         let loss = fj_api::trace_jaxpr_for_values(
             |xs| {
                 Ok(vec![
-                    xs[0].complex(&xs[1])?.irfft(Some(4))?.square()?.reduce_sum(None)?,
+                    xs[0]
+                        .complex(&xs[1])?
+                        .irfft(Some(4))?
+                        .square()?
+                        .reduce_sum(None)?,
                 ])
             },
             &args,

@@ -2965,7 +2965,10 @@ fn real_fft_length_for_ad(
     });
     let length = match raw {
         Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
-            AdError::EvalFailed(format!("invalid {} fft length: {raw:?}", primitive.as_str()))
+            AdError::EvalFailed(format!(
+                "invalid {} fft length: {raw:?}",
+                primitive.as_str()
+            ))
         })?,
         None if primitive == Primitive::Irfft => input_len.saturating_sub(1).saturating_mul(2),
         None => input_len,
@@ -6822,10 +6825,8 @@ fn primitive_pullback(
             .map_err(|e| AdError::EvalFailed(e.to_string()))?;
             let inv_n = reciprocal_scalar_matching_cotangent_dtype(g, fft_length);
             let scaled = value_mul(&fft_g, &inv_n)?;
-            let weighted = scale_hermitian_adjoint(
-                tensor_value(&scaled, "IRFFT VJP spectrum")?,
-                fft_length,
-            )?;
+            let weighted =
+                scale_hermitian_adjoint(tensor_value(&scaled, "IRFFT VJP spectrum")?, fft_length)?;
             let conjugate = eval_primitive(
                 Primitive::Conj,
                 std::slice::from_ref(&weighted),
@@ -14356,12 +14357,8 @@ fn emit_symbolic_real_fft_pullback(
     let last_axis = input.shape.rank() - 1;
     match equation.primitive {
         Primitive::Rfft => {
-            let extended = builder.emit_resize_fft_cotangent(
-                cotangent,
-                &output.shape,
-                output.dtype,
-                n,
-            )?;
+            let extended =
+                builder.emit_resize_fft_cotangent(cotangent, &output.shape, output.dtype, n)?;
             let transformed = builder.emit_unary(Primitive::Fft, Atom::Var(extended));
             let real = builder.emit_unary(Primitive::Real, Atom::Var(transformed));
             let mut shape = input.shape.clone();
@@ -14388,11 +14385,8 @@ fn emit_symbolic_real_fft_pullback(
                 SmallVec::new(),
                 BTreeMap::from([("length".to_owned(), half_len.to_string())]),
             );
-            let dc = builder.emit_binary(
-                Primitive::Eq,
-                Atom::Var(bins),
-                Atom::Lit(Literal::I64(0)),
-            );
+            let dc =
+                builder.emit_binary(Primitive::Eq, Atom::Var(bins), Atom::Lit(Literal::I64(0)));
             let endpoint = if n.is_multiple_of(2) {
                 let nyquist = builder.emit_binary(
                     Primitive::Eq,
@@ -14417,6 +14411,212 @@ fn emit_symbolic_real_fft_pullback(
         }
         _ => Err(AdError::UnsupportedPrimitive(equation.primitive)),
     }
+}
+
+/// Transpose sum pooling without expanding individual windows into the graph.
+/// For one axis, dilate the cotangent by the forward stride, pad by
+/// (W - 1 - p_low, I - G + p_low), and sum the same dilated window at stride 1.
+/// Here I, W, and G are the effective input, window, and cotangent extents.
+/// Finally sample the original input's base-dilation positions. The resulting
+/// Pad/ReduceWindow/Slice graph is linear and supports further differentiation.
+fn emit_symbolic_reduce_window_sum_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangent: VarId,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let avals = var_avals.ok_or_else(|| {
+        AdError::EvalFailed(
+            "symbolic reduce_window transposes require input shapes; use an AD builder with_avals"
+                .to_owned(),
+        )
+    })?;
+    let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+    let output = symbolic_atom_aval(&Atom::Var(equation.outputs[0]), avals)?;
+    let rank = input.shape.rank();
+    let params = &equation.params;
+    let sizes = |key: &str, default: usize| -> Result<Vec<usize>, AdError> {
+        let Some(raw) = params.get(key) else {
+            return Ok(vec![default; rank]);
+        };
+        if rank == 0 && raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let values = raw
+            .split(',')
+            .map(|token| {
+                token
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        AdError::EvalFailed(format!(
+                            "invalid positive reduce_window {key} token: {token:?}"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if values.len() != rank {
+            return Err(AdError::EvalFailed(format!(
+                "reduce_window {key} length {} does not match rank {rank}",
+                values.len()
+            )));
+        }
+        Ok(values)
+    };
+    let window = sizes("window_dimensions", 2)?;
+    let strides = sizes("window_strides", 1)?;
+    let base_dilation = sizes("base_dilation", 1)?;
+    let window_dilation = sizes("window_dilation", 1)?;
+    if output.shape.rank() != rank {
+        return Err(AdError::EvalFailed(
+            "reduce_window cotangent rank mismatch".to_owned(),
+        ));
+    }
+    let out_dims: Vec<_> = output.shape.dims.iter().map(|&dim| dim as usize).collect();
+    let mut input_extents = Vec::with_capacity(rank);
+    let mut window_extents = Vec::with_capacity(rank);
+    for axis in 0..rank {
+        let extent = |size: usize, dilation: usize| {
+            if size == 0 {
+                return Ok(0);
+            }
+            (size - 1)
+                .checked_mul(dilation)
+                .and_then(|span| span.checked_add(1))
+                .ok_or_else(|| {
+                    AdError::EvalFailed(format!(
+                        "reduce_window transpose dilated extent overflow on axis {axis}"
+                    ))
+                })
+        };
+        input_extents.push(extent(
+            input.shape.dims[axis] as usize,
+            base_dilation[axis],
+        )?);
+        let window_extent = extent(window[axis], window_dilation[axis])?;
+        // Check the SAME geometry used by reduce_window_grad_pad_lows before
+        // it computes its offsets, including shapes with an empty axis.
+        out_dims[axis]
+            .saturating_sub(1)
+            .checked_mul(strides[axis])
+            .and_then(|span| span.checked_add(window_extent))
+            .ok_or_else(|| {
+                AdError::EvalFailed(format!(
+                    "reduce_window transpose covered extent overflow on axis {axis}"
+                ))
+            })?;
+        window_extents.push(window_extent);
+    }
+    let pad_lows = reduce_window_grad_pad_lows(
+        params.get("padding").map(String::as_str).unwrap_or("VALID"),
+        &out_dims,
+        &input_extents,
+        &window,
+        &window_dilation,
+        &strides,
+    )?;
+    // The typed AD entry point validates the primal geometry before reaching
+    // this rule. Do not materialize a padded/dilated empty cotangent: either
+    // empty side makes the entire linear map's pullback identically zero.
+    if input.shape.dims.contains(&0) || output.shape.dims.contains(&0) {
+        return Ok(builder.emit_zeros_like(equation.inputs[0].clone()));
+    }
+    if rank == 0 {
+        return Ok(cotangent);
+    }
+    let mut lows = Vec::with_capacity(rank);
+    let mut highs = Vec::with_capacity(rank);
+    let mut interiors = Vec::with_capacity(rank);
+    let mut slice_strides = Vec::with_capacity(rank);
+    for axis in 0..rank {
+        let overflow = || {
+            AdError::EvalFailed(format!(
+                "reduce_window transpose intermediate extent exceeds supported shape on axis {axis}"
+            ))
+        };
+        let padded = input_extents[axis]
+            .checked_add(window_extents[axis] - 1)
+            .ok_or_else(overflow)?;
+        u32::try_from(padded).map_err(|_| overflow())?;
+        let cotangent_extent = (out_dims[axis] - 1)
+            .checked_mul(strides[axis])
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(overflow)?;
+        // Signed padding also handles strides leaving unused trailing input
+        // positions and forward padding larger than the effective window.
+        let low = window_extents[axis] as i128 - 1 - pad_lows[axis] as i128;
+        let high = input_extents[axis] as i128 - cotangent_extent as i128 + pad_lows[axis] as i128;
+        lows.push(i64::try_from(low).map_err(|_| overflow())?.to_string());
+        highs.push(i64::try_from(high).map_err(|_| overflow())?.to_string());
+        let interior = if out_dims[axis] == 1 {
+            0
+        } else {
+            strides[axis] - 1
+        };
+        interiors.push(u32::try_from(interior).map_err(|_| overflow())?.to_string());
+        let step = if input.shape.dims[axis] == 1 {
+            1
+        } else {
+            base_dilation[axis]
+        };
+        slice_strides.push(u32::try_from(step).map_err(|_| overflow())?.to_string());
+    }
+    let padded = builder.emit_binary_params(
+        Primitive::Pad,
+        Atom::Var(cotangent),
+        Atom::Lit(zero_literal_for_dtype(input.dtype)),
+        BTreeMap::from([
+            ("padding_low".to_owned(), lows.join(",")),
+            ("padding_high".to_owned(), highs.join(",")),
+            ("padding_interior".to_owned(), interiors.join(",")),
+        ]),
+    );
+    let sums = builder.emit_unary_params(
+        Primitive::ReduceWindow,
+        Atom::Var(padded),
+        BTreeMap::from([
+            ("reduce_op".to_owned(), "sum".to_owned()),
+            (
+                "window_dimensions".to_owned(),
+                window
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("window_strides".to_owned(), vec!["1"; rank].join(",")),
+            (
+                "window_dilation".to_owned(),
+                window_dilation
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("padding".to_owned(), "VALID".to_owned()),
+        ]),
+    );
+    if base_dilation.iter().all(|&factor| factor == 1) {
+        return Ok(sums);
+    }
+    Ok(builder.emit_unary_params(
+        Primitive::Slice,
+        Atom::Var(sums),
+        BTreeMap::from([
+            ("start_indices".to_owned(), vec!["0"; rank].join(",")),
+            (
+                "limit_indices".to_owned(),
+                input_extents
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("strides".to_owned(), slice_strides.join(",")),
+        ]),
+    ))
 }
 
 /// Transpose a convolution into two compact convolutions. For one spatial axis,
@@ -18096,6 +18296,18 @@ fn emit_symbolic_vjp_equation(
                 builder.emit_broadcast_reduced_to(g(), p(0), params)
             })])
         }
+        Primitive::ReduceWindow => {
+            let reduce_op = params.get("reduce_op").map(String::as_str).unwrap_or("sum");
+            if !matches!(reduce_op, "sum" | "add") {
+                return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+            }
+            if !need_input[0] {
+                return Ok(vec![None]);
+            }
+            let gradient =
+                emit_symbolic_reduce_window_sum_pullback(builder, eqn, g_var, var_avals)?;
+            Ok(vec![Some(gradient)])
+        }
         Primitive::ReduceMax | Primitive::ReduceMin => Ok(vec![need_input[0].then(|| {
             let y_bcast = builder.emit_broadcast_reduced_to(Atom::Var(p_out[0]), p(0), params);
             let g_bcast = builder.emit_broadcast_reduced_to(g(), p(0), params);
@@ -18183,9 +18395,11 @@ fn emit_symbolic_vjp_equation(
                 builder.emit_binary_params(Primitive::Reshape, g(), p(0), reshape_params)
             })])
         }
-        Primitive::Fft | Primitive::Ifft => Ok(vec![need_input[0].then(|| {
-            builder.emit_unary_params(eqn.primitive, g(), params.clone())
-        })]),
+        Primitive::Fft | Primitive::Ifft => {
+            Ok(vec![need_input[0].then(|| {
+                builder.emit_unary_params(eqn.primitive, g(), params.clone())
+            })])
+        }
         Primitive::Rfft | Primitive::Irfft => {
             if !need_input[0] {
                 return Ok(vec![None]);
@@ -38693,21 +38907,20 @@ mod tests {
     }
 
     fn extract_complex_vec(v: &Value) -> Vec<(f64, f64)> {
-        match v {
-            Value::Tensor(t) => t
-                .elements
-                .iter()
-                .map(|l| {
-                    l.as_complex128()
-                        .unwrap_or((l.as_f64().unwrap_or(0.0), 0.0))
+        let components = |literal: &Literal| {
+            literal
+                .as_complex128()
+                .or_else(|| {
+                    literal
+                        .as_complex64()
+                        .map(|(real, imaginary)| (f64::from(real), f64::from(imaginary)))
                 })
-                .collect(),
-            Value::Scalar(l) => {
-                vec![
-                    l.as_complex128()
-                        .unwrap_or((l.as_f64().unwrap_or(0.0), 0.0)),
-                ]
-            }
+                .or_else(|| literal.as_f64().map(|real| (real, 0.0)))
+                .expect("numeric literal required by complex test oracle")
+        };
+        match v {
+            Value::Tensor(t) => t.elements.iter().map(components).collect(),
+            Value::Scalar(l) => vec![components(l)],
         }
     }
 

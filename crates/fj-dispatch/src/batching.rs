@@ -12413,7 +12413,7 @@ mod tests {
                 make_f64_tensor(&[1, 4, 1], &[1.0, 2.0, 3.0, 4.0]),
                 make_f64_tensor(&[2, 1, 1], &[2.0, -1.0]),
                 BTreeMap::from([
-                    ("padding".to_owned(), "(-1,2)".to_owned()),
+                    ("padding".to_owned(), "(1,2)".to_owned()),
                     ("lhs_dilation".to_owned(), "2".to_owned()),
                     ("rhs_dilation".to_owned(), "2".to_owned()),
                 ]),
@@ -12429,6 +12429,71 @@ mod tests {
             let kernels =
                 Value::Tensor(TensorValue::stack_axis0(&[kernel.clone(), kernel]).unwrap());
             assert_symbolic_index_lanes(&graph, &[images, kernels], &[Some(0); 2], 2);
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_convolution_rejects_negative_explicit_padding_consistently() {
+        let logical = [
+            make_f64_tensor(&[1, 4, 1], &[1.0, 2.0, 3.0, 4.0]),
+            make_f64_tensor(&[2, 1, 1], &[2.0, -1.0]),
+        ];
+        let params = BTreeMap::from([
+            ("padding".to_owned(), "(-1,2)".to_owned()),
+            ("lhs_dilation".to_owned(), "2".to_owned()),
+            ("rhs_dilation".to_owned(), "2".to_owned()),
+        ]);
+        let eager = fj_lax::eval_primitive(Primitive::Conv, &logical, &params).unwrap_err();
+        assert!(matches!(
+            eager,
+            fj_lax::EvalError::Unsupported { primitive: Primitive::Conv, ref detail }
+                if detail.contains("non-negative")
+        ));
+        let traced = fj_trace::make_jaxpr_fallible(
+            |args| args[0].primitive_with_params(Primitive::Conv, &[&args[1]], params.clone()),
+            logical
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            traced,
+            fj_trace::TraceError::InvalidPrimitiveParam {
+                primitive: Primitive::Conv,
+                key: "padding",
+                ..
+            }
+        ));
+
+        // Invalid metadata must also fail when transforming an existing Jaxpr,
+        // including an empty map that will never execute a concrete lane.
+        let mut graph = symbolic_primitive_program(Primitive::Conv, &logical, BTreeMap::new());
+        graph.equations[0].params = params;
+        for batch in [0u32, 2] {
+            let avals = [
+                fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![batch, 1, 4, 1],
+                    },
+                },
+                fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![2, 1, 1],
+                    },
+                },
+            ];
+            let error = batch_jaxpr_with_avals(
+                &graph,
+                &avals,
+                &[Some(0), None],
+                &[Some(0)],
+                batch as usize,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("padding"), "{error}");
         }
     }
 
