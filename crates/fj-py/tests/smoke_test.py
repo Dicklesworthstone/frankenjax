@@ -64,6 +64,44 @@ def test_numpy_dataset_roundtrip():
     print("✓ NumPy datasets preserve shape and dtype through JIT/grad and exact round trips")
 
 
+def test_statistical_reductions_and_normalization():
+    """Compare eager/compiled statistics and their derivatives with numerical references."""
+    for dtype in (np.float16, np.float32, np.float64, np.complex64, np.complex128):
+        data = np.arange(24, dtype=np.float64).reshape(2, 3, 4).astype(dtype)
+        if np.issubdtype(dtype, np.complexfloating):
+            data = data + 0.5j * data
+        array = fj.asarray(data)
+        for axis in (None, 0, -1, (0, 2), ()):
+            for keepdims in (False, True):
+                def stats(x):
+                    return (x.mean(axis=axis, keepdims=keepdims),
+                            x.var(axis=axis, keepdims=keepdims),
+                            x.std(axis=axis, keepdims=keepdims))
+                expected = (np.mean(data, axis=axis, keepdims=keepdims),
+                            np.var(data, axis=axis, keepdims=keepdims),
+                            np.std(data, axis=axis, keepdims=keepdims))
+                for operation in (stats, fj.jit(stats)):
+                    for actual, reference in zip(operation(array), expected):
+                        actual = np.asarray(actual)
+                        assert actual.shape == reference.shape
+                        assert actual.dtype == reference.dtype
+                        np.testing.assert_allclose(actual, reference, rtol=2e-3, atol=2e-3)
+
+    data = np.array([[1.0, 2.0, 5.0], [2.0, 4.0, 7.0]], dtype=np.float32)
+    array = fj.asarray(data)
+    normalize = fj.jit(lambda x: (x - x.mean(axis=-1, keepdims=True)) /
+                       (x.var(axis=-1, keepdims=True) + 1e-5).sqrt())
+    expected = (data - data.mean(axis=-1, keepdims=True)) / np.sqrt(
+        data.var(axis=-1, keepdims=True) + 1e-5)
+    np.testing.assert_allclose(np.asarray(normalize(array)), expected, rtol=2e-6)
+    gradient = fj.jit(fj.grad(lambda x: x.var(axis=1, ddof=1).sum()))(array)
+    expected_gradient = 2 * (data - data.mean(axis=1, keepdims=True)) / 2
+    np.testing.assert_allclose(np.asarray(gradient), expected_gradient, atol=1e-6)
+    mapped = fj.jit(fj.vmap(lambda row: row.var(keepdims=True)))(array)
+    np.testing.assert_allclose(np.asarray(mapped), data.var(axis=1, keepdims=True), rtol=2e-6)
+    print("✓ statistical reductions preserve dtype/axes and compose with JIT, grad, and vmap")
+
+
 def test_functional_random_keys():
     """Thread runtime ThreeFry keys through compiled batches and scans."""
     key = fj.random.PRNGKey(42)
@@ -2014,6 +2052,7 @@ if __name__ == "__main__":
     test_float0_sentinel()
     test_environment_info()
     test_numpy_dataset_roundtrip()
+    test_statistical_reductions_and_normalization()
     test_functional_random_keys()
     test_callable_jacobians_and_hessian()
     test_batched_matrix_and_fft_transforms()

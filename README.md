@@ -131,6 +131,34 @@ source dtypes, including int8/int16, object, and structured arrays, require an
 explicit supported `dtype` where NumPy can perform the requested conversion.
 For example, use `fj.asarray(small_integer_data, dtype=np.int32)`.
 
+Array and tracer methods `sum`, `prod`, `mean`, `min`, `max`, `var`, and `std`
+accept `axis=None`, an integer axis, or a tuple of axes, including negative
+axes. Use `keepdims=True` to retain reduced dimensions for broadcasting:
+
+```python
+@fj.jit
+def normalize(samples):
+    mean = samples.mean(axis=-1, keepdims=True)
+    variance = samples.var(axis=-1, keepdims=True)
+    return (samples - mean) / (variance + 1e-5).sqrt()
+
+x = fj.asarray([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]], dtype=np.float32)
+normalized = normalize(x)
+assert normalized.shape == (2, 3)
+sample_variance = x.var(axis=1, ddof=1)
+np.testing.assert_allclose(np.asarray(sample_variance), [1.0, 4.0])
+```
+
+Variance and standard deviation use a centered calculation, support static
+`ddof` corrections (default `0`), and return NaN when the corrected count is
+nonpositive. Complex inputs return real variance and standard deviation using
+the squared magnitude of deviations. Half-precision sums, products, means,
+and variances compute in float32 before casting back. Integer and boolean
+means, variances, and standard
+deviations return float64; `sum` and `prod` promote bool/int32 to int64 and
+uint32 to uint64. These array methods compose with `jit`, differentiation, and
+`vmap`.
+
 The `frankenjax` extension also accepts Python callables. Use static arguments
 for values that control Python branches, loop counts, or reshape dimensions:
 
