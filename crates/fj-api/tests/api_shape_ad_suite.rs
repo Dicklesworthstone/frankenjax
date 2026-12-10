@@ -1184,6 +1184,135 @@ fn shape_aware_conditional_pullback_reduces_captured_scalar_cotangents() {
     }
 }
 
+#[test]
+fn compiled_fourier_losses_preserve_imaginary_frequency_gradient_signs() {
+    for dtype in [DType::F32, DType::F64] {
+        for inverse in [false, true] {
+            let args = vec![tensor(dtype, &[4], &[1.0, 2.0, 3.0, 5.0])];
+            let loss = fj_api::trace_jaxpr_for_values(
+                |xs| {
+                    let spectrum = if inverse {
+                        let complex_dtype = if dtype == DType::F32 {
+                            DType::Complex64
+                        } else {
+                            DType::Complex128
+                        };
+                        xs[0].convert_element_type(complex_dtype)?.ifft(None)?
+                    } else {
+                        xs[0].fft(None)?
+                    };
+                    Ok(vec![
+                        spectrum.imag()?.slice(&[1], &[2], None)?.reduce_sum(None)?,
+                    ])
+                },
+                &args,
+            )
+            .unwrap();
+            let expected = if inverse {
+                [0.0, 0.25, 0.0, -0.25]
+            } else {
+                [0.0, -1.0, 0.0, 1.0]
+            };
+            let derivative =
+                fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_avals(&args)).unwrap();
+            for outputs in [
+                grad(loss).call(args.clone()).unwrap(),
+                jit(derivative).call(args).unwrap(),
+            ] {
+                assert_eq!(outputs[0].dtype(), dtype);
+                assert_values(&outputs[0], &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn resized_rfft_spectral_loss_has_exact_compiled_gradient_and_curvature() {
+    for dtype in [DType::F32, DType::F64] {
+        for len in [3_usize, 6] {
+            let values = [1.0, 2.0, 3.0, 5.0, 7.0, 11.0];
+            let direction = [1.0, -2.0, 3.0, 4.0, 9.0, 8.0];
+            let args = vec![tensor(dtype, &[len as u32], &values[..len])];
+            let loss = fj_api::trace_jaxpr_for_values(
+                |xs| Ok(vec![xs[0].rfft(Some(4))?.imag()?.square()?.reduce_sum(None)?]),
+                &args,
+            )
+            .unwrap();
+            // Only bin one has an imaginary part: x3-x1, with x3=0 when
+            // padded. Cropped x4/x5 never contribute to this polynomial.
+            let (expected_loss, gradient, curvature) = if len == 3 {
+                (4.0, vec![0.0, 4.0, 0.0], vec![0.0, -4.0, 0.0])
+            } else {
+                (
+                    9.0,
+                    vec![0.0, -6.0, 0.0, 6.0, 0.0, 0.0],
+                    vec![0.0, -12.0, 0.0, 12.0, 0.0, 0.0],
+                )
+            };
+            assert_values(
+                &jit(loss.clone()).call(args.clone()).unwrap()[0],
+                &[expected_loss],
+            );
+            let avals = input_avals(&args);
+            let derivative = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let compiled = jit(derivative).call(args.clone()).unwrap();
+            assert_eq!(compiled[0].dtype(), dtype);
+            assert_values(&compiled[0], &gradient);
+            assert_values(&grad(loss.clone()).call(args.clone()).unwrap()[0], &gradient);
+
+            let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let mut seeded = args;
+            seeded.push(tensor(dtype, &[len as u32], &direction[..len]));
+            let output = jit(hvp).call(seeded).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_values(&output[0], &curvature);
+        }
+    }
+}
+
+#[test]
+fn resized_irfft_loss_differentiates_real_and_imaginary_parameters() {
+    for dtype in [DType::F32, DType::F64] {
+        let args = vec![
+            tensor(dtype, &[5], &[10.0, -2.0, -2.0, 123.0, 456.0]),
+            tensor(dtype, &[5], &[7.0, 2.0, 9.0, 13.0, 15.0]),
+        ];
+        let loss = fj_api::trace_jaxpr_for_values(
+            |xs| {
+                Ok(vec![
+                    xs[0].complex(&xs[1])?.irfft(Some(4))?.square()?.reduce_sum(None)?,
+                ])
+            },
+            &args,
+        )
+        .unwrap();
+        // Parseval gives L=(a0²+a2²+2*a1²+2*b1²)/4. Imaginary
+        // endpoints and all cropped bins have zero gradient and curvature.
+        assert_values(&jit(loss.clone()).call(args.clone()).unwrap()[0], &[30.0]);
+        let avals = input_avals(&args);
+        let derivative = fj_api::build_grad_jaxpr_with_avals(&loss, &[0, 1], &avals).unwrap();
+        for outputs in [
+            grad(loss.clone())
+                .with_argnums(&[0, 1])
+                .call(args.clone())
+                .unwrap(),
+            jit(derivative).call(args.clone()).unwrap(),
+        ] {
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_eq!(outputs[1].dtype(), dtype);
+            assert_values(&outputs[0], &[5.0, -2.0, -1.0, 0.0, 0.0]);
+            assert_values(&outputs[1], &[0.0, 2.0, 0.0, 0.0, 0.0]);
+        }
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0, 1], &avals).unwrap();
+        let mut seeded = args;
+        seeded.push(tensor(dtype, &[5], &[2.0, 3.0, 4.0, 5.0, 6.0]));
+        seeded.push(tensor(dtype, &[5], &[7.0, 8.0, 9.0, 10.0, 11.0]));
+        let outputs = jit(hvp).call(seeded).unwrap();
+        assert_values(&outputs[0], &[1.0, 3.0, 2.0, 0.0, 0.0]);
+        assert_values(&outputs[1], &[0.0, 8.0, 0.0, 0.0, 0.0]);
+    }
+}
+
 fn product_program(primitive: Primitive, params: &[(&str, &str)], reduce_result: bool) -> Jaxpr {
     let input_count = if primitive == Primitive::Scan { 2 } else { 1 };
     let mut product = equation(

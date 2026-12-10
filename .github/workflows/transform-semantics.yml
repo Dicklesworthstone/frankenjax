@@ -62,6 +62,7 @@ jobs:
         run: |
           cargo test --locked -p fj-ad -p fj-trace -p fj-interpreters -p frankenjax-lax --lib
           cargo test --locked -p fj-interpreters --test staging_effects
+          cargo test --locked -p fj-conformance --test ad_numerical_verification
       - name: Test IR identity and compilation cache keys
         if: success() || failure()
         run: cargo test --locked -p frankenjax-core -p fj-cache --lib

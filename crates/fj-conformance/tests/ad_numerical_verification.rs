@@ -86,6 +86,62 @@ fn loss_multi(prim: Primitive, a: &Value, gs: &[Value], params: &BTreeMap<String
     total
 }
 
+fn loss_bilinear(prim: Primitive, x: &Value, g: &Value, params: &BTreeMap<String, String>) -> f64 {
+    let output = eval_primitive(prim, std::slice::from_ref(x), params).unwrap();
+    let output = output.as_tensor().unwrap();
+    let g = g.as_tensor().unwrap();
+    assert_eq!(output.shape, g.shape, "cotangent must match output shape");
+    let parts = |value: &Literal| match value {
+        Literal::Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
+        Literal::Complex64Bits(re, im) => (
+            f64::from(f32::from_bits(*re)),
+            f64::from(f32::from_bits(*im)),
+        ),
+        _ => (value.as_f64().unwrap(), 0.0),
+    };
+    // JAX represents complex cotangents using Re(sum(g * y)), without
+    // conjugating g. A Hermitian inner product would hide transpose sign bugs.
+    output
+        .elements
+        .iter()
+        .zip(g.elements.iter())
+        .map(|(y, g)| {
+            let (yr, yi) = parts(y);
+            let (gr, gi) = parts(g);
+            yr * gr - yi * gi
+        })
+        .sum()
+}
+
+fn complex_vjp_finite_difference(
+    prim: Primitive,
+    x_data: &[(f64, f64)],
+    g: &Value,
+    params: &BTreeMap<String, String>,
+    eps: f64,
+) -> Vec<(f64, f64)> {
+    let mut numerical = vec![(0.0, 0.0); x_data.len()];
+    for (i, gradient) in numerical.iter_mut().enumerate() {
+        let mut plus = x_data.to_vec();
+        let mut minus = x_data.to_vec();
+        plus[i].0 += eps;
+        minus[i].0 -= eps;
+        gradient.0 = (loss_bilinear(prim, &make_complex128_vector(&plus), g, params)
+            - loss_bilinear(prim, &make_complex128_vector(&minus), g, params))
+            / (2.0 * eps);
+
+        let mut plus = x_data.to_vec();
+        let mut minus = x_data.to_vec();
+        plus[i].1 += eps;
+        minus[i].1 -= eps;
+        // Re((gr + i*gi) * (dx + i*dy)) = gr*dx - gi*dy.
+        gradient.1 = -(loss_bilinear(prim, &make_complex128_vector(&plus), g, params)
+            - loss_bilinear(prim, &make_complex128_vector(&minus), g, params))
+            / (2.0 * eps);
+    }
+    numerical
+}
+
 fn assert_gradients_close(analytical: &[f64], numerical: &[f64], tol: f64, context: &str) {
     assert_eq!(
         analytical.len(),
@@ -1113,73 +1169,26 @@ fn triangular_solve_vjp_numerical() {
 
 #[test]
 fn fft_vjp_numerical() {
-    // FFT is linear, so VJP(g) = adjoint(FFT)(g) = n * IFFT(g)
-    use fj_core::Literal::Complex128Bits;
+    let x_data = [(1.0, 0.5), (2.0, -0.5), (3.0, 1.5), (4.0, -1.5)];
+    let x = make_complex128_vector(&x_data);
+    let g = make_complex128_vector(&[(0.5, 1.25), (-1.5, 0.75), (2.0, -0.5), (0.25, -1.0)]);
+    let params = BTreeMap::new();
+    let vjp_result =
+        fj_ad::vjp_single(Primitive::Fft, std::slice::from_ref(&x), &g, &params).unwrap();
+    let analytical = extract_complex_vec(&vjp_result[0]);
 
-    let x = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![4] },
-            [1.0, 2.0, 3.0, 4.0]
-                .iter()
-                .map(|&v| Literal::from_complex128(v, 0.0))
-                .collect(),
-        )
-        .unwrap(),
+    // Multiplying this seed by the symmetric four-point DFT matrix gives
+    // F^T g = F g. The Hermitian adjoint would swap bins 1 and 3.
+    assert_complex_gradients_close(
+        &analytical,
+        &[(1.25, 0.5), (0.25, 3.5), (3.75, 1.0), (-3.25, 0.0)],
+        1e-10,
+        "FFT bilinear transpose",
     );
-
-    let g = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![4] },
-            (0..4).map(|_| Literal::from_complex128(1.0, 0.0)).collect(),
-        )
-        .unwrap(),
-    );
-
-    let vjp_result = fj_ad::vjp_single(
-        Primitive::Fft,
-        std::slice::from_ref(&x),
-        &g,
-        &BTreeMap::new(),
-    )
-    .unwrap();
-
-    // For linear op FFT: VJP(g) = adjoint(FFT)(g) = n * IFFT(g)
-    let ifft_g =
-        eval_primitive(Primitive::Ifft, std::slice::from_ref(&g), &BTreeMap::new()).unwrap();
-    let n = 4.0;
-
-    let vjp_vals: Vec<(f64, f64)> = vjp_result[0]
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-            _ => panic!("expected complex"),
-        })
-        .collect();
-
-    let ifft_vals: Vec<(f64, f64)> = ifft_g
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-            _ => panic!("expected complex"),
-        })
-        .collect();
-
-    for (i, ((vr, vi), (ir, ii))) in vjp_vals.iter().zip(ifft_vals.iter()).enumerate() {
-        let expected_re = n * ir;
-        let expected_im = n * ii;
-        assert!(
-            (vr - expected_re).abs() < 1e-10 && (vi - expected_im).abs() < 1e-10,
-            "FFT VJP[{i}]: got ({vr},{vi}), expected ({expected_re},{expected_im})"
-        );
-    }
+    // The map is linear, so a power-of-two perturbation has no truncation error
+    // and permits the original tight tolerance on both real/imaginary directions.
+    let numerical = complex_vjp_finite_difference(Primitive::Fft, &x_data, &g, &params, 0.25);
+    assert_complex_gradients_close(&analytical, &numerical, 1e-10, "FFT VJP");
 }
 
 // ======================== Complex primitive VJP ========================
@@ -2140,56 +2149,34 @@ fn rfft_vjp_numerical() {
     let mut params = BTreeMap::new();
     params.insert("fft_length".to_owned(), "4".to_owned());
 
-    // g = ones (complex, length 3 = n/2+1)
-    let g = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![3] },
-            (0..3).map(|_| Literal::from_complex128(1.0, 0.0)).collect(),
-        )
-        .unwrap(),
-    );
+    let g = make_complex128_vector(&[(0.5, 1.25), (-1.5, 0.75), (2.0, -0.5)]);
 
     let vjp_result =
         fj_ad::vjp_single(Primitive::Rfft, std::slice::from_ref(&x), &g, &params).unwrap();
     let analytical = extract_f64_vec(&vjp_result[0]);
 
-    // Numerical: L(x) = sum(Re(RFFT(x))) since g = (1+0i) for all bins
+    // The interior seed's imaginary part must contribute with the bilinear
+    // cotangent sign. DC and Nyquist imaginary parts have no real derivative.
+    assert_gradients_close(
+        &analytical,
+        &[1.0, -0.75, 4.0, -2.25],
+        1e-10,
+        "RFFT bilinear transpose",
+    );
     let eps = 1e-6;
     let mut numerical = vec![0.0; 4];
     for i in 0..4 {
         let mut plus = x_data.to_vec();
         plus[i] += eps;
         let x_plus = make_f64_vector(&plus);
-        let re_plus: f64 = eval_primitive(Primitive::Rfft, std::slice::from_ref(&x_plus), &params)
-            .unwrap()
-            .as_tensor()
-            .unwrap()
-            .elements
-            .iter()
-            .map(|l| match l {
-                Literal::Complex128Bits(re, _) => f64::from_bits(*re),
-                _ => 0.0,
-            })
-            .sum();
+        let loss_plus = loss_bilinear(Primitive::Rfft, &x_plus, &g, &params);
 
         let mut minus = x_data.to_vec();
         minus[i] -= eps;
         let x_minus = make_f64_vector(&minus);
-        let re_minus: f64 =
-            eval_primitive(Primitive::Rfft, std::slice::from_ref(&x_minus), &params)
-                .unwrap()
-                .as_tensor()
-                .unwrap()
-                .elements
-                .iter()
-                .map(|l| match l {
-                    Literal::Complex128Bits(re, _) => f64::from_bits(*re),
-                    _ => 0.0,
-                })
-                .sum();
+        let loss_minus = loss_bilinear(Primitive::Rfft, &x_minus, &g, &params);
 
-        numerical[i] = (re_plus - re_minus) / (2.0 * eps);
+        numerical[i] = (loss_plus - loss_minus) / (2.0 * eps);
     }
 
     assert_gradients_close(&analytical, &numerical, 1e-4, "RFFT VJP");
@@ -2230,7 +2217,10 @@ fn rfft_vjp_numerical_f32() {
         TensorValue::new(
             DType::Complex64,
             Shape { dims: vec![3] },
-            (0..3).map(|_| Literal::from_complex64(1.0, 0.0)).collect(),
+            [(0.5, 1.25), (-1.5, 0.75), (2.0, -0.5)]
+                .iter()
+                .map(|&(re, im)| Literal::from_complex64(re, im))
+                .collect(),
         )
         .unwrap(),
     );
@@ -2248,7 +2238,7 @@ fn rfft_vjp_numerical_f32() {
         .validate_dtype_consistency()
         .expect("RFFT F32 VJP cotangent dtype/element invariant");
 
-    // Finite-difference check on sum(Re(RFFT(x))).
+    // Finite-difference check on Re(sum(g * RFFT(x))) with a non-real seed.
     let analytical: Vec<f64> = vjp_tensor
         .elements
         .iter()
@@ -2263,41 +2253,23 @@ fn rfft_vjp_numerical_f32() {
     for i in 0..4 {
         let mut plus = x_data;
         plus[i] += eps_f32;
-        let re_plus: f64 = eval_primitive(
+        let loss_plus = loss_bilinear(
             Primitive::Rfft,
-            std::slice::from_ref(&make_f32_input(&plus)),
+            &make_f32_input(&plus),
+            &g,
             &params,
-        )
-        .unwrap()
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Literal::Complex64Bits(re, _) => f64::from(f32::from_bits(*re)),
-            _ => 0.0,
-        })
-        .sum();
+        );
 
         let mut minus = x_data;
         minus[i] -= eps_f32;
-        let re_minus: f64 = eval_primitive(
+        let loss_minus = loss_bilinear(
             Primitive::Rfft,
-            std::slice::from_ref(&make_f32_input(&minus)),
+            &make_f32_input(&minus),
+            &g,
             &params,
-        )
-        .unwrap()
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Literal::Complex64Bits(re, _) => f64::from(f32::from_bits(*re)),
-            _ => 0.0,
-        })
-        .sum();
+        );
 
-        numerical[i] = (re_plus - re_minus) / (2.0 * f64::from(eps_f32));
+        numerical[i] = (loss_plus - loss_minus) / (2.0 * f64::from(eps_f32));
     }
 
     for (i, (a, n)) in analytical.iter().zip(numerical.iter()).enumerate() {
@@ -2829,72 +2801,24 @@ fn eigh_vjp_numerical() {
 
 #[test]
 fn ifft_vjp_numerical() {
-    // IFFT is linear, so VJP(g) = adjoint(IFFT)(g) = (1/n) * FFT(g)
-    use fj_core::Literal::Complex128Bits;
+    let x_data = [(1.0, 0.5), (-0.5, -1.0), (2.0, 1.5), (0.25, -0.75)];
+    let x = make_complex128_vector(&x_data);
+    let g = make_complex128_vector(&[(0.5, 1.25), (-1.5, 0.75), (2.0, -0.5), (0.25, -1.0)]);
+    let params = BTreeMap::new();
+    let vjp_result =
+        fj_ad::vjp_single(Primitive::Ifft, std::slice::from_ref(&x), &g, &params).unwrap();
+    let analytical = extract_complex_vec(&vjp_result[0]);
 
-    let x = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![4] },
-            [1.0, -0.5, 2.0, 0.3]
-                .iter()
-                .map(|&v| Literal::from_complex128(v, 0.0))
-                .collect(),
-        )
-        .unwrap(),
+    // The inverse DFT matrix is symmetric as well; its transpose keeps the
+    // positive phase and 1/n normalization, without conjugating the seed.
+    assert_complex_gradients_close(
+        &analytical,
+        &[(0.3125, 0.125), (-0.8125, 0.0), (0.9375, 0.25), (0.0625, 0.875)],
+        1e-10,
+        "IFFT bilinear transpose",
     );
-
-    let g = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![4] },
-            (0..4).map(|_| Literal::from_complex128(1.0, 0.0)).collect(),
-        )
-        .unwrap(),
-    );
-
-    let vjp_result = fj_ad::vjp_single(
-        Primitive::Ifft,
-        std::slice::from_ref(&x),
-        &g,
-        &BTreeMap::new(),
-    )
-    .unwrap();
-
-    // For linear op IFFT: VJP(g) = adjoint(IFFT)(g) = (1/n) * FFT(g)
-    let fft_g = eval_primitive(Primitive::Fft, std::slice::from_ref(&g), &BTreeMap::new()).unwrap();
-    let n = 4.0;
-
-    let vjp_vals: Vec<(f64, f64)> = vjp_result[0]
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-            _ => panic!("expected complex"),
-        })
-        .collect();
-
-    let fft_vals: Vec<(f64, f64)> = fft_g
-        .as_tensor()
-        .unwrap()
-        .elements
-        .iter()
-        .map(|l| match l {
-            Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-            _ => panic!("expected complex"),
-        })
-        .collect();
-
-    for (i, ((vr, vi), (fr, fi))) in vjp_vals.iter().zip(fft_vals.iter()).enumerate() {
-        let expected_re = fr / n;
-        let expected_im = fi / n;
-        assert!(
-            (vr - expected_re).abs() < 1e-10 && (vi - expected_im).abs() < 1e-10,
-            "IFFT VJP[{i}]: got ({vr},{vi}), expected ({expected_re},{expected_im})"
-        );
-    }
+    let numerical = complex_vjp_finite_difference(Primitive::Ifft, &x_data, &g, &params, 0.25);
+    assert_complex_gradients_close(&analytical, &numerical, 1e-10, "IFFT VJP");
 }
 
 /// FFT VJP regression for Complex64 input (frankenjax-gvkt).
@@ -2996,85 +2920,28 @@ fn ifft_vjp_complex64_preserves_dtype() {
 
 #[test]
 fn irfft_vjp_numerical() {
-    // IRFFT: C^{n/2+1} → R^n. Verify VJP via finite differences.
-    let x_re = [10.0, -2.0, 2.0];
-    let x_im = [0.0, 3.0, 0.0];
-
-    let x = Value::Tensor(
-        TensorValue::new(
-            DType::Complex128,
-            Shape { dims: vec![3] },
-            x_re.iter()
-                .zip(x_im.iter())
-                .map(|(&r, &i)| Literal::from_complex128(r, i))
-                .collect(),
-        )
-        .unwrap(),
-    );
+    // Include nonzero imaginary endpoint components: IRFFT must ignore them.
+    let x_data = [(10.0, 7.0), (-2.0, 3.0), (2.0, -5.0)];
+    let x = make_complex128_vector(&x_data);
 
     let mut params = BTreeMap::new();
     params.insert("fft_length".to_owned(), "4".to_owned());
 
-    // Cotangent is real (output is real)
-    let g = make_f64_vector(&[1.0, 1.0, 1.0, 1.0]);
+    // A nonuniform real seed makes the interior imaginary gradient observable.
+    let g = make_f64_vector(&[1.0, 0.5, -2.0, 3.0]);
 
     let vjp_result =
         fj_ad::vjp_single(Primitive::Irfft, std::slice::from_ref(&x), &g, &params).unwrap();
 
-    // Finite-difference verification: perturb real and imag parts independently
-    let eps = 1e-6;
-    use fj_core::Literal::Complex128Bits;
-
-    // Check gradient w.r.t. real part of each input element
-    for bin in 0..3 {
-        let mut re_plus = x_re.to_vec();
-        re_plus[bin] += eps;
-        let x_plus = Value::Tensor(
-            TensorValue::new(
-                DType::Complex128,
-                Shape { dims: vec![3] },
-                re_plus
-                    .iter()
-                    .zip(x_im.iter())
-                    .map(|(&r, &i)| Literal::from_complex128(r, i))
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let out_plus =
-            eval_primitive(Primitive::Irfft, std::slice::from_ref(&x_plus), &params).unwrap();
-        let l_plus: f64 = extract_f64_vec(&out_plus).iter().sum();
-
-        let mut re_minus = x_re.to_vec();
-        re_minus[bin] -= eps;
-        let x_minus = Value::Tensor(
-            TensorValue::new(
-                DType::Complex128,
-                Shape { dims: vec![3] },
-                re_minus
-                    .iter()
-                    .zip(x_im.iter())
-                    .map(|(&r, &i)| Literal::from_complex128(r, i))
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let out_minus =
-            eval_primitive(Primitive::Irfft, std::slice::from_ref(&x_minus), &params).unwrap();
-        let l_minus: f64 = extract_f64_vec(&out_minus).iter().sum();
-
-        let numerical_re = (l_plus - l_minus) / (2.0 * eps);
-
-        let vjp_bin = match &vjp_result[0].as_tensor().unwrap().elements[bin] {
-            Complex128Bits(re, _im) => f64::from_bits(*re),
-            _ => panic!("expected complex"),
-        };
-
-        assert!(
-            (vjp_bin - numerical_re).abs() < 1e-4,
-            "IRFFT VJP real part at bin {bin}: analytical={vjp_bin}, numerical={numerical_re}"
-        );
-    }
+    let analytical = extract_complex_vec(&vjp_result[0]);
+    assert_complex_gradients_close(
+        &analytical,
+        &[(0.625, 0.0), (1.5, -1.25), (-1.125, 0.0)],
+        1e-10,
+        "IRFFT bilinear transpose",
+    );
+    let numerical = complex_vjp_finite_difference(Primitive::Irfft, &x_data, &g, &params, 1e-6);
+    assert_complex_gradients_close(&analytical, &numerical, 1e-4, "IRFFT VJP");
 }
 
 /// IRFFT VJP regression for Complex64 input (frankenjax-7ckd / frankenjax-dums
@@ -3121,9 +2988,9 @@ fn irfft_vjp_numerical_complex64() {
             Shape { dims: vec![4] },
             vec![
                 Literal::from_f32(1.0),
-                Literal::from_f32(1.0),
-                Literal::from_f32(1.0),
-                Literal::from_f32(1.0),
+                Literal::from_f32(0.5),
+                Literal::from_f32(-2.0),
+                Literal::from_f32(3.0),
             ],
         )
         .unwrap(),
@@ -3140,6 +3007,9 @@ fn irfft_vjp_numerical_complex64() {
         DType::Complex64,
         "IRFFT VJP must keep Complex64 dtype for Complex64 input"
     );
+    vjp_tensor
+        .validate_dtype_consistency()
+        .expect("IRFFT Complex64 VJP cotangent dtype/element invariant");
 
     // Silent-zero regression (frankenjax-7ckd): gradient must NOT be
     // all-zero. The previous bug in scale_hermitian_adjoint produced a
@@ -3154,53 +3024,47 @@ fn irfft_vjp_numerical_complex64() {
         vjp_tensor.elements
     );
 
-    let extract_f32_sum = |val: &Value| -> f64 {
-        val.as_tensor()
-            .unwrap()
-            .elements
-            .iter()
-            .map(|l| match l {
-                Literal::F32Bits(bits) => f64::from(f32::from_bits(*bits)),
-                _ => panic!("IRFFT Complex64 output must store F32Bits elements"),
-            })
-            .sum()
-    };
-
     // Finite-difference verification, looser tolerance for f32 inputs.
     let eps_f32 = 1e-3_f32;
 
     for bin in 0..3 {
-        let mut re_plus = x_re;
-        re_plus[bin] += eps_f32;
-        let out_plus = eval_primitive(
-            Primitive::Irfft,
-            std::slice::from_ref(&make_input(&re_plus, &x_im)),
-            &params,
-        )
-        .unwrap();
-        let l_plus = extract_f32_sum(&out_plus);
+        for imaginary in [false, true] {
+            let (mut re_plus, mut im_plus) = (x_re, x_im);
+            let (mut re_minus, mut im_minus) = (x_re, x_im);
+            if imaginary {
+                im_plus[bin] += eps_f32;
+                im_minus[bin] -= eps_f32;
+            } else {
+                re_plus[bin] += eps_f32;
+                re_minus[bin] -= eps_f32;
+            }
+            let l_plus = loss_bilinear(
+                Primitive::Irfft,
+                &make_input(&re_plus, &im_plus),
+                &g,
+                &params,
+            );
+            let l_minus = loss_bilinear(
+                Primitive::Irfft,
+                &make_input(&re_minus, &im_minus),
+                &g,
+                &params,
+            );
+            let sign = if imaginary { -1.0 } else { 1.0 };
+            let numerical = sign * (l_plus - l_minus) / (2.0 * f64::from(eps_f32));
 
-        let mut re_minus = x_re;
-        re_minus[bin] -= eps_f32;
-        let out_minus = eval_primitive(
-            Primitive::Irfft,
-            std::slice::from_ref(&make_input(&re_minus, &x_im)),
-            &params,
-        )
-        .unwrap();
-        let l_minus = extract_f32_sum(&out_minus);
-        let numerical_re = (l_plus - l_minus) / (2.0 * f64::from(eps_f32));
+            let vjp_bin = match &vjp_tensor.elements[bin] {
+                Complex64Bits(re, im) => {
+                    f64::from(f32::from_bits(if imaginary { *im } else { *re }))
+                }
+                other => panic!("expected Complex64Bits in VJP, got {other:?}"),
+            };
 
-        let vjp_bin = match &vjp_tensor.elements[bin] {
-            Complex64Bits(re, _im) => f64::from(f32::from_bits(*re)),
-            other => panic!("expected Complex64Bits in VJP, got {other:?}"),
-        };
-
-        assert!(
-            (vjp_bin - numerical_re).abs() < 1e-2,
-            "IRFFT Complex64 VJP real part at bin {bin}: analytical={vjp_bin}, \
-             numerical={numerical_re}"
-        );
+            assert!(
+                (vjp_bin - numerical).abs() < 1e-2,
+                "IRFFT Complex64 VJP at bin {bin}, imaginary={imaginary}: analytical={vjp_bin}, numerical={numerical}"
+            );
+        }
     }
 }
 
@@ -3240,8 +3104,8 @@ fn irfft_vjp_numerical_complex64_odd_fft_length() {
             Shape { dims: vec![3] },
             vec![
                 Literal::from_f32(1.0),
-                Literal::from_f32(1.0),
-                Literal::from_f32(1.0),
+                Literal::from_f32(0.5),
+                Literal::from_f32(-2.0),
             ],
         )
         .unwrap(),
@@ -3268,6 +3132,60 @@ fn irfft_vjp_numerical_complex64_odd_fft_length() {
         "IRFFT Complex64 VJP (odd fft_length) must not produce all-zero gradient: {:?}",
         vjp_tensor.elements
     );
+
+    // With odd n, the highest retained frequency is not a Nyquist endpoint:
+    // both its components contribute, and its transpose weight remains two.
+    let expected = [(-1.0 / 6.0, 0.0), (7.0 / 6.0, 5.0 * 3.0_f64.sqrt() / 6.0)];
+    let eps = 1e-3_f32;
+    for (bin, &(expected_re, expected_im)) in expected.iter().enumerate() {
+        let (analytical_re, analytical_im) = match &vjp_tensor.elements[bin] {
+            Complex64Bits(re, im) => (
+                f64::from(f32::from_bits(*re)),
+                f64::from(f32::from_bits(*im)),
+            ),
+            other => panic!("expected Complex64Bits in VJP, got {other:?}"),
+        };
+        assert_complex_gradients_close(
+            &[(analytical_re, analytical_im)],
+            &[(expected_re, expected_im)],
+            1e-6,
+            "odd IRFFT Complex64 transpose",
+        );
+        for imaginary in [false, true] {
+            let (mut re_plus, mut im_plus) = (x_re, x_im);
+            let (mut re_minus, mut im_minus) = (x_re, x_im);
+            if imaginary {
+                im_plus[bin] += eps;
+                im_minus[bin] -= eps;
+            } else {
+                re_plus[bin] += eps;
+                re_minus[bin] -= eps;
+            }
+            let loss_plus = loss_bilinear(
+                Primitive::Irfft,
+                &make_input(&re_plus, &im_plus),
+                &g,
+                &params,
+            );
+            let loss_minus = loss_bilinear(
+                Primitive::Irfft,
+                &make_input(&re_minus, &im_minus),
+                &g,
+                &params,
+            );
+            let analytical = if imaginary {
+                analytical_im
+            } else {
+                analytical_re
+            };
+            let sign = if imaginary { -1.0 } else { 1.0 };
+            let numerical = sign * (loss_plus - loss_minus) / (2.0 * f64::from(eps));
+            assert!(
+                (analytical - numerical).abs() < 1e-2,
+                "odd IRFFT Complex64 VJP at bin {bin}, imaginary={imaginary}: analytical={analytical}, numerical={numerical}"
+            );
+        }
+    }
 }
 
 // ======================== Edge-Case AD Verification (frankenjax-o2c) ========================
