@@ -4601,8 +4601,8 @@ fn eval_complex_fft(
         });
     }
     checked_fft_len(primitive, n, "FFT fft_length")?;
-    let batch_size = if input_last > 0 {
-        elements.len() / input_last
+    let batch_size = if let Some(batch_size) = elements.len().checked_div(input_last) {
+        batch_size
     } else {
         let batch_dims = &shape.dims[..shape.rank() - 1];
         if batch_dims.contains(&0) {
