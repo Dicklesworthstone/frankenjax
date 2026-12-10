@@ -2955,23 +2955,29 @@ fn real_fft_length_for_ad(
     input_len: usize,
     params: &BTreeMap<String, String>,
 ) -> Result<usize, AdError> {
-    let raw = params.get("fft_length").map(String::as_str).or_else(|| {
-        params.get("fft_lengths").map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .rfind(|part| !part.is_empty())
-                .unwrap_or("")
-        })
-    });
-    let length = match raw {
-        Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
-            AdError::EvalFailed(format!(
-                "invalid {} fft length: {raw:?}",
-                primitive.as_str()
-            ))
-        })?,
-        None if primitive == Primitive::Irfft => input_len.saturating_sub(1).saturating_mul(2),
-        None => input_len,
+    let parse = |raw: &str| {
+        raw.trim()
+            .parse::<u32>()
+            .ok()
+            .map(|length| length as usize)
+            .ok_or_else(|| {
+                AdError::EvalFailed(format!(
+                    "invalid {} fft length (must fit u32): {raw:?}",
+                    primitive.as_str()
+                ))
+            })
+    };
+    let length = if let Some(raw) = params.get("fft_length") {
+        // As in the forward operation, the singular spelling takes precedence.
+        parse(raw)?
+    } else if let Some(raw) = params.get("fft_lengths") {
+        // Direct pullbacks do not evaluate the primal first. Validate every
+        // component, including empty/trailing tokens and ignored leading axes.
+        raw.split(',').try_fold(0usize, |_, entry| parse(entry))?
+    } else if primitive == Primitive::Irfft {
+        input_len.saturating_sub(1).saturating_mul(2)
+    } else {
+        input_len
     };
     if length == 0 || u32::try_from(length).is_err() {
         return Err(AdError::EvalFailed(format!(
@@ -6778,12 +6784,15 @@ fn primitive_pullback(
         }
         // JAX uses the bilinear pairing Re(sum(g * dx)), not the Hermitian
         // inner product. Both DFT matrices are symmetric, so each complex FFT
-        // transposes to itself. Real input projection happens at the VJP boundary.
+        // transposes to itself. Transposing an explicit input resize restores
+        // the original last axis before real/half projection at the VJP boundary.
         Primitive::Fft | Primitive::Ifft => {
             require_input_arity(inputs, 1)?;
+            let input = tensor_value(&inputs[0], "FFT VJP input")?;
+            let (input_len, _) = last_axis_info(input, "FFT VJP input")?;
             let gradient = eval_primitive(primitive, std::slice::from_ref(g), params)
                 .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            Ok(vec![gradient])
+            Ok(vec![resize_fft_cotangent(&gradient, input_len)?])
         }
         // ── RFFT VJP ──
         // RFFT = project_{n/2+1}(DFT(zero_pad(x, n)))
@@ -18396,9 +18405,34 @@ fn emit_symbolic_vjp_equation(
             })])
         }
         Primitive::Fft | Primitive::Ifft => {
-            Ok(vec![need_input[0].then(|| {
-                builder.emit_unary_params(eqn.primitive, g(), params.clone())
-            })])
+            if !need_input[0] {
+                return Ok(vec![None]);
+            }
+            let transformed = builder.emit_unary_params(eqn.primitive, g(), params.clone());
+            let gradient = if let Some(avals) = var_avals {
+                let input = symbolic_atom_aval(&p(0), avals)?;
+                let output = symbolic_atom_aval(&Atom::Var(p_out[0]), avals)?;
+                let input_len = input.shape.dims.last().copied().ok_or_else(|| {
+                    AdError::EvalFailed("symbolic FFT input requires rank >= 1".to_owned())
+                })?;
+                // Fft accepts real/half input, but its cotangent transform is
+                // complex. Pad must use the transform's actual complex dtype;
+                // the VJP boundary projects to the input dtype after resizing.
+                builder.emit_resize_fft_cotangent(
+                    transformed,
+                    &output.shape,
+                    output.dtype,
+                    input_len,
+                )?
+            } else if params.contains_key("fft_length") || params.contains_key("fft_lengths") {
+                return Err(AdError::EvalFailed(
+                    "symbolic resized FFT transposes require input shapes; use an AD builder with_avals"
+                        .to_owned(),
+                ));
+            } else {
+                transformed
+            };
+            Ok(vec![Some(gradient)])
         }
         Primitive::Rfft | Primitive::Irfft => {
             if !need_input[0] {
@@ -38985,11 +39019,7 @@ mod tests {
                     } else {
                         n
                     };
-                    let lengths = if matches!(primitive, Primitive::Rfft | Primitive::Irfft) {
-                        vec![nominal.saturating_sub(1).max(1), nominal, nominal + 2]
-                    } else {
-                        vec![nominal]
-                    };
+                    let lengths = [nominal.saturating_sub(1).max(1), nominal, nominal + 2];
                     for length in lengths {
                         let mut program = make_fft_jaxpr(primitive);
                         // Exercise the accepted alias as well as explicit odd lengths.
@@ -39002,6 +39032,15 @@ mod tests {
                         let output = &jvp_result.primals[0];
                         let tangent = &jvp_result.tangents[0];
                         let output_len = output.as_tensor().unwrap().shape.dims[0] as usize;
+                        assert_eq!(
+                            output_len,
+                            if primitive == Primitive::Rfft {
+                                n / 2 + 1
+                            } else {
+                                n
+                            },
+                            "explicit {primitive:?} length must determine the output shape"
+                        );
                         let seed = fft_ad_test_vector(output.dtype(), output_len, 2.1);
                         assert_eq!(
                             tangent.as_tensor().unwrap().shape,
@@ -39045,6 +39084,82 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_real_fft_pullbacks_validate_every_length_alias_entry() {
+        for primitive in [Primitive::Rfft, Primitive::Irfft] {
+            let (input, seed) = if primitive == Primitive::Rfft {
+                (
+                    make_real_tensor(&[1.0, 2.0, 3.0, 4.0]),
+                    make_complex_tensor(&[(1.0, 0.0), (0.5, -0.25), (2.0, 0.0)]),
+                )
+            } else {
+                (
+                    make_complex_tensor(&[(1.0, 0.0), (0.5, -0.25), (2.0, 0.0)]),
+                    make_real_tensor(&[1.0, 2.0, 3.0, 4.0]),
+                )
+            };
+            for raw in [
+                "",
+                "invalid,4",
+                "-1,4",
+                "4294967296,4",
+                ",4",
+                "2,,4",
+                "2,4,",
+                "2,0",
+            ] {
+                let params = BTreeMap::from([("fft_lengths".to_owned(), raw.to_owned())]);
+                assert!(
+                    vjp_single(primitive, std::slice::from_ref(&input), &seed, &params).is_err(),
+                    "{primitive:?} direct pullback accepted fft_lengths={raw:?}"
+                );
+            }
+            let params = BTreeMap::from([("fft_length".to_owned(), "4".to_owned())]);
+            let expected =
+                vjp_single(primitive, std::slice::from_ref(&input), &seed, &params).unwrap();
+            for raw in ["2, 4", "0, 4"] {
+                let alias = BTreeMap::from([("fft_lengths".to_owned(), raw.to_owned())]);
+                assert_eq!(
+                    vjp_single(primitive, std::slice::from_ref(&input), &seed, &alias).unwrap(),
+                    expected,
+                );
+            }
+            let mut precedence = params;
+            precedence.insert("fft_lengths".to_owned(), "invalid,,".to_owned());
+            assert_eq!(
+                vjp_single(primitive, &[input], &seed, &precedence).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_fft_resize_requires_shapes_but_default_length_does_not() {
+        for primitive in [Primitive::Fft, Primitive::Ifft] {
+            let mut program = make_fft_jaxpr(primitive);
+            let untyped = build_vjp_jaxpr(&program, &[0]).unwrap();
+            untyped.validate_well_formed().unwrap();
+            for key in ["fft_length", "fft_lengths"] {
+                program.equations[0].params = BTreeMap::from([(key.to_owned(), "3".to_owned())]);
+                let error = build_vjp_jaxpr(&program, &[0]).unwrap_err();
+                assert!(
+                    error.to_string().contains("require input shapes"),
+                    "{error}"
+                );
+                let typed = build_vjp_jaxpr_with_avals(
+                    &program,
+                    &[0],
+                    &[AbstractValue {
+                        dtype: DType::Complex64,
+                        shape: Shape::vector(5),
+                    }],
+                )
+                .unwrap();
+                typed.validate_well_formed().unwrap();
             }
         }
     }

@@ -256,20 +256,25 @@ fn parse_optional_fft_length(
     }
 
     if let Some(raw) = params.get("fft_lengths") {
-        let len = raw
+        let lengths = raw
             .split(',')
             .map(str::trim)
-            .rfind(|part| !part.is_empty())
+            .map(|part| {
+                let length = part.parse::<usize>().map_err(|_| EvalError::Unsupported {
+                    primitive,
+                    detail: format!("invalid fft_lengths: {raw}"),
+                })?;
+                checked_fft_len(primitive, length, "FFT fft_lengths entry")?;
+                Ok(length)
+            })
+            .collect::<Result<Vec<_>, EvalError>>()?;
+        return lengths
+            .last()
+            .copied()
             .ok_or_else(|| EvalError::Unsupported {
                 primitive,
                 detail: format!("invalid fft_lengths: {raw}"),
-            })?
-            .parse::<usize>()
-            .map_err(|_| EvalError::Unsupported {
-                primitive,
-                detail: format!("invalid fft_lengths: {raw}"),
-            })?;
-        return Ok(len);
+            });
     }
 
     Ok(default)
@@ -4565,16 +4570,11 @@ fn transform_batches_pow2_vectorized(
 
 // ── FFT ──────────────────────────────────────────────────────────────
 
-/// Compute the 1D FFT along the last axis.
-///
-/// Input: rank-1+ tensor of real or complex values.
-/// Output: complex tensor with the same shape.
-pub(crate) fn eval_fft(
+fn eval_complex_fft(
+    primitive: Primitive,
     inputs: &[Value],
-    _params: &std::collections::BTreeMap<String, String>,
+    params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
-    let primitive = Primitive::Fft;
-
     if inputs.len() != 1 {
         return Err(EvalError::ArityMismatch {
             primitive,
@@ -4584,70 +4584,93 @@ pub(crate) fn eval_fft(
     }
 
     let (shape, in_dtype, elements) = extract_tensor_complex(primitive, &inputs[0])?;
-    let out_dtype = complex_dtype_for(in_dtype);
-
-    let n = last_axis_len(primitive, &shape)?;
-    if n == 0 {
-        return Err(EvalError::Unsupported {
-            primitive,
-            detail: "FFT requires last dimension > 0".to_owned(),
-        });
-    }
-    let batch_size = elements.len() / n;
-
-    // Dense complex output via the threaded per-row transform: extract already
-    // borrowed a packed slice (no per-`Literal` conversion), and the output is
-    // built straight into dense `(re, im)` storage. Rows are independent so large
-    // batches fan out across threads — bit-identical to the serial path.
-    let out_values = transform_batches_dense(&elements, n, batch_size, false);
-    let tensor = TensorValue::new_complex_values(out_dtype, shape, out_values)
-        .map_err(EvalError::InvalidTensor)?;
-    Ok(Value::Tensor(tensor))
-}
-
-// ── IFFT ─────────────────────────────────────────────────────────────
-
-/// Compute the 1D inverse FFT along the last axis.
-///
-/// Input: rank-1+ tensor of complex values.
-/// Output: complex tensor with the same shape.
-pub(crate) fn eval_ifft(
-    inputs: &[Value],
-    _params: &std::collections::BTreeMap<String, String>,
-) -> Result<Value, EvalError> {
-    let primitive = Primitive::Ifft;
-
-    if inputs.len() != 1 {
-        return Err(EvalError::ArityMismatch {
-            primitive,
-            expected: 1,
-            actual: inputs.len(),
-        });
-    }
-
-    let (shape, in_dtype, elements) = extract_tensor_complex(primitive, &inputs[0])?;
-    if !is_complex_dtype(in_dtype) {
+    let inverse = primitive == Primitive::Ifft;
+    if inverse && !is_complex_dtype(in_dtype) {
         return Err(EvalError::Unsupported {
             primitive,
             detail: "IFFT expects complex-valued input, got real tensor".to_owned(),
         });
     }
     let out_dtype = complex_dtype_for(in_dtype);
-
-    let n = last_axis_len(primitive, &shape)?;
+    let input_last = last_axis_len(primitive, &shape)?;
+    let n = parse_optional_fft_length(primitive, params, input_last)?;
     if n == 0 {
         return Err(EvalError::Unsupported {
             primitive,
-            detail: "IFFT requires last dimension > 0".to_owned(),
+            detail: "fft_length must be > 0 (last dimension > 0 when omitted)".to_owned(),
         });
     }
-    let batch_size = elements.len() / n;
+    checked_fft_len(primitive, n, "FFT fft_length")?;
+    let batch_size = if input_last > 0 {
+        elements.len() / input_last
+    } else {
+        let batch_dims = &shape.dims[..shape.rank() - 1];
+        if batch_dims.contains(&0) {
+            0
+        } else {
+            batch_dims.iter().try_fold(1usize, |size, &dim| {
+                size.checked_mul(dim as usize)
+                    .ok_or_else(|| EvalError::Unsupported {
+                        primitive,
+                        detail: "FFT batch size overflows usize".to_owned(),
+                    })
+            })?
+        }
+    };
+    let output_count = checked_output_element_count(primitive, batch_size, n)?;
+    let mut out_dims = shape.dims;
+    replace_last_axis_len(primitive, &mut out_dims, n)?;
+    let out_shape = Shape { dims: out_dims };
+    if batch_size == 0 {
+        return TensorValue::new_complex_values(out_dtype, out_shape, Vec::new())
+            .map(Value::Tensor)
+            .map_err(EvalError::InvalidTensor);
+    }
 
-    // Dense complex output via the threaded per-row inverse transform (see eval_fft).
-    let out_values = transform_batches_dense(&elements, n, batch_size, true);
-    let tensor = TensorValue::new_complex_values(out_dtype, shape, out_values)
+    // Keep the borrowed dense input when its length already matches. Resizing
+    // changes only each row's trailing coordinates, never the batch layout.
+    let elements = if input_last == n {
+        elements
+    } else {
+        let mut resized = vec![(0.0, 0.0); output_count];
+        let copy_len = input_last.min(n);
+        for row in 0..batch_size {
+            resized[row * n..row * n + copy_len]
+                .copy_from_slice(&elements[row * input_last..row * input_last + copy_len]);
+        }
+        Cow::Owned(resized)
+    };
+    // Reuse the existing threaded, vectorized transforms for both directions.
+    let out_values = transform_batches_dense(&elements, n, batch_size, inverse);
+    let tensor = TensorValue::new_complex_values(out_dtype, out_shape, out_values)
         .map_err(EvalError::InvalidTensor)?;
     Ok(Value::Tensor(tensor))
+}
+
+/// Compute the 1D FFT along the last axis.
+///
+/// Input: rank-1+ tensor of real or complex values. Each row is truncated or
+/// zero-padded to `fft_length`, which defaults to its existing last dimension.
+/// Output: complex tensor with the requested last dimension.
+pub(crate) fn eval_fft(
+    inputs: &[Value],
+    params: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_complex_fft(Primitive::Fft, inputs, params)
+}
+
+// ── IFFT ─────────────────────────────────────────────────────────────
+
+/// Compute the 1D inverse FFT along the last axis.
+///
+/// Input: rank-1+ tensor of complex values. Each row is truncated or zero-padded
+/// to `fft_length`, which defaults to its existing last dimension.
+/// Output: complex tensor with the requested last dimension and 1/n scaling.
+pub(crate) fn eval_ifft(
+    inputs: &[Value],
+    params: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_complex_fft(Primitive::Ifft, inputs, params)
 }
 
 // ── RFFT ─────────────────────────────────────────────────────────────
@@ -8927,6 +8950,236 @@ mod tests {
     }
 
     // ── FFT tests ────────────────────────────────────────────
+
+    #[test]
+    fn complex_fft_lengths_crop_and_pad_independent_rows() {
+        let data = [
+            (1.0, 1.0),
+            (2.0, -2.0),
+            (3.0, 0.5),
+            (-1.0, 2.0),
+            (4.0, 0.0),
+            (0.5, -3.0),
+        ];
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let complex = is_complex_dtype(dtype);
+            let input = Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape { dims: vec![2, 3] },
+                    data.iter()
+                        .map(|&(re, im)| match dtype {
+                            DType::F32 => Literal::from_f32(re as f32),
+                            DType::F64 => Literal::from_f64(re),
+                            DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
+                            DType::Complex128 => Literal::from_complex128(re, im),
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            );
+            for primitive in [Primitive::Fft, Primitive::Ifft] {
+                if primitive == Primitive::Ifft && !complex {
+                    continue;
+                }
+                for n in [1usize, 2, 4] {
+                    // Explicit small Fourier sums. Real inputs ignore the
+                    // imaginary components in data; complex inputs retain them.
+                    let forward: &[(f64, f64)] = match (complex, n) {
+                        (false, 1) => &[(1.0, 0.0), (-1.0, 0.0)],
+                        (true, 1) => &[(1.0, 1.0), (-1.0, 2.0)],
+                        (false, 2) => &[(3.0, 0.0), (-1.0, 0.0), (3.0, 0.0), (-5.0, 0.0)],
+                        (true, 2) => &[(3.0, -1.0), (-1.0, 3.0), (3.0, 2.0), (-5.0, 2.0)],
+                        (false, 4) => &[
+                            (6.0, 0.0),
+                            (-2.0, -2.0),
+                            (2.0, 0.0),
+                            (-2.0, 2.0),
+                            (3.5, 0.0),
+                            (-1.5, -4.0),
+                            (-4.5, 0.0),
+                            (-1.5, 4.0),
+                        ],
+                        (true, 4) => &[
+                            (6.0, -0.5),
+                            (-4.0, -1.5),
+                            (2.0, 3.5),
+                            (0.0, 2.5),
+                            (3.5, -1.0),
+                            (-1.5, 1.0),
+                            (-4.5, -1.0),
+                            (-1.5, 9.0),
+                        ],
+                        _ => unreachable!(),
+                    };
+                    let expected = if primitive == Primitive::Ifft {
+                        forward
+                            .chunks_exact(n)
+                            .flat_map(|row| {
+                                (0..n).map(move |k| {
+                                    let (re, im) = row[(n - k) % n];
+                                    (re / n as f64, im / n as f64)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        forward.to_vec()
+                    };
+                    for (key, raw) in [
+                        ("fft_length", n.to_string()),
+                        ("fft_lengths", format!("7, {n}")),
+                    ] {
+                        let params = BTreeMap::from([(key.to_owned(), raw)]);
+                        let result =
+                            crate::eval_primitive(primitive, std::slice::from_ref(&input), &params)
+                                .unwrap();
+                        let tensor = result.as_tensor().unwrap();
+                        assert_eq!(tensor.shape.dims, vec![2, n as u32]);
+                        assert_eq!(tensor.dtype, complex_dtype_for(dtype));
+                        tensor.validate_dtype_consistency().unwrap();
+                        assert_complex_close(&extract_complex_elements(&result), &expected, 1e-6);
+                    }
+                }
+                // An explicitly unchanged length uses the existing transform
+                // path and preserves its exact floating-point result.
+                let unchanged = crate::eval_primitive(
+                    primitive,
+                    std::slice::from_ref(&input),
+                    &BTreeMap::from([("fft_length".to_owned(), "3".to_owned())]),
+                )
+                .unwrap();
+                let default = crate::eval_primitive(
+                    primitive,
+                    std::slice::from_ref(&input),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(unchanged, default);
+            }
+        }
+    }
+
+    #[test]
+    fn complex_fft_lengths_preserve_empty_batches_and_zero_pad_empty_inputs() {
+        for primitive in [Primitive::Fft, Primitive::Ifft] {
+            for dtype in [DType::Complex64, DType::Complex128] {
+                for n in [2u32, 5, u32::MAX] {
+                    let input = Value::Tensor(
+                        TensorValue::new(
+                            dtype,
+                            Shape {
+                                dims: vec![0, 2, 3],
+                            },
+                            vec![],
+                        )
+                        .unwrap(),
+                    );
+                    let result = crate::eval_primitive(
+                        primitive,
+                        &[input],
+                        &BTreeMap::from([("fft_length".to_owned(), n.to_string())]),
+                    )
+                    .unwrap();
+                    let tensor = result.as_tensor().unwrap();
+                    assert_eq!(tensor.shape.dims, vec![0, 2, n]);
+                    assert_eq!(tensor.dtype, dtype);
+                    assert!(tensor.elements.is_empty());
+                }
+                let input = Value::Tensor(
+                    TensorValue::new(dtype, Shape { dims: vec![2, 0] }, vec![]).unwrap(),
+                );
+                let result = crate::eval_primitive(
+                    primitive,
+                    &[input],
+                    &BTreeMap::from([("fft_length".to_owned(), "4".to_owned())]),
+                )
+                .unwrap();
+                let tensor = result.as_tensor().unwrap();
+                assert_eq!(tensor.shape.dims, vec![2, 4]);
+                assert_eq!(tensor.dtype, dtype);
+                tensor.validate_dtype_consistency().unwrap();
+                assert_complex_close(&extract_complex_elements(&result), &[(0.0, 0.0); 8], 1e-12);
+
+                // Shape::element_count treats any zero dimension as empty,
+                // even when an earlier partial product would overflow.
+                let shape = Shape {
+                    dims: vec![u32::MAX, u32::MAX, 2, 0, 0],
+                };
+                assert_eq!(shape.element_count(), Some(0));
+                let input = Value::Tensor(TensorValue::new(dtype, shape, vec![]).unwrap());
+                let result = crate::eval_primitive(
+                    primitive,
+                    &[input],
+                    &BTreeMap::from([("fft_length".to_owned(), "4".to_owned())]),
+                )
+                .unwrap();
+                let tensor = result.as_tensor().unwrap();
+                assert_eq!(tensor.shape.dims, vec![u32::MAX, u32::MAX, 2, 0, 4]);
+                assert_eq!(tensor.dtype, dtype);
+                assert!(tensor.elements.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn complex_fft_lengths_validate_metadata_and_ignore_discarded_values() {
+        let input = make_complex_vector(&[(1.0, 2.0), (3.0, -4.0), (f64::NAN, f64::INFINITY)]);
+        for primitive in [Primitive::Fft, Primitive::Ifft] {
+            for (key, raw) in [
+                ("fft_length", "0"),
+                ("fft_length", "-1"),
+                ("fft_length", "invalid"),
+                ("fft_lengths", ""),
+                ("fft_lengths", "2,0"),
+                ("fft_lengths", "invalid,4"),
+                ("fft_lengths", "2,4,"),
+                ("fft_lengths", "2,,4"),
+            ] {
+                let error = crate::eval_primitive(
+                    primitive,
+                    std::slice::from_ref(&input),
+                    &BTreeMap::from([(key.to_owned(), raw.to_owned())]),
+                )
+                .expect_err("invalid FFT length must fail before transforming");
+                assert!(
+                    matches!(error, EvalError::Unsupported { primitive: actual, .. } if actual == primitive)
+                );
+            }
+            let error = crate::eval_primitive(
+                primitive,
+                std::slice::from_ref(&input),
+                &oversized_fft_length_params(),
+            )
+            .unwrap_err();
+            assert_oversized_fft_length_error(error, primitive);
+            let error = crate::eval_primitive(
+                primitive,
+                std::slice::from_ref(&input),
+                &BTreeMap::from([(
+                    "fft_lengths".to_owned(),
+                    format!("{},4", u64::from(u32::MAX) + 1),
+                )]),
+            )
+            .unwrap_err();
+            assert_oversized_fft_length_error(error, primitive);
+            let result = crate::eval_primitive(
+                primitive,
+                std::slice::from_ref(&input),
+                &BTreeMap::from([
+                    ("fft_length".to_owned(), "2".to_owned()),
+                    ("fft_lengths".to_owned(), "invalid".to_owned()),
+                ]),
+            )
+            .unwrap();
+            let expected = if primitive == Primitive::Fft {
+                [(4.0, -2.0), (-2.0, 6.0)]
+            } else {
+                [(2.0, -1.0), (-1.0, 3.0)]
+            };
+            assert_complex_close(&extract_complex_elements(&result), &expected, 1e-12);
+        }
+    }
 
     #[test]
     fn fft_dc_signal() {

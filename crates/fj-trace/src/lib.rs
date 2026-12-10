@@ -1268,8 +1268,7 @@ impl SimpleTraceContext {
             Primitive::Slogdet => infer_slogdet(inputs),
             Primitive::Eig => infer_eig(inputs),
             Primitive::Solve => infer_solve(inputs),
-            Primitive::Fft => infer_fft(inputs),
-            Primitive::Ifft => infer_ifft(inputs),
+            Primitive::Fft | Primitive::Ifft => infer_complex_fft(primitive, inputs, params),
             Primitive::Rfft => infer_rfft(inputs, params),
             Primitive::Irfft => infer_irfft(inputs, params),
             // Reductions: all use the same reduce shape inference
@@ -4032,8 +4031,11 @@ fn infer_top_k(
     ])
 }
 
-fn infer_fft(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Fft;
+fn infer_complex_fft(
+    primitive: Primitive,
+    inputs: &[ShapedArray],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<ShapedArray>, TraceError> {
     if inputs.len() != 1 {
         return Err(TraceError::ShapeInferenceFailed {
             primitive,
@@ -4044,39 +4046,29 @@ fn infer_fft(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
     if input.shape.rank() == 0 {
         return Err(TraceError::ShapeInferenceFailed {
             primitive,
-            detail: "fft expects rank >= 1 input".to_owned(),
+            detail: format!("{} expects rank >= 1 input", primitive.as_str()),
         });
     }
-    Ok(vec![ShapedArray {
-        dtype: to_complex_dtype(input.dtype),
-        shape: input.shape.clone(),
-    }])
-}
-
-fn infer_ifft(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Ifft;
-    if inputs.len() != 1 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!("expected 1 input, got {}", inputs.len()),
-        });
-    }
-    let input = &inputs[0];
-    if input.shape.rank() == 0 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: "ifft expects rank >= 1 input".to_owned(),
-        });
-    }
-    if !matches!(input.dtype, DType::Complex64 | DType::Complex128) {
+    if primitive == Primitive::Ifft && !matches!(input.dtype, DType::Complex64 | DType::Complex128)
+    {
         return Err(TraceError::ShapeInferenceFailed {
             primitive,
             detail: "ifft expects complex-valued input".to_owned(),
         });
     }
+    let mut shape = input.shape.clone();
+    let last_axis = shape.rank() - 1;
+    let n = parse_optional_fft_length(primitive, params, shape.dims[last_axis])?;
+    if n == 0 {
+        return Err(TraceError::ShapeInferenceFailed {
+            primitive,
+            detail: format!("{} fft_length must be > 0", primitive.as_str()),
+        });
+    }
+    shape.dims[last_axis] = n;
     Ok(vec![ShapedArray {
         dtype: to_complex_dtype(input.dtype),
-        shape: input.shape.clone(),
+        shape,
     }])
 }
 
@@ -6667,6 +6659,7 @@ impl TracerRef {
     }
 
     /// 1D complex Fast Fourier Transform along the last axis (`Primitive::Fft`).
+    /// A supplied length crops or zero-pads the input along that axis.
     pub fn fft(&self, fft_length: Option<u32>) -> Result<TracerRef, TraceError> {
         let mut params = BTreeMap::new();
         if let Some(len) = fft_length {
@@ -6676,6 +6669,7 @@ impl TracerRef {
     }
 
     /// 1D inverse complex Fast Fourier Transform along the last axis (`Primitive::Ifft`).
+    /// A supplied length crops or zero-pads the input along that axis.
     pub fn ifft(&self, fft_length: Option<u32>) -> Result<TracerRef, TraceError> {
         let mut params = BTreeMap::new();
         if let Some(len) = fft_length {
@@ -13814,6 +13808,86 @@ mod tests {
             let a = ctx.tracer_aval(out[0]).unwrap();
             assert_eq!(a.dtype, DType::F64);
             assert_eq!(a.shape, Shape { dims: vec![4] });
+        }
+    }
+
+    #[test]
+    fn complex_fft_length_inference_resizes_only_the_last_axis() {
+        for primitive in [Primitive::Fft, Primitive::Ifft] {
+            for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+                if primitive == Primitive::Ifft
+                    && !matches!(dtype, DType::Complex64 | DType::Complex128)
+                {
+                    continue;
+                }
+                for shape in [vec![2, 3], vec![0, 2, 3], vec![2, 0]] {
+                    for n in [1u32, 2, 5] {
+                        for (key, raw) in [
+                            ("fft_length", n.to_string()),
+                            ("fft_lengths", format!("7, {n}")),
+                        ] {
+                            let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                                dtype,
+                                shape: Shape {
+                                    dims: shape.clone(),
+                                },
+                            }]);
+                            let outputs = ctx
+                                .process_primitive(
+                                    primitive,
+                                    &[TracerId(1)],
+                                    BTreeMap::from([(key.to_owned(), raw)]),
+                                )
+                                .unwrap();
+                            let output = ctx.tracer_aval(outputs[0]).unwrap();
+                            let mut expected = shape.clone();
+                            *expected.last_mut().unwrap() = n;
+                            assert_eq!(output.shape.dims, expected);
+                            assert_eq!(output.dtype, super::to_complex_dtype(dtype));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_fft_length_inference_rejects_invalid_parameters() {
+        for primitive in [Primitive::Fft, Primitive::Ifft] {
+            for (key, raw) in [
+                ("fft_length", "0"),
+                ("fft_length", "-1"),
+                ("fft_length", "invalid"),
+                ("fft_length", "4294967296"),
+                ("fft_lengths", ""),
+                ("fft_lengths", "2,0"),
+                ("fft_lengths", "invalid,4"),
+                ("fft_lengths", "2,4,"),
+                ("fft_lengths", "2,,4"),
+                ("fft_lengths", "4294967296,4"),
+            ] {
+                let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                    dtype: DType::Complex128,
+                    shape: Shape { dims: vec![0, 3] },
+                }]);
+                assert!(
+                    ctx.process_primitive(
+                        primitive,
+                        &[TracerId(1)],
+                        BTreeMap::from([(key.to_owned(), raw.to_owned())]),
+                    )
+                    .is_err(),
+                    "{primitive:?}: {key}={raw}"
+                );
+            }
+            let mut ctx = SimpleTraceContext::with_inputs(vec![ShapedArray {
+                dtype: DType::Complex128,
+                shape: Shape::vector(0),
+            }]);
+            assert!(
+                ctx.process_primitive(primitive, &[TracerId(1)], BTreeMap::new())
+                    .is_err()
+            );
         }
     }
 

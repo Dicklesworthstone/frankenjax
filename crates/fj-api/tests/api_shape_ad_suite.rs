@@ -1692,6 +1692,351 @@ fn compiled_fourier_losses_preserve_imaginary_frequency_gradient_signs() {
 }
 
 #[test]
+fn resized_fft_and_ifft_losses_have_exact_compiled_gradients_and_hvps() {
+    for dtype in [
+        DType::BF16,
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::Complex64,
+        DType::Complex128,
+    ] {
+        let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+        let tolerance = if matches!(dtype, DType::F64 | DType::Complex128) {
+            1e-10
+        } else {
+            2e-5
+        };
+        for inverse in [false, true] {
+            if inverse && !complex {
+                continue;
+            }
+            for n in [1_u32, 3, 4, 5] {
+                for length in [n - 1, n + 2] {
+                    let values: Vec<_> = (0..length)
+                        .map(|index| {
+                            (
+                                f64::from(index) * 0.25 + 0.5,
+                                if complex {
+                                    f64::from(index % 3) * 0.25 - 0.25
+                                } else {
+                                    0.0
+                                },
+                            )
+                        })
+                        .collect();
+                    let direction: Vec<_> = (0..length)
+                        .map(|index| {
+                            (
+                                f64::from(index % 4) * 0.25 - 0.5,
+                                if complex {
+                                    0.5 - f64::from(index % 3) * 0.25
+                                } else {
+                                    0.0
+                                },
+                            )
+                        })
+                        .collect();
+                    let args = vec![fft_test_array(dtype, &[length], &values)];
+                    let mut loss = fft_resize_loss(dtype, &[length], n, inverse);
+                    if n % 2 == 1 {
+                        loss.equations[0].params.remove("fft_length");
+                        loss.equations[0]
+                            .params
+                            .insert("fft_lengths".to_owned(), format!("2,{n}"));
+                    }
+                    // Inspect the actual spectrum as well as the loss. Both
+                    // shape and independent DFT values must honor explicit n.
+                    let mut spectrum = loss.clone();
+                    spectrum.outvars = vec![spectrum.equations[0].outputs[0]];
+                    let transformed = jit(spectrum).call(args.clone()).unwrap();
+                    let output_dtype = if matches!(dtype, DType::F64 | DType::Complex128) {
+                        DType::Complex128
+                    } else {
+                        DType::Complex64
+                    };
+                    assert_eq!(transformed[0].dtype(), output_dtype);
+                    assert_eq!(transformed[0].as_tensor().unwrap().shape.dims, [n]);
+                    assert_fft_components(
+                        &transformed[0],
+                        &direct_resized_dft(&values, n, inverse),
+                        tolerance,
+                    );
+
+                    // Parseval: sum |FFT_n(resize(x))|² = n*sum |x_j|²,
+                    // or sum |x_j|²/n for IFFT, over j < min(length,n).
+                    // Under the bilinear complex pairing the gradient is
+                    // 2*scale*conj(x), with zeros on the discarded input tail.
+                    let scale = if inverse {
+                        1.0 / f64::from(n)
+                    } else {
+                        f64::from(n)
+                    };
+                    let expected_loss = scale
+                        * values
+                            .iter()
+                            .take(n as usize)
+                            .map(|(re, im)| re * re + im * im)
+                            .sum::<f64>();
+                    let expected_gradient = resized_fourier_norm_derivative(&values, n, scale);
+                    let expected_hvp = resized_fourier_norm_derivative(&direction, n, scale);
+                    let primal = jit(loss.clone()).call(args.clone()).unwrap();
+                    assert_fft_components(&primal[0], &[(expected_loss, 0.0)], tolerance);
+                    let avals = input_avals(&args);
+                    let gradient =
+                        fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                    for outputs in [
+                        grad(loss.clone()).call(args.clone()).unwrap(),
+                        jit(gradient).call(args.clone()).unwrap(),
+                    ] {
+                        assert_eq!(outputs[0].dtype(), dtype);
+                        assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [length]);
+                        outputs[0]
+                            .as_tensor()
+                            .unwrap()
+                            .validate_dtype_consistency()
+                            .unwrap();
+                        assert_fft_components(&outputs[0], &expected_gradient, tolerance);
+                    }
+                    let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                    let mut seeded = args;
+                    seeded.push(fft_test_array(dtype, &[length], &direction));
+                    let outputs = jit(hvp).call(seeded).unwrap();
+                    assert_eq!(outputs[0].dtype(), dtype);
+                    assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [length]);
+                    assert_fft_components(&outputs[0], &expected_hvp, tolerance);
+                }
+            }
+        }
+    }
+}
+
+fn fft_resize_loss(dtype: DType, shape: &[u32], n: u32, inverse: bool) -> Jaxpr {
+    fj_api::make_jaxpr_fallible(
+        |xs| {
+            let spectrum = if inverse {
+                xs[0].ifft(Some(n))?
+            } else {
+                xs[0].fft(Some(n))?
+            };
+            let real = spectrum.real()?.square()?;
+            let imaginary = spectrum.imag()?.square()?;
+            Ok(vec![real.add_op(&imaginary)?.reduce_sum(None)?])
+        },
+        vec![fj_api::ShapedArray {
+            dtype,
+            shape: Shape {
+                dims: shape.to_vec(),
+            },
+        }],
+    )
+    .unwrap()
+    .into_executable_jaxpr()
+}
+
+fn fft_test_array(dtype: DType, shape: &[u32], values: &[(f64, f64)]) -> Value {
+    let elements = values
+        .iter()
+        .map(|&(real, imaginary)| match dtype {
+            DType::BF16 => Literal::from_bf16_f64(real),
+            DType::F16 => Literal::from_f16_f64(real),
+            DType::F32 => Literal::from_f32(real as f32),
+            DType::F64 => Literal::from_f64(real),
+            DType::Complex64 => Literal::from_complex64(real as f32, imaginary as f32),
+            DType::Complex128 => Literal::from_complex128(real, imaginary),
+            _ => panic!("floating FFT test array required"),
+        })
+        .collect();
+    Value::Tensor(
+        TensorValue::new(
+            dtype,
+            Shape {
+                dims: shape.to_vec(),
+            },
+            elements,
+        )
+        .unwrap(),
+    )
+}
+
+fn assert_fft_components(value: &Value, expected: &[(f64, f64)], tolerance: f64) {
+    let literals = match value {
+        Value::Scalar(literal) => vec![*literal],
+        Value::Tensor(tensor) => tensor.elements.to_vec(),
+    };
+    assert_eq!(literals.len(), expected.len());
+    for (literal, &(expected_real, expected_imaginary)) in literals.iter().zip(expected) {
+        let (real, imaginary) = literal
+            .as_complex128()
+            .or_else(|| {
+                literal
+                    .as_complex64()
+                    .map(|(real, imaginary)| (f64::from(real), f64::from(imaginary)))
+            })
+            .or_else(|| literal.as_f64().map(|real| (real, 0.0)))
+            .expect("numeric literal required by FFT test oracle");
+        assert!(
+            (real - expected_real).abs() <= tolerance * (1.0 + expected_real.abs()),
+            "real {real} != {expected_real}"
+        );
+        assert!(
+            (imaginary - expected_imaginary).abs() <= tolerance * (1.0 + expected_imaginary.abs()),
+            "imaginary {imaginary} != {expected_imaginary}"
+        );
+    }
+}
+
+fn direct_resized_dft(values: &[(f64, f64)], n: u32, inverse: bool) -> Vec<(f64, f64)> {
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let scale = if inverse { 1.0 / f64::from(n) } else { 1.0 };
+    (0..n)
+        .map(|frequency| {
+            values.iter().take(n as usize).enumerate().fold(
+                (0.0, 0.0),
+                |(real, imaginary), (index, &(re, im))| {
+                    let angle = sign * std::f64::consts::TAU * f64::from(frequency) * index as f64
+                        / f64::from(n);
+                    let (sin, cos) = angle.sin_cos();
+                    (
+                        real + scale * (re * cos - im * sin),
+                        imaginary + scale * (re * sin + im * cos),
+                    )
+                },
+            )
+        })
+        .collect()
+}
+
+fn resized_fourier_norm_derivative(values: &[(f64, f64)], n: u32, scale: f64) -> Vec<(f64, f64)> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, &(real, imaginary))| {
+            if index < n as usize {
+                (2.0 * scale * real, -2.0 * scale * imaginary)
+            } else {
+                (0.0, 0.0)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn resized_complex_fft_gradients_and_hvps_compose_with_symbolic_vmap() {
+    for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+        let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+        let tolerance = if matches!(dtype, DType::F64 | DType::Complex128) {
+            1e-10
+        } else {
+            2e-5
+        };
+        for inverse in [false, true] {
+            if inverse && !complex {
+                continue;
+            }
+            for (length, n) in [(5_u32, 3_u32), (3, 5)] {
+                let loss = fft_resize_loss(dtype, &[length], n, inverse);
+                let logical = [AbstractValue {
+                    dtype,
+                    shape: Shape::vector(length),
+                }];
+                let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+                let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+                let scale = if inverse {
+                    1.0 / f64::from(n)
+                } else {
+                    f64::from(n)
+                };
+                for batch in [0_u32, 2] {
+                    let shape = [length, batch];
+                    let values: Vec<_> = (0..length * batch)
+                        .map(|index| {
+                            (
+                                0.25 * f64::from(index) + 0.5,
+                                if complex {
+                                    f64::from(index % 4) * 0.25 - 0.5
+                                } else {
+                                    0.0
+                                },
+                            )
+                        })
+                        .collect();
+                    let direction: Vec<_> = (0..length * batch)
+                        .map(|index| {
+                            (
+                                f64::from(index % 3) * 0.25 - 0.25,
+                                if complex { 0.25 } else { 0.0 },
+                            )
+                        })
+                        .collect();
+                    let expected_gradient =
+                        resized_fourier_norm_derivative(&values, n * batch, scale);
+                    let expected_hvp =
+                        resized_fourier_norm_derivative(&direction, n * batch, scale);
+                    let args = vec![fft_test_array(dtype, &shape, &values)];
+                    let avals = input_avals(&args);
+                    // A nonleading mapped axis exposes both the transpose's
+                    // last-axis resize and the FFT's independent batch rows.
+                    let mapped_gradient = fj_api::batch_jaxpr_with_avals(
+                        &gradient,
+                        &avals,
+                        &[Some(1)],
+                        &[Some(1)],
+                        batch as usize,
+                    )
+                    .unwrap();
+                    let output = jit(mapped_gradient).call(args.clone()).unwrap();
+                    assert_eq!(output[0].dtype(), dtype);
+                    assert_eq!(output[0].as_tensor().unwrap().shape.dims, shape);
+                    assert_fft_components(&output[0], &expected_gradient, tolerance);
+                    let mapped_hvp = fj_api::batch_jaxpr_with_avals(
+                        &hvp,
+                        &[avals[0].clone(), avals[0].clone()],
+                        &[Some(1); 2],
+                        &[Some(1)],
+                        batch as usize,
+                    )
+                    .unwrap();
+                    let mut seeded = args.clone();
+                    seeded.push(fft_test_array(dtype, &shape, &direction));
+                    let output = jit(mapped_hvp).call(seeded).unwrap();
+                    assert_eq!(output[0].dtype(), dtype);
+                    assert_fft_components(&output[0], &expected_hvp, tolerance);
+
+                    let mut mapped_loss = fj_api::batch_jaxpr_with_avals(
+                        &loss,
+                        &avals,
+                        &[Some(1)],
+                        &[Some(0)],
+                        batch as usize,
+                    )
+                    .unwrap();
+                    let next = mapped_loss
+                        .equations
+                        .iter()
+                        .flat_map(|eq| eq.outputs.iter())
+                        .map(|var| var.0)
+                        .max()
+                        .unwrap()
+                        + 1;
+                    mapped_loss.equations.push(equation(
+                        Primitive::ReduceSum,
+                        &[mapped_loss.outvars[0].0],
+                        next,
+                    ));
+                    mapped_loss.outvars = vec![VarId(next)];
+                    let after_batch =
+                        fj_api::build_grad_jaxpr_with_avals(&mapped_loss, &[0], &avals).unwrap();
+                    let output = jit(after_batch).call(args).unwrap();
+                    assert_eq!(output[0].dtype(), dtype);
+                    assert_fft_components(&output[0], &expected_gradient, tolerance);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn resized_rfft_spectral_loss_has_exact_compiled_gradient_and_curvature() {
     for dtype in [DType::F32, DType::F64] {
         for len in [3_usize, 6] {
