@@ -5117,4 +5117,163 @@ mod tests {
                 .expect("batched broadcast lowering preserves the transform proof");
         }
     }
+
+    #[test]
+    fn determinant_gradients_and_curvature_compose_at_singular_matrices() {
+        for dtype in [DType::F32, DType::F64] {
+            for (matrix, expected_value, expected_gradient) in [
+                ([3.0, 1.0, 2.0, 4.0], 10.0, [4.0, -2.0, -1.0, 3.0]),
+                ([1.0, 2.0, 2.0, 4.0], 0.0, [4.0, -2.0, -2.0, 1.0]),
+                ([0.0; 4], 0.0, [0.0; 4]),
+            ] {
+                let input = typed_transform_tensor(dtype, &[2, 2], &matrix);
+                let program = trace_jaxpr_for_values(
+                    |args| Ok(vec![args[0].det()?]),
+                    std::slice::from_ref(&input),
+                )
+                .expect("trace determinant");
+                let (values, gradients) = value_and_grad(program.clone())
+                    .call(vec![input.clone()])
+                    .expect("determinant has a finite polynomial derivative at singular inputs");
+                assert_eq!(values[0].as_f64_scalar().unwrap(), expected_value);
+                assert_eq!(gradients[0].dtype(), dtype);
+                assert_eq!(gradients[0].as_tensor().unwrap().shape.dims, [2, 2]);
+                assert_eq!(
+                    gradients[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                    expected_gradient
+                );
+                let compiled = compose(program.clone(), vec![Transform::Jit, Transform::Grad])
+                    .with_finite_diff_grad_fallback(false);
+                let outputs = compiled
+                    .call(vec![input.clone()])
+                    .expect("compiled exact determinant gradient");
+                assert_eq!(outputs, gradients);
+                compiled
+                    .last_composition_proof()
+                    .expect("compiled determinant proof")
+                    .verify()
+                    .expect("determinant derivative lowering preserves the proof");
+
+                let hvp_program = hessian(program)
+                    .to_hvp_jaxpr_with_avals(&[AbstractValue {
+                        dtype,
+                        shape: Shape { dims: vec![2, 2] },
+                    }])
+                    .expect("lower determinant curvature without matrix inverses");
+                let direction = typed_transform_tensor(dtype, &[2, 2], &[0.5, -1.0, 2.0, 0.25]);
+                let products = jit(hvp_program)
+                    .call(vec![input, direction])
+                    .expect("determinant curvature is defined at every matrix");
+                assert_eq!(products[0].dtype(), dtype);
+                assert_eq!(
+                    products[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                    [0.25, -2.0, 1.0, 0.5]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn determinant_rank_two_three_by_three_curvature_and_batched_gradients() {
+        for dtype in [DType::F32, DType::F64] {
+            let input = typed_transform_tensor(
+                dtype,
+                &[3, 3],
+                &[2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            );
+            let program = trace_jaxpr_for_values(
+                |args| Ok(vec![args[0].det()?]),
+                std::slice::from_ref(&input),
+            )
+            .expect("trace rank-deficient determinant");
+            let gradients = grad(program.clone())
+                .call(vec![input.clone()])
+                .expect("a rank-two matrix has nonzero cofactors");
+            assert_eq!(gradients[0].dtype(), dtype);
+            assert_eq!(
+                gradients[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]
+            );
+            let hvp_program = hessian(program)
+                .to_hvp_jaxpr_with_avals(&[AbstractValue {
+                    dtype,
+                    shape: Shape { dims: vec![3, 3] },
+                }])
+                .expect("differentiate cofactors at a rank-deficient input");
+            let direction = typed_transform_tensor(
+                dtype,
+                &[3, 3],
+                &[1.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 3.0],
+            );
+            let products = jit(hvp_program)
+                .call(vec![input, direction])
+                .expect("compiled rank-deficient curvature");
+            assert_eq!(products[0].dtype(), dtype);
+            assert_eq!(
+                products[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                [9.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, -1.0]
+            );
+
+            let example = typed_transform_tensor(dtype, &[2, 2], &[1.0, 2.0, 2.0, 4.0]);
+            let per_matrix =
+                trace_jaxpr_for_values(|args| Ok(vec![args[0].det()?]), &[example]).unwrap();
+            let batch = typed_transform_tensor(
+                dtype,
+                &[2, 2, 2],
+                &[1.0, 2.0, 2.0, 4.0, 3.0, 1.0, 2.0, 4.0],
+            );
+            let outputs = compose(
+                per_matrix,
+                vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+            )
+            .with_finite_diff_grad_fallback(false)
+            .call(vec![batch])
+            .expect("compiled exact per-matrix determinant gradients");
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [2, 2, 2]);
+            assert_eq!(
+                outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                [4.0, -2.0, -2.0, 1.0, 4.0, -2.0, -1.0, 3.0]
+            );
+
+            // General matrices take different cofactor branches at singular
+            // and nonsingular inputs. Batching must preserve that choice.
+            let example = typed_transform_tensor(
+                dtype,
+                &[3, 3],
+                &[2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+            );
+            let per_matrix =
+                trace_jaxpr_for_values(|args| Ok(vec![args[0].det()?]), &[example]).unwrap();
+            let batched = compose(
+                per_matrix,
+                vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+            )
+            .with_finite_diff_grad_fallback(false);
+            let outputs = batched
+                .call(vec![typed_transform_tensor(
+                    dtype,
+                    &[2, 3, 3],
+                    &[
+                        2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0,
+                        0.0, 0.0, 4.0,
+                    ],
+                )])
+                .expect("mixed singular and nonsingular batches preserve cofactor branches");
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [2, 3, 3]);
+            assert_eq!(
+                outputs[0].as_tensor().unwrap().to_f64_vec().unwrap(),
+                [
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 12.0, 0.0, 0.0, 0.0, 8.0, 0.0,
+                    0.0, 0.0, 6.0,
+                ]
+            );
+            let outputs = batched
+                .call(vec![typed_transform_tensor(dtype, &[0, 3, 3], &[])])
+                .expect("empty cofactor batches retain the matrix signature");
+            assert_eq!(outputs[0].dtype(), dtype);
+            assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [0, 3, 3]);
+        }
+    }
 }

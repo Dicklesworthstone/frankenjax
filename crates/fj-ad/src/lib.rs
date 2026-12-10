@@ -6709,24 +6709,12 @@ fn primitive_pullback(
         Primitive::Solve | Primitive::TriangularSolve => {
             solve_vjp(primitive, inputs, g, output_values, params)
         }
-        // ── Det VJP ──
-        // det(A) is a scalar function
-        // d det / d A = det(A) * A^{-T}
-        // VJP: g_A = g * det(A) * A^{-T}
+        // The cofactor polynomial stays defined at singular matrices, unlike
+        // det(A) * inverse(A)^T evaluated as separate numerical operations.
         Primitive::Det => {
-            if inputs.is_empty() {
-                return Err(AdError::InputArity {
-                    expected: 1,
-                    actual: 0,
-                });
-            }
-            let a = &inputs[0];
-            let det_val = eval_primitive(Primitive::Det, &[a.clone()], params)
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let a_inv_t = matrix_inverse_transpose(a)?;
-            let scaled = scalar_mul(g, &det_val)?;
-            let grad_a = scalar_mul(&scaled, &a_inv_t)?;
-            Ok(vec![grad_a])
+            require_input_arity(inputs, 1)?;
+            let cofactors = determinant_cofactors(&inputs[0], output_values.first(), params)?;
+            Ok(vec![value_mul(g, &cofactors)?])
         }
         Primitive::Slogdet => {
             require_input_arity(inputs, 1)?;
@@ -12865,21 +12853,13 @@ fn jvp_rule(
         Primitive::Solve | Primitive::TriangularSolve => {
             solve_jvp(primitive, primals, tangents, params)
         }
-        // ── Det JVP ──
-        // d det(A) = det(A) * tr(A^{-1} dA)
+        // Pair with the cofactor matrix without introducing a singular solve.
         Primitive::Det => {
-            if primals.is_empty() || tangents.is_empty() {
-                return Err(AdError::InputArity {
-                    expected: 1,
-                    actual: 0,
-                });
-            }
-            let a = &primals[0];
-            let da = &tangents[0];
-            let det_val = ep(Primitive::Det, &[a.clone()])?;
-            let solution = ep(Primitive::Solve, &[a.clone(), da.clone()])?;
-            let trace_val = matrix_trace(&solution)?;
-            scalar_mul(&det_val, &trace_val)
+            require_input_arity(primals, 1)?;
+            require_input_arity(tangents, 1)?;
+            let cofactors = determinant_cofactors(&primals[0], None, params)?;
+            let product = value_mul(&cofactors, &tangents[0])?;
+            ep(Primitive::ReduceSum, &[product])
         }
         // ── Slogdet JVP ──
         // d logabsdet(A) = tr(A^{-1} dA)
@@ -15828,31 +15808,277 @@ fn canonicalize_symbolic_outvars(
     outvars
 }
 
-/// Both the phase differential and its transpose depend on whether the
-/// matrix is real or complex. Require a validated square matrix binding.
-fn symbolic_slogdet_matrix(
+/// Matrix derivative graphs need the validated dimension and scalar dtype.
+fn symbolic_square_matrix(
     eqn: &Equation,
+    output_arity: usize,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<(u32, DType), AdError> {
-    let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::Slogdet))?;
+    let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(eqn.primitive))?;
     let [input] = eqn.inputs.as_slice() else {
         return Err(AdError::InputArity {
             expected: 1,
             actual: eqn.inputs.len(),
         });
     };
-    if eqn.outputs.len() != 2 {
+    if eqn.outputs.len() != output_arity {
         return Err(AdError::PrimitiveOutputArity {
-            primitive: Primitive::Slogdet,
-            expected: 2,
+            primitive: eqn.primitive,
+            expected: output_arity,
             actual: eqn.outputs.len(),
         });
     }
     let aval = symbolic_atom_aval(input, avals)?;
     match aval.shape.dims.as_slice() {
         [n, m] if n == m && !is_non_differentiable_dtype(aval.dtype) => Ok((*n, aval.dtype)),
-        _ => Err(AdError::UnsupportedPrimitive(Primitive::Slogdet)),
+        _ => Err(AdError::UnsupportedPrimitive(eqn.primitive)),
     }
+}
+
+/// The determinant differential is the pairing with its cofactor matrix,
+/// including at singular inputs. Use a solve for nonsingular matrices and a
+/// compact scan of polynomial minors at singular matrices. The two branches
+/// represent the same polynomial, so their derivatives compose at det(A) = 0.
+fn emit_symbolic_det_cofactors(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let (n, dtype) = symbolic_square_matrix(equation, 1, var_avals)?;
+    let input = equation.inputs[0].clone();
+    if n == 0 {
+        return Ok(builder.emit_zeros_like(input));
+    }
+    if n == 1 {
+        return Ok(builder.emit_ones_like(input));
+    }
+    if n == 2 {
+        // [[a,b],[c,d]] has cofactors [[d,-c],[-b,a]]. This linear
+        // expression is both cheaper and better behaved than a solve.
+        let reversed = builder.emit_unary_params(
+            Primitive::Rev,
+            input,
+            BTreeMap::from([("axes".to_owned(), "0,1".to_owned())]),
+        );
+        let negative = builder.emit_unary(Primitive::Neg, Atom::Var(reversed));
+        let diagonal = builder.emit_diagonal_mask(n);
+        return Ok(builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(diagonal),
+            Atom::Var(reversed),
+            Atom::Var(negative),
+        ));
+    }
+
+    let count = n.checked_mul(n).ok_or_else(|| {
+        AdError::EvalFailed("determinant cofactor scan length overflows u32".to_owned())
+    })?;
+    let matrix = Atom::Var(VarId(0));
+    let determinant = Atom::Var(VarId(1));
+    let mut regular = SymbolicJaxprBuilder::new(2);
+    regular.const_dtype = Some(dtype);
+    let transpose = regular.emit_unary(Primitive::Transpose, matrix.clone());
+    let diagonal = regular.emit_diagonal_mask(n);
+    let rhs = regular.emit_ternary(
+        Primitive::Select,
+        Atom::Var(diagonal),
+        determinant,
+        Atom::Lit(zero_literal_for_dtype(dtype)),
+    );
+    let regular_output =
+        regular.emit_binary(Primitive::Solve, Atom::Var(transpose), Atom::Var(rhs));
+    let regular = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        Vec::new(),
+        vec![regular_output],
+        regular.equations,
+    );
+
+    // One scan element is the pair (row, column) removed from A. Gather
+    // the remaining rows, transpose, then gather remaining columns. A
+    // determinant is unchanged by that final implicit transpose.
+    let mut body = SymbolicJaxprBuilder::new(2);
+    body.const_dtype = Some(dtype);
+    let index_pair = Atom::Var(VarId(1));
+    let mut coordinates = Vec::with_capacity(2);
+    for axis in 0..2 {
+        let coordinate = body.emit_unary_params(
+            Primitive::Slice,
+            index_pair.clone(),
+            BTreeMap::from([
+                ("start_indices".to_owned(), axis.to_string()),
+                ("limit_indices".to_owned(), (axis + 1).to_string()),
+                ("strides".to_owned(), "1".to_owned()),
+            ]),
+        );
+        coordinates.push(body.emit_unary_params(
+            Primitive::Squeeze,
+            Atom::Var(coordinate),
+            BTreeMap::from([("dimensions".to_owned(), "0".to_owned())]),
+        ));
+    }
+    let range = body.emit(
+        Primitive::Iota,
+        SmallVec::new(),
+        BTreeMap::from([
+            ("length".to_owned(), (n - 1).to_string()),
+            ("dtype".to_owned(), "i64".to_owned()),
+        ]),
+    );
+    let mut indices = Vec::with_capacity(2);
+    for &coordinate in &coordinates {
+        let skip = body.emit_binary(Primitive::Ge, Atom::Var(range), Atom::Var(coordinate));
+        let offset = body.emit_unary_params(
+            Primitive::ConvertElementType,
+            Atom::Var(skip),
+            BTreeMap::from([("new_dtype".to_owned(), "I64".to_owned())]),
+        );
+        indices.push(body.emit_binary(Primitive::Add, Atom::Var(range), Atom::Var(offset)));
+    }
+    let rows = body.emit_binary_params(
+        Primitive::Gather,
+        matrix.clone(),
+        Atom::Var(indices[0]),
+        BTreeMap::from([("slice_sizes".to_owned(), format!("1,{n}"))]),
+    );
+    let rows_transposed = body.emit_unary(Primitive::Transpose, Atom::Var(rows));
+    let minor = body.emit_binary_params(
+        Primitive::Gather,
+        Atom::Var(rows_transposed),
+        Atom::Var(indices[1]),
+        BTreeMap::from([("slice_sizes".to_owned(), format!("1,{}", n - 1))]),
+    );
+    let minor_det = body.emit_unary(Primitive::Det, Atom::Var(minor));
+    let negative_minor_det = body.emit_unary(Primitive::Neg, Atom::Var(minor_det));
+    let coordinate_sum = body.emit_binary(
+        Primitive::Add,
+        Atom::Var(coordinates[0]),
+        Atom::Var(coordinates[1]),
+    );
+    let parity = body.emit_binary(
+        Primitive::BitwiseAnd,
+        Atom::Var(coordinate_sum),
+        Atom::Lit(Literal::I64(1)),
+    );
+    let even = body.emit_binary(Primitive::Eq, Atom::Var(parity), Atom::Lit(Literal::I64(0)));
+    let cofactor = body.emit_ternary(
+        Primitive::Select,
+        Atom::Var(even),
+        Atom::Var(minor_det),
+        Atom::Var(negative_minor_det),
+    );
+    let body = Jaxpr::new(
+        vec![VarId(1)],
+        vec![VarId(0)],
+        vec![cofactor],
+        body.equations,
+    );
+
+    let mut singular = SymbolicJaxprBuilder::new(2);
+    singular.const_dtype = Some(dtype);
+    let mut coordinate_columns = SmallVec::new();
+    for dimension in 0..2 {
+        let coordinates = singular.emit(
+            Primitive::BroadcastedIota,
+            SmallVec::new(),
+            BTreeMap::from([
+                ("shape".to_owned(), format!("{n},{n}")),
+                ("dimension".to_owned(), dimension.to_string()),
+                ("dtype".to_owned(), "i64".to_owned()),
+            ]),
+        );
+        let column = singular.emit_unary_params(
+            Primitive::Reshape,
+            Atom::Var(coordinates),
+            BTreeMap::from([("new_shape".to_owned(), format!("{count},1"))]),
+        );
+        coordinate_columns.push(Atom::Var(column));
+    }
+    let pairs = singular.emit(
+        Primitive::Concatenate,
+        coordinate_columns,
+        BTreeMap::from([("dimension".to_owned(), "1".to_owned())]),
+    );
+    let cofactors = singular.fresh_var();
+    singular.equations.push(Equation {
+        primitive: Primitive::Scan,
+        inputs: smallvec::smallvec![matrix, Atom::Var(pairs)],
+        outputs: smallvec::smallvec![cofactors],
+        params: BTreeMap::from([("num_carry".to_owned(), "0".to_owned())]),
+        sub_jaxprs: vec![body],
+        effects: Vec::new(),
+    });
+    let singular_output = singular.emit_unary_params(
+        Primitive::Reshape,
+        Atom::Var(cofactors),
+        BTreeMap::from([("new_shape".to_owned(), format!("{n},{n}"))]),
+    );
+    let singular = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        Vec::new(),
+        vec![singular_output],
+        singular.equations,
+    );
+
+    let determinant = Atom::Var(equation.outputs[0]);
+    let nonsingular = builder.emit_binary(
+        Primitive::Ne,
+        determinant.clone(),
+        Atom::Lit(zero_literal_for_dtype(dtype)),
+    );
+    let output = builder.fresh_var();
+    builder.equations.push(Equation {
+        primitive: Primitive::Cond,
+        inputs: smallvec::smallvec![Atom::Var(nonsingular), input, determinant],
+        outputs: smallvec::smallvec![output],
+        params: BTreeMap::new(),
+        sub_jaxprs: vec![regular, singular],
+        effects: Vec::new(),
+    });
+    Ok(output)
+}
+
+/// Reuse the same primitive graph for tape-based derivatives. This evaluates
+/// only ordinary operations (including primal determinants of smaller
+/// minors), never recursively invoking automatic differentiation.
+fn determinant_cofactors(
+    input: &Value,
+    determinant: Option<&Value>,
+    params: &BTreeMap<String, String>,
+) -> Result<Value, AdError> {
+    let aval = symbolic_input_avals(std::slice::from_ref(input)).remove(0);
+    let small_matrix = aval.shape.dims.first().is_some_and(|&n| n <= 2);
+    let avals = BTreeMap::from([(VarId(0), aval)]);
+    let equation = Equation {
+        primitive: Primitive::Det,
+        inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+        outputs: smallvec::smallvec![VarId(1)],
+        params: params.clone(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    let mut builder = SymbolicJaxprBuilder::new(2);
+    builder.const_dtype = Some(input.dtype());
+    let cofactors = emit_symbolic_det_cofactors(&mut builder, &equation, Some(&avals))?;
+    let determinant = match determinant {
+        Some(value) => value.clone(),
+        None if small_matrix => Value::Scalar(zero_literal_for_dtype(input.dtype())),
+        None => eval_primitive(Primitive::Det, std::slice::from_ref(input), params)
+            .map_err(|error| AdError::EvalFailed(error.to_string()))?,
+    };
+    let program = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        Vec::new(),
+        vec![cofactors],
+        builder.equations,
+    );
+    forward_with_tape(&program, &[input.clone(), determinant])?
+        .0
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            AdError::EvalFailed("determinant cofactor graph returned no output".to_owned())
+        })
 }
 
 fn emit_symbolic_jvp_equation(
@@ -15871,8 +16097,16 @@ fn emit_symbolic_jvp_equation(
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
 
+    if eqn.primitive == Primitive::Det {
+        let cofactors = emit_symbolic_det_cofactors(builder, eqn, var_avals)?;
+        let product = builder.emit_binary(Primitive::Mul, Atom::Var(cofactors), t(0));
+        return Ok(vec![
+            builder.emit_unary(Primitive::ReduceSum, Atom::Var(product)),
+        ]);
+    }
+
     if eqn.primitive == Primitive::Slogdet {
-        let (n, dtype) = symbolic_slogdet_matrix(eqn, var_avals)?;
+        let (n, dtype) = symbolic_square_matrix(eqn, 2, var_avals)?;
         let solution = builder.emit_binary(Primitive::Solve, p(0), t(0));
         let mask = builder.emit_diagonal_mask(n);
         let diagonal = builder.emit_ternary(
@@ -16946,7 +17180,7 @@ fn emit_symbolic_vjp_outputs(
     }
 
     if eqn.primitive == Primitive::Slogdet {
-        let (n, dtype) = symbolic_slogdet_matrix(eqn, var_avals)?;
+        let (n, dtype) = symbolic_square_matrix(eqn, 2, var_avals)?;
         let log_seed = output_cotangents[1];
         let phase_seed = output_cotangents[0].filter(|_| is_complex_dtype(dtype));
         if !need_input[0] || (log_seed.is_none() && phase_seed.is_none()) {
@@ -16972,6 +17206,19 @@ fn emit_symbolic_vjp_outputs(
         let transpose = builder.emit_unary(Primitive::Transpose, p_in[0].clone());
         let grad = builder.emit_binary(Primitive::Solve, Atom::Var(transpose), Atom::Var(rhs));
         return Ok(vec![Some(grad)]);
+    }
+
+    if eqn.primitive == Primitive::Det {
+        if !need_input[0] {
+            return Ok(vec![None]);
+        }
+        let Some(cotangent) = output_cotangents[0] else {
+            return Ok(vec![None]);
+        };
+        let cofactors = emit_symbolic_det_cofactors(builder, eqn, var_avals)?;
+        let gradient =
+            builder.emit_binary(Primitive::Mul, Atom::Var(cofactors), Atom::Var(cotangent));
+        return Ok(vec![Some(gradient)]);
     }
 
     if is_symbolic_product(eqn) {
@@ -26952,7 +27199,8 @@ mod tests {
 
     #[test]
     fn symbolic_broadcast_transpose_reduces_mapped_singletons_and_inserted_axes() {
-        let cases: &[(&[u32], &[u32], Option<&str>, &[f64])] = &[
+        type BroadcastCase<'a> = (&'a [u32], &'a [u32], Option<&'a str>, &'a [f64]);
+        let cases: &[BroadcastCase<'_>] = &[
             (&[1, 3], &[4, 3], Some("0,1"), &[22.0, 26.0, 30.0]),
             (&[2, 1], &[3, 2, 4], Some("1,2"), &[126.0, 174.0]),
             (
@@ -39374,6 +39622,258 @@ mod tests {
     }
 
     // ── Eigh VJP test ──
+
+    #[test]
+    fn determinant_derivatives_preserve_polynomial_values_at_singular_inputs() {
+        let cases: &[(u32, &[f64], &[f64])] = &[
+            (0, &[], &[]),
+            (1, &[0.0], &[1.0]),
+            (2, &[1.0, 2.0, 2.0, 4.0], &[4.0, -2.0, -2.0, 1.0]),
+            (2, &[0.0; 4], &[0.0; 4]),
+            (
+                3,
+                &[2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0],
+            ),
+            (3, &[2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0.0; 9]),
+            (
+                3,
+                &[1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 1.0, 0.0, 6.0],
+                &[24.0, 5.0, -4.0, -12.0, 3.0, 2.0, -2.0, -5.0, 4.0],
+            ),
+        ];
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Det, &[1], &[2])],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            for &(n, values, expected) in cases {
+                let input = shaped_ad_value(dtype, &[n, n], values);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let gradient = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                gradient.validate_well_formed().unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
+                let tape = grad_jaxpr(&f, std::slice::from_ref(&input)).unwrap();
+                let tolerance = if dtype == DType::F32 { 1e-5 } else { 1e-12 };
+                for actual in [&outputs[0], &tape[0]] {
+                    assert_eq!(actual.dtype(), dtype);
+                    assert_eq!(actual.as_tensor().unwrap().shape.dims, [n, n]);
+                    for (actual, expected) in tensor_f64_values(actual).iter().zip(expected) {
+                        assert!(
+                            (actual - expected).abs() < tolerance,
+                            "n={n}, dtype={dtype:?}: {actual} != {expected}"
+                        );
+                    }
+                }
+
+                let directions: Vec<_> = (0..values.len()).map(|i| i as f64 * 0.25 - 1.0).collect();
+                let direction = shaped_ad_value(dtype, &[n, n], &directions);
+                let expected_jvp: f64 = expected.iter().zip(&directions).map(|(a, b)| a * b).sum();
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), direction.clone()])
+                        .unwrap();
+                let eager = jvp(&f, &[input], &[direction]).unwrap();
+                for actual in [&outputs[1], &eager.tangents[0]] {
+                    assert_eq!(actual.dtype(), dtype);
+                    assert!((actual.as_f64_scalar().unwrap() - expected_jvp).abs() < tolerance);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn determinant_hvp_and_nested_reverse_remain_defined_at_rank_deficiency() {
+        type CurvatureCase<'a> = (u32, &'a [f64], &'a [f64], &'a [f64]);
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Det, &[1], &[2])],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let cases: &[CurvatureCase<'_>] = &[
+                (
+                    2,
+                    &[1.0, 2.0, 2.0, 4.0],
+                    &[0.5, -1.0, 2.0, 3.0],
+                    &[3.0, -2.0, 1.0, 0.5],
+                ),
+                (
+                    3,
+                    &[2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+                    &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    &[3.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 5.0],
+                ),
+                (
+                    3,
+                    &[2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0],
+                ),
+            ];
+            for &(n, values, direction, expected) in cases {
+                let input = shaped_ad_value(dtype, &[n, n], values);
+                let direction = shaped_ad_value(dtype, &[n, n], direction);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let product = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                let output = fj_interpreters::eval_jaxpr(&product, &[input, direction]).unwrap();
+                assert_eq!(output[0].dtype(), dtype);
+                assert_tensor_f64(&output[0], &[n, n], expected);
+            }
+
+            let input = shaped_ad_value(dtype, &[2, 2], &[1.0, 2.0, 2.0, 4.0]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let mut gradient = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let sum = VarId(max_var_id_in_jaxpr(&gradient) + 1);
+            gradient.equations.push(multi_ad_equation(
+                Primitive::ReduceSum,
+                &[gradient.outvars[0].0],
+                &[sum.0],
+            ));
+            gradient.outvars = vec![sum];
+            let second = build_grad_jaxpr_with_avals(&gradient, &[0], &avals).unwrap();
+            let output = fj_interpreters::eval_jaxpr(&second, &[input]).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_tensor_f64(&output[0], &[2, 2], &[1.0, -1.0, -1.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn determinant_cofactors_match_complex_finite_differences_and_weighted_pullbacks() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Det, &[1], &[2])],
+        );
+        let values = [(1.0, 2.0), (2.0, -1.0), (2.0, 4.0), (4.0, -2.0)];
+        let cofactors = [(4.0, -2.0), (-2.0, -4.0), (-2.0, 1.0), (1.0, 2.0)];
+        let direction = [(0.5, 1.0), (1.0, -2.0), (-1.0, 0.5), (2.0, 1.0)];
+        let seed = (0.5, -1.0);
+        let scalar_complex = |value: &Value| {
+            let literal = value.as_scalar_literal().unwrap();
+            literal
+                .as_complex128()
+                .or_else(|| {
+                    literal
+                        .as_complex64()
+                        .map(|(real, imag)| (f64::from(real), f64::from(imag)))
+                })
+                .unwrap()
+        };
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let literal = |(real, imag): (f64, f64)| match dtype {
+                DType::Complex64 => Literal::from_complex64(real as f32, imag as f32),
+                _ => Literal::from_complex128(real, imag),
+            };
+            let tensor = |pairs: &[(f64, f64)]| {
+                Value::Tensor(
+                    TensorValue::new(
+                        dtype,
+                        Shape { dims: vec![2, 2] },
+                        pairs.iter().copied().map(literal).collect(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let input = tensor(&values);
+            let tangent = tensor(&direction);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let pullback = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let seed_value = Value::Scalar(literal(seed));
+            let outputs =
+                fj_interpreters::eval_jaxpr(&pullback, &[input.clone(), seed_value.clone()])
+                    .unwrap();
+            let eager = vjp_single(
+                Primitive::Det,
+                &[input.clone()],
+                &seed_value,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            for actual in [&outputs[0], &eager[0]] {
+                assert_eq!(actual.dtype(), dtype);
+                for ((real, imag), &(cr, ci)) in extract_complex_elems(actual)
+                    .unwrap()
+                    .iter()
+                    .zip(&cofactors)
+                {
+                    assert_eq!(
+                        (*real, *imag),
+                        (seed.0 * cr - seed.1 * ci, seed.0 * ci + seed.1 * cr)
+                    );
+                }
+            }
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let outputs = fj_interpreters::eval_jaxpr(&forward, &[input, tangent]).unwrap();
+            let expected = cofactors.iter().zip(&direction).fold(
+                (0.0, 0.0),
+                |(real, imag), (&(cr, ci), &(tr, ti))| {
+                    (real + cr * tr - ci * ti, imag + cr * ti + ci * tr)
+                },
+            );
+            assert_eq!(outputs[1].dtype(), dtype);
+            assert_eq!(scalar_complex(&outputs[1]), expected);
+
+            if dtype == DType::Complex128 {
+                let epsilon = 1e-5;
+                let shifted = |step: f64| {
+                    let pairs: Vec<_> = values
+                        .iter()
+                        .zip(&direction)
+                        .map(|(&(ar, ai), &(dr, di))| (ar + step * dr, ai + step * di))
+                        .collect();
+                    scalar_complex(&fj_interpreters::eval_jaxpr(&f, &[tensor(&pairs)]).unwrap()[0])
+                };
+                let plus = shifted(epsilon);
+                let minus = shifted(-epsilon);
+                assert!(((plus.0 - minus.0) / (2.0 * epsilon) - expected.0).abs() < 1e-8);
+                assert!(((plus.1 - minus.1) / (2.0 * epsilon) - expected.1).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_determinant_graph_size_is_independent_of_matrix_dimension() {
+        fn count_equations(program: &Jaxpr) -> usize {
+            program.equations.len()
+                + program
+                    .equations
+                    .iter()
+                    .flat_map(|equation| &equation.sub_jaxprs)
+                    .map(count_equations)
+                    .sum::<usize>()
+        }
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![multi_ad_equation(Primitive::Det, &[1], &[2])],
+        );
+        let mut counts = Vec::new();
+        for n in [3, 32] {
+            let gradient = build_grad_jaxpr_with_avals(
+                &f,
+                &[0],
+                &[AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape { dims: vec![n, n] },
+                }],
+            )
+            .unwrap();
+            counts.push(count_equations(&gradient));
+        }
+        assert_eq!(counts[0], counts[1]);
+        assert!(counts[0] < 64);
+        assert!(matches!(
+            build_grad_jaxpr(&f, &[0]),
+            Err(AdError::UnsupportedPrimitive(Primitive::Det))
+        ));
+    }
 
     #[test]
     fn test_eigh_vjp_numerical() {

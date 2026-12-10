@@ -336,6 +336,21 @@ assert windows(x, fj.Array.vector_i64([0, -1])).tolist() == [[1.0, 2.0], [3.0, 4
 General `gather`/`scatter` with mapped operands currently reject U64 indices;
 dynamic slice and update starts support U64.
 
+Matrix determinants compose with `jit`, `grad`, `vmap`, and higher derivatives.
+Their derivatives use cofactors, so rank-deficient matrices retain the finite
+polynomial derivatives that an inverse-only formula would lose:
+
+```python
+matrix = fj.Array.vector_f64([1.0, 2.0, 2.0, 4.0]).reshape(2, 2)
+gradient = fj.jit(fj.grad(lambda a: a.det()))(matrix)
+assert gradient.tolist() == [[4.0, -2.0], [-2.0, 1.0]]
+```
+
+The same rule serves eager JVP/VJP and symbolic differentiation, including
+real and complex inputs. General nonsingular matrices use a linear solve;
+singular matrices use a compact scan of signed minors. The latter costs more
+to evaluate, but the derivative graph does not expand once per matrix entry.
+
 ## Worked Example: End-to-End Gradient Computation
 
 What happens internally when you compute `grad(f)(3.0)` for f(x) = x^2 + 3x:

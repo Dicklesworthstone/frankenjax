@@ -6,7 +6,7 @@
 
 use super::{AxisSpec, DispatchError, TransformExecutionError, per_slice_aval};
 use fj_core::{Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Value, VarId};
-use fj_trace::{ShapedArray, infer_output_avals_with_arity};
+use fj_trace::{ShapedArray, infer_equation_output_avals, infer_output_avals_with_arity};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -20,6 +20,7 @@ struct EmptyValue {
 
 enum ValueSource {
     Known(Value),
+    Unavailable(&'static str),
     Primitive {
         computation: Rc<PrimitiveValues>,
         output_index: usize,
@@ -35,6 +36,7 @@ struct PrimitiveValues {
     primitive: Primitive,
     inputs: Vec<EmptyValue>,
     params: BTreeMap<String, String>,
+    sub_jaxprs: Vec<Jaxpr>,
     output_avals: Vec<ShapedArray>,
     values: RefCell<Option<Vec<Value>>>,
 }
@@ -62,6 +64,7 @@ impl EmptyValue {
             .ok_or_else(|| error("empty vmap unbatched output has no value"))?;
         let value = match source {
             ValueSource::Known(value) => value.clone(),
+            ValueSource::Unavailable(detail) => return Err(error(*detail)),
             ValueSource::Primitive {
                 computation,
                 output_index,
@@ -101,12 +104,31 @@ impl PrimitiveValues {
             .iter()
             .map(EmptyValue::materialize)
             .collect::<Result<Vec<_>, _>>()?;
-        let values = if self.primitive == Primitive::Split && self.output_avals.len() == 1 {
-            fj_lax::eval_primitive(self.primitive, &inputs, &self.params).map(|value| vec![value])
+        let values = if !self.sub_jaxprs.is_empty() {
+            let invars: Vec<_> = (0..inputs.len()).map(|index| VarId(index as u32)).collect();
+            let outvars: Vec<_> = (0..self.output_avals.len())
+                .map(|index| VarId((inputs.len() + index) as u32))
+                .collect();
+            let equation = Equation {
+                primitive: self.primitive,
+                inputs: invars.iter().copied().map(Atom::Var).collect(),
+                outputs: outvars.iter().copied().collect(),
+                params: self.params.clone(),
+                sub_jaxprs: self.sub_jaxprs.clone(),
+                effects: Vec::new(),
+            };
+            let program = Jaxpr::new(invars, Vec::new(), outvars, vec![equation]);
+            fj_interpreters::eval_jaxpr(&program, &inputs)
+                .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?
         } else {
-            fj_lax::eval_primitive_multi(self.primitive, &inputs, &self.params)
-        }
-        .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?;
+            if self.primitive == Primitive::Split && self.output_avals.len() == 1 {
+                fj_lax::eval_primitive(self.primitive, &inputs, &self.params)
+                    .map(|value| vec![value])
+            } else {
+                fj_lax::eval_primitive_multi(self.primitive, &inputs, &self.params)
+            }
+            .map_err(|err| error(format!("empty vmap unbatched output: {err}")))?
+        };
         if values.len() != self.output_avals.len() {
             return Err(error("empty vmap unbatched output arity mismatch"));
         }
@@ -202,6 +224,7 @@ fn infer_primitive(
             primitive: equation.primitive,
             inputs,
             params: equation.params.clone(),
+            sub_jaxprs: Vec::new(),
             output_avals: output_avals.clone(),
             values: RefCell::new(None),
         })
@@ -220,6 +243,124 @@ fn infer_primitive(
             }),
         })
         .collect())
+}
+
+fn infer_scan(
+    equation: &Equation,
+    inputs: &[EmptyValue],
+) -> Result<Vec<EmptyValue>, DispatchError> {
+    let input_avals = inputs
+        .iter()
+        .map(|input| input.aval.clone())
+        .collect::<Vec<_>>();
+    let output_avals = infer_equation_output_avals(equation, &input_avals)
+        .map_err(|err| error(format!("empty vmap scan shape inference: {err}")))?;
+    let [body] = equation.sub_jaxprs.as_slice() else {
+        return Err(error("empty vmap scan requires one body program"));
+    };
+    let carry_count = body
+        .invars
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| error("empty vmap scan requires a scanned input"))?;
+    if let Some(declared) = equation.params.get("num_carry") {
+        let declared = declared
+            .parse::<usize>()
+            .map_err(|_| error("empty vmap scan num_carry must be an integer"))?;
+        if declared != carry_count {
+            return Err(error(
+                "empty vmap scan num_carry disagrees with its body signature",
+            ));
+        }
+    }
+    let const_count = body.constvars.len();
+    let prefix_len = const_count + carry_count;
+    let constants = &inputs[..const_count];
+    let original_carries = &inputs[const_count..prefix_len];
+    let scanned = &inputs[prefix_len];
+    let length = scanned.aval.shape.dims[0] as usize;
+    let element = EmptyValue {
+        aval: ShapedArray {
+            dtype: scanned.aval.dtype,
+            shape: Shape {
+                dims: scanned.aval.shape.dims[1..].to_vec(),
+            },
+        },
+        batched: scanned.batched,
+        source: None,
+    };
+    let mut carries = original_carries.to_vec();
+    let mut mapped_outputs = vec![false; output_avals.len()];
+    // A carry can acquire a mapped dependency in a later iteration. Join
+    // monotonically until stable, bounded by the carry count rather than the
+    // scan length. Even length zero visits the body abstractly to validate it.
+    for _ in 0..length.max(1).min(carry_count + 1) {
+        let mut arguments = carries.clone();
+        arguments.push(element.clone());
+        let outputs = infer_jaxpr(body, constants, &arguments)?;
+        let mut changed = false;
+        for (carry, output) in carries.iter_mut().zip(&outputs) {
+            if output.batched && !carry.batched {
+                carry.batched = true;
+                carry.source = None;
+                changed = true;
+            }
+        }
+        for (mapped, output) in mapped_outputs.iter_mut().zip(outputs) {
+            *mapped |= output.batched;
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (mapped, carry) in mapped_outputs.iter_mut().zip(&carries) {
+        *mapped = carry.batched;
+    }
+    let all_unmapped = inputs.iter().all(|input| !input.batched);
+    let computation = (length > 0 && all_unmapped).then(|| {
+        Rc::new(PrimitiveValues {
+            primitive: Primitive::Scan,
+            inputs: inputs.to_vec(),
+            params: equation.params.clone(),
+            sub_jaxprs: equation.sub_jaxprs.clone(),
+            output_avals: output_avals.clone(),
+            values: RefCell::new(None),
+        })
+    });
+    output_avals
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| {
+            if length == 0 && index < carry_count {
+                return Ok(original_carries[index].clone());
+            }
+            let batched = mapped_outputs[index];
+            let source = if batched {
+                None
+            } else if length == 0 {
+                Some(Rc::new(ValueSource::Known(Value::Tensor(
+                    TensorValue::new(aval.dtype, aval.shape.clone(), Vec::new())
+                        .map_err(|err| error(err.to_string()))?,
+                ))))
+            } else if let Some(computation) = &computation {
+                Some(Rc::new(ValueSource::Primitive {
+                    computation: Rc::clone(computation),
+                    output_index: index,
+                }))
+            } else {
+                // Do not fabricate a mapped argument to execute a scan merely
+                // because one result has no mapped dependency.
+                Some(Rc::new(ValueSource::Unavailable(
+                    "empty vmap cannot materialize an unbatched scan output with mapped operands",
+                )))
+            };
+            Ok(EmptyValue {
+                aval,
+                batched,
+                source,
+            })
+        })
+        .collect()
 }
 
 fn infer_conditional(
@@ -376,6 +517,8 @@ fn infer_jaxpr(
             infer_primitive(equation, inputs)?
         } else if matches!(equation.primitive, Primitive::Cond | Primitive::Switch) {
             infer_conditional(equation, &inputs)?
+        } else if equation.primitive == Primitive::Scan {
+            infer_scan(equation, &inputs)?
         } else {
             return Err(error(format!(
                 "empty vmap cannot infer {} with sub-Jaxprs without executing its body",
@@ -468,6 +611,216 @@ pub(super) fn execute_empty_vmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_mapping_propagates_through_carries_and_preserves_zero_length_carries() {
+        // (a, b, x) -> (b, x, a): the first carry becomes mapped only on
+        // iteration two, and its emitted values only on iteration three.
+        let body = Jaxpr::new(
+            vec![VarId(10), VarId(11), VarId(12)],
+            vec![],
+            vec![VarId(11), VarId(12), VarId(10)],
+            vec![],
+        );
+        let mut scan = control(
+            Primitive::Scan,
+            vec![
+                Atom::Var(VarId(0)),
+                Atom::Var(VarId(1)),
+                Atom::Var(VarId(2)),
+            ],
+            vec![VarId(3), VarId(4), VarId(5)],
+            vec![body],
+        );
+        scan.params.insert("num_carry".to_owned(), "2".to_owned());
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3), VarId(4), VarId(5)],
+            vec![scan],
+        );
+        for (length, mapped) in [
+            (0, [false, false, false]),
+            (1, [false, true, false]),
+            (2, [true, true, false]),
+            (3, [true, true, true]),
+            (100_000, [true, true, true]),
+        ] {
+            let inputs = [
+                EmptyValue::known(Value::scalar_i64(1)),
+                EmptyValue::known(Value::scalar_i64(2)),
+                EmptyValue {
+                    aval: ShapedArray {
+                        dtype: DType::I64,
+                        shape: Shape::vector(length),
+                    },
+                    batched: true,
+                    source: None,
+                },
+            ];
+            let outputs = infer_jaxpr(&program, &[], &inputs).unwrap();
+            assert_eq!(
+                outputs
+                    .iter()
+                    .map(|value| value.batched)
+                    .collect::<Vec<_>>(),
+                mapped
+            );
+        }
+        let outputs = execute_empty_vmap(
+            &program,
+            &[
+                Value::scalar_i64(1),
+                Value::scalar_i64(2),
+                empty(DType::I64, &[0, 0]),
+            ],
+            &[
+                AxisSpec::NotBatched,
+                AxisSpec::NotBatched,
+                AxisSpec::Batched(0),
+            ],
+            Some(&[
+                AxisSpec::NotBatched,
+                AxisSpec::NotBatched,
+                AxisSpec::Batched(0),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            outputs,
+            vec![
+                Value::scalar_i64(1),
+                Value::scalar_i64(2),
+                empty(DType::I64, &[0, 0])
+            ]
+        );
+    }
+
+    #[test]
+    fn unmapped_scan_materializes_captures_and_results_only_when_requested() {
+        let body = Jaxpr::new(
+            vec![VarId(11), VarId(12)],
+            vec![VarId(10)],
+            vec![VarId(13), VarId(12)],
+            vec![equation(
+                Primitive::Add,
+                vec![Atom::Var(VarId(11)), Atom::Var(VarId(10))],
+                vec![VarId(13)],
+            )],
+        );
+        let scan = control(
+            Primitive::Scan,
+            vec![
+                Atom::Var(VarId(0)),
+                Atom::Var(VarId(1)),
+                Atom::Var(VarId(2)),
+            ],
+            vec![VarId(4), VarId(5)],
+            vec![body],
+        );
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4), VarId(5)],
+            vec![scan],
+        );
+        let inputs = [
+            Value::scalar_i64(2),
+            Value::scalar_i64(3),
+            Value::vector_i64(&[7, 9]).unwrap(),
+            empty(DType::I64, &[0]),
+        ];
+        let axes = [
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::Batched(0),
+        ];
+        let outputs = execute_empty_vmap(
+            &program,
+            &inputs,
+            &axes,
+            Some(&[AxisSpec::NotBatched, AxisSpec::NotBatched]),
+        )
+        .unwrap();
+        assert_eq!(
+            outputs,
+            vec![Value::scalar_i64(7), Value::vector_i64(&[7, 9]).unwrap()]
+        );
+
+        let mut poisoned = program;
+        let body = &mut poisoned.equations[0].sub_jaxprs[0];
+        body.equations[0].primitive = Primitive::CustomCall;
+        body.equations[0].inputs = vec![Atom::Var(VarId(11))].into_iter().collect();
+        body.equations[0]
+            .params
+            .insert("target".to_owned(), "empty_scan_must_stay_lazy".to_owned());
+        let outputs = execute_empty_vmap(&poisoned, &inputs, &axes, None).unwrap();
+        assert_eq!(
+            outputs,
+            vec![empty(DType::I64, &[0]), empty(DType::I64, &[0, 2])]
+        );
+        assert!(
+            execute_empty_vmap(
+                &poisoned,
+                &inputs,
+                &axes,
+                Some(&[AxisSpec::NotBatched, AxisSpec::NotBatched]),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("custom_call")
+        );
+    }
+
+    #[test]
+    fn empty_scan_rejects_inconsistent_carries_and_effectful_bodies() {
+        let body = Jaxpr::new(
+            vec![VarId(10), VarId(11)],
+            vec![],
+            vec![VarId(10), VarId(11)],
+            vec![],
+        );
+        let scan = control(
+            Primitive::Scan,
+            vec![Atom::Var(VarId(0)), Atom::Var(VarId(1))],
+            vec![VarId(2), VarId(3)],
+            vec![body],
+        );
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![scan],
+        );
+        let args = [
+            Value::Scalar(Literal::from_f32(1.0)),
+            empty(DType::I64, &[0, 0]),
+        ];
+        let axes = [AxisSpec::NotBatched, AxisSpec::Batched(0)];
+        for mode in 0..3 {
+            let mut invalid = program.clone();
+            let scan = &mut invalid.equations[0];
+            let expected = match mode {
+                0 => {
+                    scan.params.insert("num_carry".to_owned(), "2".to_owned());
+                    "num_carry"
+                }
+                1 => {
+                    scan.sub_jaxprs[0].outvars[0] = VarId(11);
+                    "carry shapes and dtypes"
+                }
+                _ => {
+                    scan.sub_jaxprs[0]
+                        .effects
+                        .push("must_not_execute".to_owned());
+                    "effectful bodies"
+                }
+            };
+            let failure = execute_empty_vmap(&invalid, &args, &axes, None).unwrap_err();
+            assert!(failure.to_string().contains(expected), "{failure}");
+        }
+    }
 
     fn equation(primitive: Primitive, inputs: Vec<Atom>, outputs: Vec<VarId>) -> Equation {
         Equation {
