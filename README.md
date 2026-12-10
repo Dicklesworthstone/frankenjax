@@ -351,6 +351,14 @@ real and complex inputs. General nonsingular matrices use a linear solve;
 singular matrices use a compact scan of signed minors. The latter costs more
 to evaluate, but the derivative graph does not expand once per matrix entry.
 
+Real symmetric `eigh` computations also support symbolic JVP/VJP, compiled
+gradients, batching, and higher derivatives. Both eigenvalues and eigenvectors
+participate in differentiation, and F32/F64 derivatives preserve the input
+dtype. Eigenvector derivatives use the existing relative `1e-8` cluster
+threshold; terms within a repeated or nearly repeated eigenvalue cluster are
+suppressed. Higher-derivative checks cover distinct spectra. Complex Hermitian
+`eigh` derivatives explicitly report an unsupported operation.
+
 ## Worked Example: End-to-End Gradient Computation
 
 What happens internally when you compute `grad(f)(3.0)` for f(x) = x^2 + 3x:

@@ -7329,100 +7329,23 @@ fn primitive_pullback(
         // middle = diag(g_w) + F ⊙ (V^T g_V)
         // dA = V middle V^T, symmetrized
         Primitive::Eigh => {
-            let g_w = &gs[0];
-            let g_v = if gs.len() > 1 {
-                &gs[1]
+            require_input_arity(inputs, 1)?;
+            if is_complex_dtype(inputs[0].dtype()) {
+                return Err(AdError::UnsupportedPrimitive(Primitive::Eigh));
+            }
+            let recomputed;
+            let outputs = if output_values.len() == 2 {
+                output_values
             } else {
-                &zeros_like(&output_values[1])
+                recomputed = fj_lax::eval_primitive_multi(primitive, inputs, params)
+                    .map_err(|error| AdError::EvalFailed(error.to_string()))?;
+                &recomputed
             };
-
-            let w_val = &output_values[0];
-            let v_val = &output_values[1];
-
-            let v_t = v_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh VJP: V must be tensor".to_owned()))?;
-            let gv_t = g_v
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh VJP: g_V must be tensor".to_owned()))?;
-
-            let w_vec: Vec<f64> = w_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh VJP: W must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let gw_vec: Vec<f64> = g_w
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh VJP: g_W must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            let nn = w_vec.len();
-
-            // D = V^T g_V [n×n]
-            let vt_val = transpose_2d(v_t)?;
-            let vt = tensor_value(&vt_val, "Eigh VJP transpose(V)")?;
-            let d_val = matmul_2d(vt, gv_t)?;
-            let d_t = tensor_value(&d_val, "Eigh VJP V^T @ g_V")?;
-            let d_vals: Vec<f64> = d_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Build middle = diag(g_w) + F ⊙ skew(V^T g_V) [n×n].
-            // Only the skew component contributes because eigenvector
-            // perturbations live in the tangent space of the orthogonal group.
-            let mut middle = vec![0.0f64; nn * nn];
-            for i in 0..nn {
-                middle[i * nn + i] = gw_vec[i]; // diagonal from g_w
-                for j in 0..nn {
-                    if i != j {
-                        let f_ij = safe_eigen_gap_reciprocal(w_vec[i], w_vec[j]);
-                        let skew_ij = 0.5 * (d_vals[i * nn + j] - d_vals[j * nn + i]);
-                        middle[i * nn + j] += f_ij * skew_ij;
-                    }
-                }
-            }
-
-            let mid_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![nn as u32, nn as u32],
-                },
-                middle.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            // dA = V middle V^T
-            let v_mid = matmul_2d(v_t, &mid_tensor)?;
-            let da_unsym = matmul_2d(tensor_value(&v_mid, "Eigh VJP V @ middle")?, vt)?;
-            let da_vals: Vec<f64> = da_unsym
-                .as_tensor()
-                .ok_or_else(|| {
-                    AdError::EvalFailed(
-                        "Eigh VJP unsymmetrized dA: expected tensor value".to_owned(),
-                    )
-                })?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Symmetrize: dA = (dA + dA^T) / 2
-            let mut sym_vals = vec![0.0f64; nn * nn];
-            for i in 0..nn {
-                for j in 0..nn {
-                    sym_vals[i * nn + j] = (da_vals[i * nn + j] + da_vals[j * nn + i]) * 0.5;
-                }
-            }
-
-            let da = build_matrix_f64(nn, nn, &sym_vals)?;
-            Ok(vec![da])
+            let vector_seed = gs
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| zeros_like(&outputs[1]));
+            evaluate_real_eigh_derivative(inputs, outputs, &[g.clone(), vector_seed], true)
         }
     }
 }
@@ -11153,18 +11076,6 @@ fn build_matrix_f64(m: usize, n: usize, data: &[f64]) -> Result<Value, AdError> 
     Ok(Value::Tensor(tensor))
 }
 
-#[inline]
-fn safe_eigen_gap_reciprocal(lhs: f64, rhs: f64) -> f64 {
-    let gap = rhs - lhs;
-    let scale = lhs.abs().max(rhs.abs()).max(1.0);
-    let cluster_tol = 1e-8 * scale;
-    if gap.abs() <= cluster_tol {
-        0.0
-    } else {
-        1.0 / gap
-    }
-}
-
 /// Multiply two row-major matrices: C = A @ B (m×k, k×n → m×n).
 fn matmul_f64(m: usize, k: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
     // Same lever as `matmul_2d`: route the 18 SVD/eigh/linalg-VJP call sites through
@@ -12950,7 +12861,7 @@ fn build_complex_tensor(dims: Vec<u32>, data: &[(f64, f64)]) -> Result<Value, Ad
 
 fn jvp_rule_multi(
     primitive: Primitive,
-    _primals: &[Value],
+    primals: &[Value],
     tangents: &[Value],
     primal_outputs: &[Value],
     params: &BTreeMap<String, String>,
@@ -13026,78 +12937,7 @@ fn jvp_rule_multi(
         // ── Eigh JVP ──
         // A = V diag(w) V^T.  dA → (dw, dV)
         // M = V^T dA V;  dw = diag(M);  dV = V (F ⊙ M)
-        Primitive::Eigh => {
-            let da = &tangents[0];
-            let v_val = &primal_outputs[1];
-            let w_val = &primal_outputs[0];
-
-            let v_t = v_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh JVP: V must be tensor".to_owned()))?;
-            let da_t = da
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh JVP: dA must be tensor".to_owned()))?;
-            let w_vec: Vec<f64> = w_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("Eigh JVP: W must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            let nn = w_vec.len();
-
-            // M = V^T dA V [n×n]
-            let vt_val = transpose_2d(v_t)?;
-            let vt = tensor_value(&vt_val, "Eigh JVP transpose(V)")?;
-            let vt_da = matmul_2d(vt, da_t)?;
-            let m_val = matmul_2d(tensor_value(&vt_da, "Eigh JVP V^T @ dA")?, v_t)?;
-            let m_t = tensor_value(&m_val, "Eigh JVP projected tangent")?;
-            let m_vals: Vec<f64> = m_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // dw = diag(M)
-            let dw: Vec<Literal> = (0..nn)
-                .map(|i| Literal::from_f64(m_vals[i * nn + i]))
-                .collect();
-            let dw_val = Value::Tensor(
-                TensorValue::new(
-                    DType::F64,
-                    Shape {
-                        dims: vec![nn as u32],
-                    },
-                    dw,
-                )
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-            );
-
-            // F ⊙ M [n×n]: F[i,j] = 1/(w[j]-w[i]) for i≠j, 0 for i=j
-            let mut fm = vec![0.0f64; nn * nn];
-            for i in 0..nn {
-                for j in 0..nn {
-                    if i != j {
-                        let f_ij = safe_eigen_gap_reciprocal(w_vec[i], w_vec[j]);
-                        fm[i * nn + j] = f_ij * m_vals[i * nn + j];
-                    }
-                }
-            }
-            let fm_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![nn as u32, nn as u32],
-                },
-                fm.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            // dV = V (F ⊙ M)
-            let dv = matmul_2d(v_t, &fm_tensor)?;
-
-            Ok(vec![dw_val, dv])
-        }
+        Primitive::Eigh => evaluate_real_eigh_derivative(primals, primal_outputs, tangents, false),
         // ── QR JVP ──
         // A = QR.  dA → (dQ, dR)
         // C = Q^T dA;  dR = triu(C);  Ω from lower triangle;  dQ = Q Ω
@@ -13569,11 +13409,11 @@ fn jvp_rule_multi(
             Ok(vec![du, ds_val, dvt])
         }
         Primitive::Slogdet => {
-            require_input_arity(_primals, 1)?;
+            require_input_arity(primals, 1)?;
             require_input_arity(tangents, 1)?;
             let solution = eval_primitive(
                 Primitive::Solve,
-                &[_primals[0].clone(), tangents[0].clone()],
+                &[primals[0].clone(), tangents[0].clone()],
                 params,
             )
             .map_err(|e| AdError::EvalFailed(e.to_string()))?;
@@ -16081,6 +15921,174 @@ fn determinant_cofactors(
         })
 }
 
+fn symbolic_real_eigh_matrix(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<(u32, DType), AdError> {
+    let (n, dtype) = symbolic_square_matrix(equation, 2, var_avals)?;
+    if is_complex_dtype(dtype) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Eigh));
+    }
+    Ok((n, dtype))
+}
+
+/// Average a real matrix with its transpose without overflowing finite equal
+/// entries or prematurely rounding subnormals to zero. Both branches have the
+/// same linear derivative; the magnitude comparisons only choose evaluation
+/// order and carry no derivative through higher-order transforms.
+fn emit_symbolic_eigh_symmetric_part(
+    builder: &mut SymbolicJaxprBuilder,
+    matrix: Atom,
+    dtype: DType,
+) -> Result<VarId, AdError> {
+    let maximum = match dtype {
+        DType::F16 => 65_504.0,
+        DType::BF16 => f64::from(f32::from_bits(0x7f7f_0000)),
+        DType::F32 => f64::from(f32::MAX),
+        DType::F64 => f64::MAX,
+        _ => return Err(AdError::UnsupportedPrimitive(Primitive::Eigh)),
+    };
+    let half = Atom::Lit(literal_from_f64_for_dtype(dtype, 0.5));
+    let half_maximum = Atom::Lit(literal_from_f64_for_dtype(dtype, maximum * 0.5));
+    let transpose = builder.emit_unary(Primitive::Transpose, matrix.clone());
+    let magnitude = builder.emit_unary(Primitive::Abs, matrix.clone());
+    let transpose_magnitude = builder.emit_unary(Primitive::Abs, Atom::Var(transpose));
+    let small = builder.emit_binary(Primitive::Le, Atom::Var(magnitude), half_maximum.clone());
+    let transpose_small =
+        builder.emit_binary(Primitive::Le, Atom::Var(transpose_magnitude), half_maximum);
+    let safe_to_add = builder.emit_binary(
+        Primitive::BitwiseAnd,
+        Atom::Var(small),
+        Atom::Var(transpose_small),
+    );
+    let sum = builder.emit_binary(Primitive::Add, matrix.clone(), Atom::Var(transpose));
+    let ordinary_average = builder.emit_binary(Primitive::Mul, Atom::Var(sum), half.clone());
+    let matrix_half = builder.emit_binary(Primitive::Mul, matrix, half.clone());
+    let transpose_half = builder.emit_binary(Primitive::Mul, Atom::Var(transpose), half);
+    let large_average = builder.emit_binary(
+        Primitive::Add,
+        Atom::Var(matrix_half),
+        Atom::Var(transpose_half),
+    );
+    Ok(builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(safe_to_add),
+        Atom::Var(ordinary_average),
+        Atom::Var(large_average),
+    ))
+}
+
+/// Match the existing real Eigh cluster convention without dividing by zero
+/// on the diagonal or in a repeated-eigenvalue cluster. Comparisons carry no
+/// derivative; away from the cluster boundary the reciprocal remains ordinary
+/// differentiable IR, so higher-order transforms retain the eigenvalue terms.
+fn emit_symbolic_eigh_gap_reciprocals(
+    builder: &mut SymbolicJaxprBuilder,
+    eigenvalues: Atom,
+) -> VarId {
+    let columns = builder.emit_unary_params(
+        Primitive::ExpandDims,
+        eigenvalues.clone(),
+        BTreeMap::from([("axis".to_owned(), "0".to_owned())]),
+    );
+    let rows = builder.emit_unary_params(
+        Primitive::ExpandDims,
+        eigenvalues,
+        BTreeMap::from([("axis".to_owned(), "1".to_owned())]),
+    );
+    let gap = builder.emit_binary(Primitive::Sub, Atom::Var(columns), Atom::Var(rows));
+    let abs_columns = builder.emit_unary(Primitive::Abs, Atom::Var(columns));
+    let abs_rows = builder.emit_unary(Primitive::Abs, Atom::Var(rows));
+    let magnitude =
+        builder.emit_binary(Primitive::Max, Atom::Var(abs_columns), Atom::Var(abs_rows));
+    let scale = builder.emit_binary(
+        Primitive::Max,
+        Atom::Var(magnitude),
+        builder.const_atom(1.0),
+    );
+    let tolerance = builder.emit_binary(Primitive::Mul, Atom::Var(scale), builder.const_atom(1e-8));
+    let abs_gap = builder.emit_unary(Primitive::Abs, Atom::Var(gap));
+    let clustered = builder.emit_binary(Primitive::Le, Atom::Var(abs_gap), Atom::Var(tolerance));
+    let ones = builder.emit_ones_like(Atom::Var(gap));
+    let zeros = builder.emit_zeros_like(Atom::Var(gap));
+    let safe_gap = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(clustered),
+        Atom::Var(ones),
+        Atom::Var(gap),
+    );
+    let reciprocal = builder.emit_unary(Primitive::Reciprocal, Atom::Var(safe_gap));
+    builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(clustered),
+        Atom::Var(zeros),
+        Atom::Var(reciprocal),
+    )
+}
+
+/// Eigh acts on the symmetric real matrix space. Reuse its symbolic rules for
+/// eager JVP/VJP execution as well, preserving dtype and both result slots.
+fn evaluate_real_eigh_derivative(
+    inputs: &[Value],
+    outputs: &[Value],
+    seeds: &[Value],
+    reverse: bool,
+) -> Result<Vec<Value>, AdError> {
+    require_input_arity(inputs, 1)?;
+    if outputs.len() != 2 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Eigh,
+            expected: 2,
+            actual: outputs.len(),
+        });
+    }
+    require_input_arity(seeds, if reverse { 2 } else { 1 })?;
+    let arguments = [inputs, outputs, seeds].concat();
+    let avals = symbolic_input_avals(&arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| (VarId(index as u32), aval))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive: Primitive::Eigh,
+        inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+        outputs: smallvec::smallvec![VarId(1), VarId(2)],
+        params: BTreeMap::new(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    builder.const_dtype = Some(inputs[0].dtype());
+    let outvars = if reverse {
+        let dtypes = avals.iter().map(|(&var, aval)| (var, aval.dtype)).collect();
+        emit_symbolic_vjp_outputs(
+            &mut builder,
+            &equation,
+            &[Some(VarId(3)), Some(VarId(4))],
+            &[true],
+            &dtypes,
+            Some(&avals),
+        )?
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        emit_symbolic_jvp_equation(
+            &mut builder,
+            &equation,
+            &|_, _| Atom::Var(VarId(3)),
+            Some(&avals),
+        )?
+    };
+    let program = Jaxpr::new(
+        (0..arguments.len() as u32).map(VarId).collect(),
+        Vec::new(),
+        outvars,
+        builder.equations,
+    );
+    forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
+}
+
 fn emit_symbolic_jvp_equation(
     builder: &mut SymbolicJaxprBuilder,
     eqn: &fj_core::Equation,
@@ -16103,6 +16111,53 @@ fn emit_symbolic_jvp_equation(
         return Ok(vec![
             builder.emit_unary(Primitive::ReduceSum, Atom::Var(product)),
         ]);
+    }
+
+    if eqn.primitive == Primitive::Eigh {
+        let (n, dtype) = symbolic_real_eigh_matrix(eqn, var_avals)?;
+        let vectors = Atom::Var(p_out[1]);
+        if n <= 1 {
+            // The only eigenvalue is the matrix entry itself. Avoid averaging
+            // t with its transpose: that can overflow finite tangents or lose
+            // their signed zero even though this derivative is an identity.
+            let values_tangent = builder.emit_unary_params(
+                Primitive::Reshape,
+                t(0),
+                BTreeMap::from([("new_shape".to_owned(), n.to_string())]),
+            );
+            let vectors_tangent = builder.emit_zeros_like(vectors);
+            return Ok(vec![values_tangent, vectors_tangent]);
+        }
+        let transpose = builder.emit_unary(Primitive::Transpose, vectors.clone());
+        let symmetric_tangent = emit_symbolic_eigh_symmetric_part(builder, t(0), dtype)?;
+        let left = builder.emit_binary(
+            Primitive::Dot,
+            Atom::Var(transpose),
+            Atom::Var(symmetric_tangent),
+        );
+        let projected = builder.emit_binary(Primitive::Dot, Atom::Var(left), vectors.clone());
+        let diagonal = builder.emit_diagonal_mask(n);
+        let diagonal_tangent = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(diagonal),
+            Atom::Var(projected),
+            Atom::Lit(zero_literal_for_dtype(dtype)),
+        );
+        let values_tangent = builder.emit_unary_params(
+            Primitive::ReduceSum,
+            Atom::Var(diagonal_tangent),
+            BTreeMap::from([("axes".to_owned(), "0".to_owned())]),
+        );
+        let gaps = emit_symbolic_eigh_gap_reciprocals(builder, Atom::Var(p_out[0]));
+        let rotations = builder.emit_binary(Primitive::Mul, Atom::Var(gaps), Atom::Var(projected));
+        let off_diagonal = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(diagonal),
+            Atom::Lit(zero_literal_for_dtype(dtype)),
+            Atom::Var(rotations),
+        );
+        let vectors_tangent = builder.emit_binary(Primitive::Dot, vectors, Atom::Var(off_diagonal));
+        return Ok(vec![values_tangent, vectors_tangent]);
     }
 
     if eqn.primitive == Primitive::Slogdet {
@@ -17219,6 +17274,84 @@ fn emit_symbolic_vjp_outputs(
         let gradient =
             builder.emit_binary(Primitive::Mul, Atom::Var(cofactors), Atom::Var(cotangent));
         return Ok(vec![Some(gradient)]);
+    }
+
+    if eqn.primitive == Primitive::Eigh {
+        let (n, dtype) = symbolic_real_eigh_matrix(eqn, var_avals)?;
+        if !need_input[0] || output_cotangents.iter().all(Option::is_none) {
+            return Ok(vec![None]);
+        }
+        if n <= 1 {
+            // Empty/singleton eigenvectors are constant. The eigenvalue
+            // pullback is a reshape, including for nonfinite vector seeds.
+            let gradient = match output_cotangents[0] {
+                Some(cotangent) => builder.emit_unary_params(
+                    Primitive::Reshape,
+                    Atom::Var(cotangent),
+                    BTreeMap::from([("new_shape".to_owned(), format!("{n},{n}"))]),
+                ),
+                None => builder.emit_zeros_like(p_in[0].clone()),
+            };
+            return Ok(vec![Some(gradient)]);
+        }
+        let vectors = Atom::Var(p_out[1]);
+        let transpose = builder.emit_unary(Primitive::Transpose, vectors.clone());
+        let diagonal = builder.emit_diagonal_mask(n);
+        let eigenvalue_term = match output_cotangents[0] {
+            Some(cotangent) => {
+                let columns = builder.emit_unary_params(
+                    Primitive::BroadcastInDim,
+                    Atom::Var(cotangent),
+                    BTreeMap::from([
+                        ("shape".to_owned(), format!("{n},{n}")),
+                        ("broadcast_dimensions".to_owned(), "1".to_owned()),
+                    ]),
+                );
+                builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(diagonal),
+                    Atom::Var(columns),
+                    Atom::Lit(zero_literal_for_dtype(dtype)),
+                )
+            }
+            None => builder.emit_zeros_like(vectors.clone()),
+        };
+        let middle = match output_cotangents[1] {
+            Some(cotangent) => {
+                let projected =
+                    builder.emit_binary(Primitive::Dot, Atom::Var(transpose), Atom::Var(cotangent));
+                let projected_transpose =
+                    builder.emit_unary(Primitive::Transpose, Atom::Var(projected));
+                let difference = builder.emit_binary(
+                    Primitive::Sub,
+                    Atom::Var(projected),
+                    Atom::Var(projected_transpose),
+                );
+                let skew = builder.emit_binary(
+                    Primitive::Mul,
+                    Atom::Var(difference),
+                    builder.const_atom(0.5),
+                );
+                let gaps = emit_symbolic_eigh_gap_reciprocals(builder, Atom::Var(p_out[0]));
+                let product = builder.emit_binary(Primitive::Mul, Atom::Var(gaps), Atom::Var(skew));
+                let off_diagonal = builder.emit_ternary(
+                    Primitive::Select,
+                    Atom::Var(diagonal),
+                    Atom::Lit(zero_literal_for_dtype(dtype)),
+                    Atom::Var(product),
+                );
+                builder.emit_binary(
+                    Primitive::Add,
+                    Atom::Var(eigenvalue_term),
+                    Atom::Var(off_diagonal),
+                )
+            }
+            None => eigenvalue_term,
+        };
+        let left = builder.emit_binary(Primitive::Dot, vectors, Atom::Var(middle));
+        let gradient = builder.emit_binary(Primitive::Dot, Atom::Var(left), Atom::Var(transpose));
+        let symmetric = emit_symbolic_eigh_symmetric_part(builder, Atom::Var(gradient), dtype)?;
+        return Ok(vec![Some(symmetric)]);
     }
 
     if is_symbolic_product(eqn) {
@@ -39873,6 +40006,485 @@ mod tests {
             build_grad_jaxpr(&f, &[0]),
             Err(AdError::UnsupportedPrimitive(Primitive::Det))
         ));
+    }
+
+    #[test]
+    fn real_eigh_symbolic_derivatives_match_symmetric_finite_differences() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![multi_ad_equation(Primitive::Eigh, &[1], &[2, 3])],
+        );
+        let data = [4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0];
+        let direction = [0.5, -0.25, 0.125, -0.25, -1.0, 0.375, 0.125, 0.375, 0.75];
+        let value_weights = [0.75, -1.25, 2.0];
+        let vector_weights = [0.25, -0.5, 0.75, 1.0, -0.25, 0.5, -0.75, 0.125, 0.25];
+        for dtype in [DType::F32, DType::F64] {
+            let matrix = |values: &[f64]| shaped_ad_value(dtype, &[3, 3], values);
+            let input = matrix(&data);
+            let tangent = matrix(&direction);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let primal = fj_interpreters::eval_jaxpr(&f, std::slice::from_ref(&input)).unwrap();
+            let vectors = tensor_f64_values(&primal[1]);
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent.clone()]).unwrap();
+            let eager = jvp(
+                &f,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&tangent),
+            )
+            .unwrap();
+            assert_eq!(outputs[2..], eager.tangents);
+            assert_eq!(outputs[2].dtype(), dtype);
+            assert_eq!(outputs[3].dtype(), dtype);
+
+            let epsilon = if dtype == DType::F32 { 1e-2 } else { 1e-5 };
+            let tolerance = if dtype == DType::F32 { 4e-4 } else { 1e-7 };
+            let shifted = |step: f64| {
+                let values: Vec<_> = data
+                    .iter()
+                    .zip(&direction)
+                    .map(|(a, da)| a + step * da)
+                    .collect();
+                let outputs = fj_interpreters::eval_jaxpr(&f, &[matrix(&values)]).unwrap();
+                let eigenvalues = tensor_f64_values(&outputs[0]);
+                let mut eigenvectors = tensor_f64_values(&outputs[1]);
+                // Eigensolvers may choose either sign for a column. Align each
+                // perturbed column with the unperturbed frame before differencing.
+                for column in 0..3 {
+                    let overlap: f64 = (0..3)
+                        .map(|row| vectors[row * 3 + column] * eigenvectors[row * 3 + column])
+                        .sum();
+                    if overlap < 0.0 {
+                        for row in 0..3 {
+                            eigenvectors[row * 3 + column] = -eigenvectors[row * 3 + column];
+                        }
+                    }
+                }
+                [eigenvalues, eigenvectors]
+            };
+            let plus = shifted(epsilon);
+            let minus = shifted(-epsilon);
+            let mut numerical = Vec::new();
+            for (slot, (plus, minus)) in plus.iter().zip(&minus).enumerate() {
+                let derivative: Vec<_> = plus
+                    .iter()
+                    .zip(minus)
+                    .map(|(p, m)| (p - m) / (2.0 * epsilon))
+                    .collect();
+                for (actual, expected) in tensor_f64_values(&outputs[2 + slot])
+                    .iter()
+                    .zip(&derivative)
+                {
+                    assert!(
+                        (actual - expected).abs() < tolerance,
+                        "slot={slot}, dtype={dtype:?}: {actual} != {expected}"
+                    );
+                }
+                numerical.push(derivative);
+            }
+
+            let seeds = [
+                shaped_ad_value(dtype, &[3], &value_weights),
+                matrix(&vector_weights),
+            ];
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let gradients = fj_interpreters::eval_jaxpr(
+                &reverse,
+                &[vec![input.clone()], seeds.to_vec()].concat(),
+            )
+            .unwrap();
+            let eager = vjp(Primitive::Eigh, &[input], &seeds, &primal, &BTreeMap::new()).unwrap();
+            assert_eq!(gradients, eager);
+            assert_eq!(gradients[0].dtype(), dtype);
+            let pullback_pairing: f64 = tensor_f64_values(&gradients[0])
+                .iter()
+                .zip(&direction)
+                .map(|(g, da)| g * da)
+                .sum();
+            let numerical_pairing: f64 = numerical[0]
+                .iter()
+                .zip(&value_weights)
+                .chain(numerical[1].iter().zip(&vector_weights))
+                .map(|(tangent, seed)| tangent * seed)
+                .sum();
+            assert!((pullback_pairing - numerical_pairing).abs() < tolerance * 4.0);
+        }
+    }
+
+    #[test]
+    fn real_eigh_spectral_objective_composes_forward_and_reverse_second_derivatives() {
+        // sum(eigenvalues(A)^3) = trace(A^3) on symmetric matrices:
+        // gradient = 3 A^2, H[A][D] = 3 (A D + D A).
+        let mut cube = multi_ad_equation(Primitive::IntegerPow, &[2], &[4]);
+        cube.params.insert("exponent".to_owned(), "3".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::Eigh, &[1], &[2, 3]),
+                cube,
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ],
+        );
+        let data = [4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0];
+        let direction = [0.5, -0.25, 0.125, -0.25, -1.0, 0.375, 0.125, 0.375, 0.75];
+        let product = |a: &[f64], b: &[f64]| {
+            (0..9)
+                .map(|index| {
+                    let row = index / 3;
+                    let col = index % 3;
+                    (0..3).map(|k| a[row * 3 + k] * b[k * 3 + col]).sum::<f64>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_gradient: Vec<_> =
+            product(&data, &data).into_iter().map(|x| 3.0 * x).collect();
+        let expected_hvp: Vec<_> = product(&data, &direction)
+            .iter()
+            .zip(product(&direction, &data))
+            .map(|(a, b)| 3.0 * (a + b))
+            .collect();
+        let ones = [1.0; 9];
+        let expected_reverse: Vec<_> = product(&data, &ones)
+            .iter()
+            .zip(product(&ones, &data))
+            .map(|(a, b)| 3.0 * (a + b))
+            .collect();
+        for dtype in [DType::F32, DType::F64] {
+            let input = shaped_ad_value(dtype, &[3, 3], &data);
+            let tangent = shaped_ad_value(dtype, &[3, 3], &direction);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let mut gradient = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let gradient_value =
+                fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let hvp_value = fj_interpreters::eval_jaxpr(&hvp, &[input.clone(), tangent]).unwrap();
+            let sum = VarId(max_var_id_in_jaxpr(&gradient) + 1);
+            gradient.equations.push(multi_ad_equation(
+                Primitive::ReduceSum,
+                &[gradient.outvars[0].0],
+                &[sum.0],
+            ));
+            gradient.outvars = vec![sum];
+            let second = build_grad_jaxpr_with_avals(&gradient, &[0], &avals).unwrap();
+            let second_value = fj_interpreters::eval_jaxpr(&second, &[input]).unwrap();
+            let tolerance = if dtype == DType::F32 { 2e-4 } else { 1e-9 };
+            for (actual, expected) in [
+                (&gradient_value[0], &expected_gradient),
+                (&hvp_value[0], &expected_hvp),
+                (&second_value[0], &expected_reverse),
+            ] {
+                assert_eq!(actual.dtype(), dtype);
+                for (actual, expected) in tensor_f64_values(actual).iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() < tolerance,
+                        "dtype={dtype:?}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_eigh_symmetric_average_preserves_extremes_subnormals_and_derivatives() {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let (maximum, minimum) = match dtype {
+                DType::F16 => (65_504.0, 2.0_f64.powi(-24)),
+                DType::BF16 => (
+                    f64::from(f32::from_bits(0x7f7f_0000)),
+                    f64::from(f32::from_bits(0x0001_0000)),
+                ),
+                DType::F32 => (f64::from(f32::MAX), f64::from(f32::from_bits(1))),
+                _ => (f64::MAX, f64::from_bits(1)),
+            };
+            let matrix = |values: &[f64]| {
+                Value::Tensor(
+                    TensorValue::new(
+                        dtype,
+                        Shape { dims: vec![2, 2] },
+                        values
+                            .iter()
+                            .map(|&value| literal_from_f64_for_dtype(dtype, value))
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let mut builder = SymbolicJaxprBuilder::new(1);
+            builder.const_dtype = Some(dtype);
+            let output =
+                emit_symbolic_eigh_symmetric_part(&mut builder, Atom::Var(VarId(0)), dtype)
+                    .unwrap();
+            let program = Jaxpr::new(vec![VarId(0)], vec![], vec![output], builder.equations);
+            let avals = symbolic_input_avals(&[matrix(&[0.0; 4])]);
+            let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let seed = matrix(&[1.0, 2.0, 4.0, 3.0]);
+            for (values, expected) in [
+                (
+                    [maximum, minimum, minimum, -0.0],
+                    [maximum, minimum, minimum, -0.0],
+                ),
+                (
+                    [-0.0, maximum, -maximum, minimum],
+                    [-0.0, 0.0, 0.0, minimum],
+                ),
+                (
+                    [minimum, maximum, maximum, minimum],
+                    [minimum, maximum, maximum, minimum],
+                ),
+            ] {
+                let input = matrix(&values);
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&program, std::slice::from_ref(&input)).unwrap();
+                assert_eq!(outputs[0].dtype(), dtype);
+                for (actual, expected) in tensor_f64_values(&outputs[0]).iter().zip(expected) {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "dtype={dtype:?}");
+                }
+                // Overflow in the unselected full-sum branch must not leak
+                // into either differentiation mode of this linear projection.
+                let tangent =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), seed.clone()]).unwrap();
+                let cotangent =
+                    fj_interpreters::eval_jaxpr(&reverse, &[input, seed.clone()]).unwrap();
+                assert_eq!(tangent[1].dtype(), dtype);
+                assert_eq!(cotangent[0].dtype(), dtype);
+                assert_tensor_f64(&tangent[1], &[2, 2], &[1.0, 3.0, 3.0, 3.0]);
+                assert_tensor_f64(&cotangent[0], &[2, 2], &[1.0, 3.0, 3.0, 3.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn real_eigh_diagonal_derivatives_preserve_extreme_and_subnormal_values() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![multi_ad_equation(Primitive::Eigh, &[1], &[2, 3])],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let input = shaped_ad_value(dtype, &[2, 2], &[2.0, 0.0, 0.0, 3.0]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let primal = fj_interpreters::eval_jaxpr(&f, std::slice::from_ref(&input)).unwrap();
+            let (extreme, minimum) = if dtype == DType::F32 {
+                (3e38, f64::from(f32::from_bits(1)))
+            } else {
+                (1e308, f64::from_bits(1))
+            };
+            for magnitude in [extreme, minimum] {
+                let tangent = shaped_ad_value(dtype, &[2, 2], &[magnitude, 0.0, 0.0, magnitude]);
+                let eigenvalue_seed = shaped_ad_value(dtype, &[2], &[magnitude, magnitude]);
+                let vector_seed = shaped_ad_value(dtype, &[2, 2], &[0.0; 4]);
+                let symbolic =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent.clone()])
+                        .unwrap();
+                let eager = jvp(
+                    &f,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&tangent),
+                )
+                .unwrap();
+                for actual in [&symbolic[2], &eager.tangents[0]] {
+                    assert_eq!(actual.dtype(), dtype);
+                    assert_eq!(
+                        tensor_f64_values(actual),
+                        tensor_f64_values(&eigenvalue_seed)
+                    );
+                }
+                assert_tensor_f64(&symbolic[3], &[2, 2], &[0.0; 4]);
+                assert_tensor_f64(&eager.tangents[1], &[2, 2], &[0.0; 4]);
+                let symbolic = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[input.clone(), eigenvalue_seed.clone(), vector_seed.clone()],
+                )
+                .unwrap();
+                let eager = vjp(
+                    Primitive::Eigh,
+                    std::slice::from_ref(&input),
+                    &[eigenvalue_seed, vector_seed],
+                    &primal,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                for actual in [&symbolic[0], &eager[0]] {
+                    assert_eq!(actual.dtype(), dtype);
+                    assert_eq!(tensor_f64_values(actual), tensor_f64_values(&tangent));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_eigh_singleton_derivatives_preserve_extreme_values_and_signed_zero() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![multi_ad_equation(Primitive::Eigh, &[1], &[2, 3])],
+        );
+        let mut vectors_only = f.clone();
+        vectors_only.outvars = vec![VarId(3)];
+        let assert_bits = |actual: &Value, expected: &Value| {
+            assert_eq!(actual.dtype(), expected.dtype());
+            assert_eq!(
+                actual.as_tensor().unwrap().shape,
+                expected.as_tensor().unwrap().shape
+            );
+            for (actual, expected) in tensor_f64_values(actual)
+                .into_iter()
+                .zip(tensor_f64_values(expected))
+            {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        };
+        for dtype in [DType::F32, DType::F64] {
+            for n in [0, 1] {
+                let input = shaped_ad_value(dtype, &[n, n], &vec![2.0; n as usize]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                let vector_reverse =
+                    build_vjp_jaxpr_with_avals(&vectors_only, &[0], &avals).unwrap();
+                let primal = fj_interpreters::eval_jaxpr(&f, std::slice::from_ref(&input)).unwrap();
+                let vector_seed = shaped_ad_value(dtype, &[n, n], &vec![f64::NAN; n as usize]);
+                let zero_matrix = shaped_ad_value(dtype, &[n, n], &vec![0.0; n as usize]);
+                let extreme = if dtype == DType::F32 { 3e38 } else { 1e308 };
+                for value in [extreme, -0.0] {
+                    let tangent = shaped_ad_value(dtype, &[n, n], &vec![value; n as usize]);
+                    let eigenvalue_seed = shaped_ad_value(dtype, &[n], &vec![value; n as usize]);
+                    let symbolic =
+                        fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent.clone()])
+                            .unwrap();
+                    let eager = jvp(
+                        &f,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&tangent),
+                    )
+                    .unwrap();
+                    assert_bits(&symbolic[2], &eigenvalue_seed);
+                    assert_bits(&eager.tangents[0], &eigenvalue_seed);
+                    assert_bits(&symbolic[3], &zero_matrix);
+                    assert_bits(&eager.tangents[1], &zero_matrix);
+
+                    let symbolic = fj_interpreters::eval_jaxpr(
+                        &reverse,
+                        &[input.clone(), eigenvalue_seed.clone(), vector_seed.clone()],
+                    )
+                    .unwrap();
+                    let eager = vjp(
+                        Primitive::Eigh,
+                        std::slice::from_ref(&input),
+                        &[eigenvalue_seed, vector_seed.clone()],
+                        &primal,
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    assert_bits(&symbolic[0], &tangent);
+                    assert_bits(&eager[0], &tangent);
+                }
+                let symbolic = fj_interpreters::eval_jaxpr(
+                    &vector_reverse,
+                    &[input.clone(), vector_seed.clone()],
+                )
+                .unwrap();
+                let eager = vjp_jaxpr_multi(&vectors_only, &[input], &[vector_seed]).unwrap();
+                assert_bits(&symbolic[0], &zero_matrix);
+                assert_bits(&eager[0], &zero_matrix);
+            }
+        }
+    }
+
+    #[test]
+    fn real_eigh_empty_singleton_and_clustered_derivatives_are_typed() {
+        let f = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2), VarId(3)],
+            vec![multi_ad_equation(Primitive::Eigh, &[1], &[2, 3])],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            for n in [0, 1, 2] {
+                let mut data = vec![0.0; (n * n) as usize];
+                for i in 0..n as usize {
+                    data[i * n as usize + i] = 2.0;
+                }
+                let input = shaped_ad_value(dtype, &[n, n], &data);
+                let tangent = shaped_ad_value(dtype, &[n, n], &vec![3.0; data.len()]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent]).unwrap();
+                assert_eq!(outputs[2].dtype(), dtype);
+                assert_eq!(outputs[3].dtype(), dtype);
+                assert_tensor_f64(&outputs[2], &[n], &vec![3.0; n as usize]);
+                assert_tensor_f64(&outputs[3], &[n, n], &vec![0.0; data.len()]);
+                let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                let vector_seed = if n == 1 {
+                    vec![f64::NAN]
+                } else {
+                    vec![1.0; data.len()]
+                };
+                let outputs = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[
+                        input,
+                        shaped_ad_value(dtype, &[n], &vec![4.0; n as usize]),
+                        shaped_ad_value(dtype, &[n, n], &vector_seed),
+                    ],
+                )
+                .unwrap();
+                assert_eq!(outputs[0].dtype(), dtype);
+                let expected: Vec<_> = data.iter().map(|value| value * 2.0).collect();
+                assert_tensor_f64(&outputs[0], &[n, n], &expected);
+            }
+        }
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let values = [(2.0, 0.0), (0.0, 1.0), (0.0, -1.0), (3.0, 0.0)];
+            let input = Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape { dims: vec![2, 2] },
+                    values
+                        .into_iter()
+                        .map(|(real, imag)| match dtype {
+                            DType::Complex64 => Literal::from_complex64(real as f32, imag as f32),
+                            _ => Literal::from_complex128(real, imag),
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            );
+            let inputs = std::slice::from_ref(&input);
+            let avals = symbolic_input_avals(inputs);
+            assert!(matches!(
+                build_jvp_jaxpr_with_avals(&f, &avals),
+                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
+            ));
+            assert!(matches!(
+                build_vjp_jaxpr_with_avals(&f, &[0], &avals),
+                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
+            ));
+            assert!(matches!(
+                jvp(&f, inputs, &[ones_like(&input)]),
+                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
+            ));
+            let outputs = fj_interpreters::eval_jaxpr(&f, inputs).unwrap();
+            assert!(matches!(
+                vjp_jaxpr_multi(
+                    &f,
+                    inputs,
+                    &outputs.iter().map(ones_like).collect::<Vec<_>>()
+                ),
+                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
+            ));
+        }
     }
 
     #[test]

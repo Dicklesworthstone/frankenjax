@@ -5276,4 +5276,80 @@ mod tests {
             assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [0, 3, 3]);
         }
     }
+
+    #[test]
+    fn symmetric_spectral_loss_composes_with_jit_grad_hvp_and_vmap() {
+        // On real symmetric matrices, sum(eigenvalues(A)^2) = trace(A^2).
+        // Its gradient is 2A and its Hessian maps a symmetric direction H to 2H.
+        for dtype in [DType::F32, DType::F64] {
+            let assert_close = |value: &Value, dims: &[u32], expected: &[f64]| {
+                assert_eq!(value.dtype(), dtype);
+                let tensor = value.as_tensor().expect("spectral derivative is a tensor");
+                assert_eq!(tensor.shape.dims, dims);
+                let actual = tensor.to_f64_vec().unwrap();
+                assert_eq!(actual.len(), expected.len());
+                let tolerance = if dtype == DType::F32 { 2e-5 } else { 1e-9 };
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() < tolerance,
+                        "{dtype:?}: spectral derivative {actual} differs from {expected}"
+                    );
+                }
+            };
+            let input = typed_transform_tensor(dtype, &[2, 2], &[3.0, 1.0, 1.0, 2.0]);
+            let program = trace_jaxpr_for_values(
+                |args| {
+                    let (eigenvalues, _) = args[0].eigh()?;
+                    Ok(vec![eigenvalues.mul_op(&eigenvalues)?.reduce_sum(None)?])
+                },
+                std::slice::from_ref(&input),
+            )
+            .expect("trace a scalar spectral loss");
+            let compiled = compose(program.clone(), vec![Transform::Jit, Transform::Grad])
+                .with_finite_diff_grad_fallback(false);
+            let outputs = compiled
+                .call(vec![input.clone()])
+                .expect("exact compiled eigenvalue gradient");
+            assert_close(&outputs[0], &[2, 2], &[6.0, 2.0, 2.0, 4.0]);
+            compiled
+                .last_composition_proof()
+                .expect("spectral gradient proof")
+                .verify()
+                .expect("multi-output eigendecomposition preserves the proof");
+
+            let products_program = hessian(program.clone())
+                .to_hvp_jaxpr_with_avals(&[AbstractValue {
+                    dtype,
+                    shape: Shape { dims: vec![2, 2] },
+                }])
+                .expect("lower exact spectral curvature");
+            let direction = typed_transform_tensor(dtype, &[2, 2], &[0.5, 0.25, 0.25, -0.25]);
+            let products = jit(products_program)
+                .call(vec![input, direction])
+                .expect("spectral Hessian differentiates the eigenvectors too");
+            assert_close(&products[0], &[2, 2], &[1.0, 0.5, 0.5, -0.5]);
+
+            let batched = compose(
+                program,
+                vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+            )
+            .with_finite_diff_grad_fallback(false);
+            let outputs = batched
+                .call(vec![typed_transform_tensor(
+                    dtype,
+                    &[2, 2, 2],
+                    &[3.0, 1.0, 1.0, 2.0, 4.0, 0.0, 0.0, 1.0],
+                )])
+                .expect("compiled per-matrix spectral gradients");
+            assert_close(
+                &outputs[0],
+                &[2, 2, 2],
+                &[6.0, 2.0, 2.0, 4.0, 8.0, 0.0, 0.0, 2.0],
+            );
+            let empty = batched
+                .call(vec![typed_transform_tensor(dtype, &[0, 2, 2], &[])])
+                .expect("empty spectral batches keep the logical matrix signature");
+            assert_close(&empty[0], &[0, 2, 2], &[]);
+        }
+    }
 }
