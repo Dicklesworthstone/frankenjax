@@ -3172,6 +3172,18 @@ fn batch_reduce_window(
         Value::Scalar(_) => 0,
         Value::Tensor(tensor) => tensor.rank().saturating_sub(1),
     };
+    let new_params = reduce_window_params_for_leading_batch(params, logical_rank)?;
+    let result = eval_primitive(Primitive::ReduceWindow, &[value], &new_params)
+        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+    Ok(BatchTracer::batched(result, 0))
+}
+
+/// A unit window along the mapped axis keeps every lane independent, including
+/// when the logical windows use explicit padding or either kind of dilation.
+fn reduce_window_params_for_leading_batch(
+    params: &BTreeMap<String, String>,
+    logical_rank: usize,
+) -> Result<BTreeMap<String, String>, BatchError> {
     let window_dims = match params.get("window_dimensions") {
         None => vec![2_usize; logical_rank],
         Some(raw) if is_empty_list(raw) => vec![2_usize; logical_rank],
@@ -3226,9 +3238,7 @@ fn batch_reduce_window(
         }
     }
 
-    let result = eval_primitive(Primitive::ReduceWindow, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
-    Ok(BatchTracer::batched(result, 0))
+    Ok(new_params)
 }
 
 // ── Iota Batching ──────────────────────────────────────────────────
@@ -9066,20 +9076,20 @@ impl SymbolicBatchBuilder {
         Err(symbolic_batch_error("scan carry layout did not converge"))
     }
 
-    /// Map a matrix kernel without requiring its evaluator to accept an extra
+    /// Map a local kernel without requiring its evaluator to accept an extra
     /// physical batch dimension. A single scan body reuses the ordinary
     /// kernel, including mixed output dtypes and shared operands. Capturing
     /// the operands separately avoids packing unlike dtypes into one tensor.
     /// The emitted graph has constant size as the mapped axis grows.
-    fn mapped_matrix(
+    fn mapped_kernel(
         &mut self,
         equation: &Equation,
         inputs: &[SymbolicBatchValue],
         outputs: &[fj_trace::ShapedArray],
     ) -> Result<Vec<SymbolicBatchValue>, BatchError> {
         if self.axis_size == 0 {
-            // No matrix exists to factor or solve. In particular, do not
-            // fabricate an input whose decomposition may be singular or NaN.
+            // No lane exists to evaluate. In particular, do not fabricate an
+            // input whose kernel may be singular or whose shape may be empty.
             return outputs
                 .iter()
                 .map(|output| {
@@ -9146,7 +9156,7 @@ impl SymbolicBatchBuilder {
             .iter()
             .map(|output| match output.atom {
                 Atom::Var(id) => Ok(id),
-                Atom::Lit(_) => Err(symbolic_batch_error("matrix output is not materialized")),
+                Atom::Lit(_) => Err(symbolic_batch_error("kernel output is not materialized")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let body = Jaxpr::new(vec![index_id], capture_ids, output_ids, body.equations);
@@ -9234,7 +9244,8 @@ impl SymbolicBatchBuilder {
             | Primitive::TriangularSolve
             | Primitive::Solve
             | Primitive::Det
-            | Primitive::Slogdet => self.mapped_matrix(equation, inputs, outputs),
+            | Primitive::Slogdet
+            | Primitive::Conv => self.mapped_kernel(equation, inputs, outputs),
             // FFT evaluators already transform only the trailing axis. The
             // canonical leading mapped dimension remains an independent slice.
             Primitive::Fft | Primitive::Ifft | Primitive::Rfft | Primitive::Irfft => {
@@ -9376,6 +9387,40 @@ impl SymbolicBatchBuilder {
                     let values: Vec<_> = std::iter::once(leading).chain(values).collect();
                     adjusted.params.insert(key.to_owned(), format_csv(&values));
                 }
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::Rev => {
+                let axes = parse_param_usize_list(&equation.params, "axes")?;
+                let axes: Vec<_> = axes.into_iter().map(|axis| axis + 1).collect();
+                adjusted.params.insert("axes".to_owned(), format_csv(&axes));
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::Pad => {
+                // A shared scalar pads each lane in one operation. A mapped
+                // padding value must remain scalar within its own kernel call.
+                if inputs.iter().skip(1).any(|value| value.mapped) {
+                    return self.mapped_kernel(equation, inputs, outputs);
+                }
+                let rank = input.logical_shape()?.rank();
+                for key in ["padding_low", "padding_high", "padding_interior"] {
+                    let values = match equation.params.get(key) {
+                        Some(raw) if is_empty_list(raw) => vec![0; rank],
+                        Some(raw) => parse_i64_list(raw, key)?,
+                        None if key == "padding_interior" => vec![0; rank],
+                        None => {
+                            return Err(symbolic_batch_error(format!("missing {key}")));
+                        }
+                    };
+                    let values: Vec<_> = std::iter::once(0).chain(values).collect();
+                    adjusted.params.insert(key.to_owned(), format_csv(&values));
+                }
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::ReduceWindow => {
+                adjusted.params = reduce_window_params_for_leading_batch(
+                    &equation.params,
+                    input.logical_shape()?.rank(),
+                )?;
                 self.emit_equation(&adjusted, inputs, true)
             }
             _ => Err(BatchError::NoBatchRule(equation.primitive)),
@@ -12036,6 +12081,328 @@ mod tests {
                 compiled(&gradient_after_batch, &args),
                 vec![expected_matrix, make_f64_tensor(&[2, 2, 1], &expected_rhs),]
             );
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_convolution_preserves_partial_mapping_and_nonleading_axes() {
+        for dtype in [DType::F32, DType::F64] {
+            let first = symbolic_numeric_tensor(
+                dtype,
+                &[1, 4, 1],
+                &[(1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0)],
+            );
+            let second = symbolic_numeric_tensor(
+                dtype,
+                &[1, 4, 1],
+                &[(-2.0, 0.0), (0.0, 0.0), (3.0, 0.0), (1.0, 0.0)],
+            );
+            let kernel = symbolic_numeric_tensor(dtype, &[2, 1, 1], &[(2.0, 0.0), (-1.0, 0.0)]);
+            let other = symbolic_numeric_tensor(dtype, &[2, 1, 1], &[(-1.0, 0.0), (3.0, 0.0)]);
+            let graph = symbolic_primitive_program(
+                Primitive::Conv,
+                &[first.clone(), kernel.clone()],
+                BTreeMap::from([("padding".to_owned(), "VALID".to_owned())]),
+            );
+            let images = move_batch_dim_from_front(
+                &Value::Tensor(TensorValue::stack_axis0(&[first.clone(), second]).unwrap()),
+                2,
+            )
+            .unwrap();
+            let kernels = move_batch_dim_from_front(
+                &Value::Tensor(TensorValue::stack_axis0(&[kernel.clone(), other]).unwrap()),
+                1,
+            )
+            .unwrap();
+            for axes in [[Some(2), None], [None, Some(1)], [Some(2), Some(1)]] {
+                let args = [
+                    if axes[0].is_some() {
+                        images.clone()
+                    } else {
+                        first.clone()
+                    },
+                    if axes[1].is_some() {
+                        kernels.clone()
+                    } else {
+                        kernel.clone()
+                    },
+                ];
+                let lowered = assert_symbolic_index_lanes(&graph, &args, &axes, 2);
+                if axes[1].is_none() {
+                    assert_eq!(
+                        fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                        vec![symbolic_numeric_tensor(
+                            dtype,
+                            &[2, 1, 3, 1],
+                            &[
+                                (0.0, 0.0),
+                                (1.0, 0.0),
+                                (2.0, 0.0),
+                                (-4.0, 0.0),
+                                (-3.0, 0.0),
+                                (5.0, 0.0),
+                            ],
+                        )]
+                    );
+                }
+                let moved = batch_jaxpr_with_avals(
+                    &graph,
+                    &symbolic_batch_input_avals(&args),
+                    &axes,
+                    &[Some(2)],
+                    2,
+                )
+                .unwrap();
+                let expected = fj_interpreters::eval_jaxpr(&lowered, &args).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&moved, &args).unwrap(),
+                    vec![move_batch_dim_from_front(&expected[0], 2).unwrap()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_convolution_retains_grouping_and_dilated_geometry() {
+        let cases = [
+            (
+                make_f64_tensor(
+                    &[1, 4, 2],
+                    &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0],
+                ),
+                make_f64_tensor(&[2, 1, 2], &[2.0, 3.0, -1.0, 4.0]),
+                BTreeMap::from([("feature_group_count".to_owned(), "2".to_owned())]),
+            ),
+            (
+                make_f64_tensor(
+                    &[2, 4, 1],
+                    &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0],
+                ),
+                make_f64_tensor(&[2, 1, 2], &[2.0, 3.0, -1.0, 4.0]),
+                BTreeMap::from([("batch_group_count".to_owned(), "2".to_owned())]),
+            ),
+            (
+                make_f64_tensor(&[1, 3, 3, 1], &(1..=9).map(f64::from).collect::<Vec<_>>()),
+                make_f64_tensor(&[2, 2, 1, 1], &[1.0, -2.0, 3.0, 2.0]),
+                BTreeMap::from([
+                    ("padding".to_owned(), "SAME_LOWER".to_owned()),
+                    ("strides".to_owned(), "2,1".to_owned()),
+                    ("rhs_dilation".to_owned(), "1,2".to_owned()),
+                ]),
+            ),
+            (
+                make_f64_tensor(&[1, 4, 1], &[1.0, 2.0, 3.0, 4.0]),
+                make_f64_tensor(&[2, 1, 1], &[2.0, -1.0]),
+                BTreeMap::from([
+                    ("padding".to_owned(), "(-1,2)".to_owned()),
+                    ("lhs_dilation".to_owned(), "2".to_owned()),
+                    ("rhs_dilation".to_owned(), "2".to_owned()),
+                ]),
+            ),
+        ];
+        for (image, kernel, params) in cases {
+            let graph = symbolic_primitive_program(
+                Primitive::Conv,
+                &[image.clone(), kernel.clone()],
+                params,
+            );
+            let images = Value::Tensor(TensorValue::stack_axis0(&[image.clone(), image]).unwrap());
+            let kernels =
+                Value::Tensor(TensorValue::stack_axis0(&[kernel.clone(), kernel]).unwrap());
+            assert_symbolic_index_lanes(&graph, &[images, kernels], &[Some(0); 2], 2);
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_convolution_handles_nested_maps_empty_axes_and_compact_graphs() {
+        let image = make_f64_tensor(&[1, 4, 1], &[1.0, 2.0, 3.0, 4.0]);
+        let kernel = make_f64_tensor(&[2, 1, 1], &[2.0, -1.0]);
+        let graph = symbolic_primitive_program(
+            Primitive::Conv,
+            &[image.clone(), kernel.clone()],
+            BTreeMap::new(),
+        );
+        let mut counts = Vec::new();
+        for batch in [1, 7, 1024] {
+            let avals = [
+                fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![batch, 1, 4, 1],
+                    },
+                },
+                fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![2, 1, 1],
+                    },
+                },
+            ];
+            let lowered = batch_jaxpr_with_avals(
+                &graph,
+                &avals,
+                &[Some(0), None],
+                &[Some(0)],
+                batch as usize,
+            )
+            .unwrap();
+            counts.push((
+                lowered.equations.len(),
+                lowered
+                    .equations
+                    .iter()
+                    .flat_map(|eq| &eq.sub_jaxprs)
+                    .map(|body| body.equations.len())
+                    .sum::<usize>(),
+            ));
+        }
+        assert!(counts.windows(2).all(|pair| pair[0] == pair[1]));
+        let images =
+            Value::Tensor(TensorValue::stack_axis0(&[image.clone(), image.clone()]).unwrap());
+        let inner_args = [images.clone(), kernel.clone()];
+        let inner = assert_symbolic_index_lanes(&graph, &inner_args, &[Some(0), None], 2);
+        let outer_args = [
+            Value::Tensor(TensorValue::stack_axis0(&[images.clone(), images]).unwrap()),
+            Value::Tensor(TensorValue::stack_axis0(&[kernel.clone(), kernel.clone()]).unwrap()),
+        ];
+        assert_symbolic_index_lanes(&inner, &outer_args, &[Some(0); 2], 2);
+        assert_symbolic_empty_outputs(
+            &graph,
+            &[image, kernel],
+            &[
+                make_f64_tensor(&[1, 0, 4, 1], &[]),
+                make_f64_tensor(&[2, 1, 1], &[f64::NAN; 2]),
+            ],
+            &[Some(1), None],
+        );
+        assert!(
+            batch_jaxpr_with_avals(
+                &graph,
+                &symbolic_batch_input_avals(&[
+                    make_f64_tensor(&[0, 1, 4, 2], &[]),
+                    make_f64_tensor(&[2, 1, 1], &[1.0; 2]),
+                ]),
+                &[Some(0), None],
+                &[Some(0)],
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_pad_and_reverse_preserve_lane_padding_values_and_cropping() {
+        let logical = [
+            make_f64_tensor(&[3], &[1.0, 2.0, 3.0]),
+            Value::scalar_f64(-1.0),
+        ];
+        let graph = fj_trace::make_jaxpr_fallible(
+            |args| Ok(vec![args[0].rev(&[0])?.pad(&args[1], &[1], &[-1], &[1])?]),
+            logical
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect(),
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        for shared_image in [false, true] {
+            let args = [
+                if shared_image {
+                    logical[0].clone()
+                } else {
+                    make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+                },
+                make_f64_tensor(&[2], &[-1.0, 10.0]),
+            ];
+            let axes = [if shared_image { None } else { Some(0) }, Some(0)];
+            let lowered = assert_symbolic_index_lanes(&graph, &args, &axes, 2);
+            let expected = if shared_image {
+                vec![-1.0, 3.0, -1.0, 2.0, -1.0, 10.0, 3.0, 10.0, 2.0, 10.0]
+            } else {
+                vec![-1.0, 3.0, -1.0, 2.0, -1.0, 10.0, 6.0, 10.0, 5.0, 10.0]
+            };
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                vec![make_f64_tensor(&[2, 5], &expected)]
+            );
+        }
+        let args = [
+            make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            Value::scalar_f64(-1.0),
+        ];
+        assert_symbolic_index_lanes(&graph, &args, &[Some(0), None], 2);
+    }
+
+    #[test]
+    fn symbolic_batch_pooling_preserves_reducers_padding_and_dilations() {
+        let logical = [make_f64_tensor(&[4], &[1.0, 2.0, 3.0, 4.0])];
+        let rows = make_f64_tensor(&[2, 4], &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0]);
+        let args = [move_batch_dim_from_front(&rows, 1).unwrap()];
+        for (op, padding, stride, base, window, expected) in [
+            ("sum", "VALID", 1, 1, 1, vec![3.0, 5.0, 7.0, -2.0, 3.0, 4.0]),
+            (
+                "sum",
+                "SAME_LOWER",
+                1,
+                1,
+                1,
+                vec![1.0, 3.0, 5.0, 7.0, -2.0, -2.0, 3.0, 4.0],
+            ),
+            (
+                "max",
+                "SAME",
+                1,
+                1,
+                1,
+                vec![2.0, 3.0, 4.0, 4.0, 0.0, 3.0, 3.0, 1.0],
+            ),
+            ("min", "VALID", 1, 1, 1, vec![1.0, 2.0, 3.0, -2.0, 0.0, 1.0]),
+            (
+                "prod",
+                "(1,0)",
+                1,
+                1,
+                1,
+                vec![1.0, 2.0, 6.0, 12.0, -2.0, -0.0, 0.0, 3.0],
+            ),
+            ("sum", "VALID", 1, 1, 2, vec![4.0, 6.0, 1.0, 1.0]),
+            (
+                "sum",
+                "(1,0)",
+                2,
+                2,
+                1,
+                vec![1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0],
+            ),
+        ] {
+            let graph = symbolic_primitive_program(
+                Primitive::ReduceWindow,
+                &logical,
+                BTreeMap::from([
+                    ("reduce_op".to_owned(), op.to_owned()),
+                    ("window_dimensions".to_owned(), "2".to_owned()),
+                    ("window_strides".to_owned(), stride.to_string()),
+                    ("padding".to_owned(), padding.to_owned()),
+                    ("base_dilation".to_owned(), base.to_string()),
+                    ("window_dilation".to_owned(), window.to_string()),
+                ]),
+            );
+            let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                vec![make_f64_tensor(&[2, (expected.len() / 2) as u32], &expected)],
+                "{op} {padding}, stride {stride}, base dilation {base}, window dilation {window}",
+            );
+            assert_symbolic_empty_outputs(
+                &graph,
+                &logical,
+                &[make_f64_tensor(&[4, 0], &[])],
+                &[Some(1)],
+            );
+            let outer_args = [Value::Tensor(
+                TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap(),
+            )];
+            assert_symbolic_index_lanes(&lowered, &outer_args, &[Some(0)], 2);
         }
     }
 

@@ -466,6 +466,127 @@ fn api_symbolic_vmap_preserves_gradients_in_both_transform_orders() {
 }
 
 #[test]
+fn api_symbolic_vmap_convolution_gradients_compile_in_both_transform_orders() {
+    let example = vec![
+        shaped_f64(&[1, 4, 1], &[1.0, 2.0, 3.0, 4.0]),
+        shaped_f64(&[2, 1, 1], &[2.0, -1.0]),
+    ];
+    let loss = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let prediction = inputs[0].conv(&inputs[1], &[1], "VALID")?;
+            Ok(vec![prediction.square()?.reduce_sum(None)?])
+        },
+        &example,
+    )
+    .unwrap();
+    let derivative = fj_api::build_grad_jaxpr_with_avals(
+        &loss,
+        &[0, 1],
+        &input_abstract_values(&example),
+    )
+    .unwrap();
+    let expected_dx = shaped_f64(
+        &[2, 1, 4, 1],
+        &[0.0, 4.0, 6.0, -4.0, -16.0, -4.0, 26.0, -10.0],
+    );
+    let expected_lane_dk = shaped_f64(&[2, 2, 1, 1], &[16.0, 22.0, 46.0, -8.0]);
+    for shared_kernel in [true, false] {
+        let args = vec![
+            shaped_f64(&[2, 1, 4, 1], &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0]),
+            if shared_kernel {
+                example[1].clone()
+            } else {
+                shaped_f64(&[2, 2, 1, 1], &[2.0, -1.0, 2.0, -1.0])
+            },
+        ];
+        let axes = [Some(0), if shared_kernel { None } else { Some(0) }];
+        let avals = input_abstract_values(&args);
+        let batched =
+            fj_api::batch_jaxpr_with_avals(&loss, &avals, &axes, &[Some(0)], 2).unwrap();
+        // VALID cross-correlations are [0,1,2] and [-4,-3,5], so their
+        // squared losses are 5 and 50. These constants are independent of
+        // either batching implementation or an AD-generated reference.
+        assert_eq!(
+            jit(batched.clone()).call(args.clone()).unwrap(),
+            vec![Value::vector_f64(&[5.0, 50.0]).unwrap()]
+        );
+
+        // vmap(grad(loss)): each example retains its own kernel cotangent,
+        // including when all examples used a shared primal kernel.
+        let per_example =
+            fj_api::batch_jaxpr_with_avals(&derivative, &avals, &axes, &[Some(0); 2], 2)
+                .unwrap();
+        assert_eq!(
+            jit(per_example).call(args.clone()).unwrap(),
+            vec![expected_dx.clone(), expected_lane_dk.clone()]
+        );
+
+        // grad(sum(vmap(loss))): shared kernel cotangents accumulate, while
+        // independently mapped kernels retain one gradient per example.
+        let aggregate = fj_api::trace_jaxpr_for_values(
+            |inputs| {
+                let losses = fj_trace::inline_jaxpr(&batched, inputs)?;
+                Ok(vec![losses[0].reduce_sum(None)?])
+            },
+            &args,
+        )
+        .unwrap();
+        let aggregate_gradient =
+            fj_api::build_grad_jaxpr_with_avals(&aggregate, &[0, 1], &avals).unwrap();
+        let expected_dk = if shared_kernel {
+            shaped_f64(&[2, 1, 1], &[62.0, 14.0])
+        } else {
+            expected_lane_dk.clone()
+        };
+        assert_eq!(
+            jit(aggregate_gradient).call(args).unwrap(),
+            vec![expected_dx.clone(), expected_dk]
+        );
+    }
+}
+
+#[test]
+fn api_symbolic_vmap_sum_pooling_jvp_compiles_in_both_transform_orders() {
+    let example = vec![Value::vector_f64(&[1.0, 2.0, 3.0, 4.0]).unwrap()];
+    let pooling = fj_api::trace_jaxpr_for_values(
+        |inputs| Ok(vec![inputs[0].reduce_window("sum", &[2], &[1], "SAME_LOWER")?]),
+        &example,
+    )
+    .unwrap();
+    let args = vec![shaped_f64(
+        &[2, 4],
+        &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0],
+    )];
+    let mut jvp_args = args.clone();
+    jvp_args.push(shaped_f64(
+        &[2, 4],
+        &[1.0, 0.0, -1.0, 2.0, -1.0, 2.0, 0.0, 1.0],
+    ));
+    let expected = vec![
+        shaped_f64(&[2, 4], &[1.0, 3.0, 5.0, 7.0, -2.0, -2.0, 3.0, 4.0]),
+        shaped_f64(&[2, 4], &[1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 2.0, 1.0]),
+    ];
+
+    let per_example_jvp =
+        fj_api::build_jvp_jaxpr_with_avals(&pooling, &input_abstract_values(&example)).unwrap();
+    let batched_jvp = fj_api::batch_jaxpr_with_avals(
+        &per_example_jvp,
+        &input_abstract_values(&jvp_args),
+        &[Some(0); 2],
+        &[Some(0); 2],
+        2,
+    )
+    .unwrap();
+    assert_eq!(jit(batched_jvp).call(jvp_args.clone()).unwrap(), expected);
+
+    let avals = input_abstract_values(&args);
+    let batched =
+        fj_api::batch_jaxpr_with_avals(&pooling, &avals, &[Some(0)], &[Some(0)], 2).unwrap();
+    let jvp_after_batch = fj_api::build_jvp_jaxpr_with_avals(&batched, &avals).unwrap();
+    assert_eq!(jit(jvp_after_batch).call(jvp_args).unwrap(), expected);
+}
+
+#[test]
 fn api_symbolic_vmap_nests_and_keeps_graph_size_independent_of_batch_length() {
     let scalar = fj_api::trace_jaxpr_for_values(
         |inputs| Ok(vec![&inputs[0] * &inputs[1]]),
