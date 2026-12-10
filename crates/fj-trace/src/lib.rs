@@ -6526,6 +6526,146 @@ impl TracerRef {
         sum.sqrt()
     }
 
+    /// Derive two independent uint32 keys from a key of shape `[2]`.
+    ///
+    /// The key is an ordinary tensor so it can be carried through `scan`,
+    /// supplied dynamically to JIT, or mapped with `vmap`.
+    pub fn random_split(&self) -> Result<(TracerRef, TracerRef), TraceError> {
+        let counter = Self::iota_in(&self.ctx, 2, DType::U32)?;
+        let (first, second) = self.threefry_counter(&counter)?;
+        let child = |index| {
+            Self::concatenate(
+                &[
+                    &first.slice(&[index], &[index + 1], None)?,
+                    &second.slice(&[index], &[index + 1], None)?,
+                ],
+                0,
+            )
+        };
+        Ok((child(0)?, child(1)?))
+    }
+
+    /// Mix a scalar uint32 datum into a uint32 key of shape `[2]`.
+    pub fn random_fold_in(&self, data: &TracerRef) -> Result<TracerRef, TraceError> {
+        if data.aval.dtype != DType::U32 || !data.aval.shape.dims.is_empty() {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive: Primitive::BitwiseXor,
+                detail: "random.fold_in data must be a scalar uint32 value".to_owned(),
+            });
+        }
+        let (first, second) = self.threefry_counter(data)?;
+        Self::concatenate(&[&first.reshape(&[1])?, &second.reshape(&[1])?], 0)
+    }
+
+    /// Generate partitionable ThreeFry uint32 words with a static output shape.
+    ///
+    /// Word `i` is `threefry2x32(key, [0, i])[0] ^ [1]`, matching the eager
+    /// generator. The number of IR equations is independent of the draw size.
+    pub fn random_bits(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        let count = if shape.contains(&0) {
+            0
+        } else {
+            shape.iter().try_fold(1_u32, |count, &dim| {
+                count
+                    .checked_mul(dim)
+                    .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                        primitive: Primitive::Iota,
+                        detail: "traced random sample count exceeds the uint32 counter space"
+                            .to_owned(),
+                    })
+            })?
+        };
+        let counter = Self::iota_in(&self.ctx, count, DType::U32)?;
+        let (first, second) = self.threefry_counter(&counter)?;
+        first.bitwise_xor(&second)?.reshape(shape)
+    }
+
+    /// Draw uniform F64 values using the eager generator's 23-bit mantissa
+    /// stream, preserving its arithmetic order and exact representable units.
+    pub fn random_uniform(
+        &self,
+        shape: &[u32],
+        minval: f64,
+        maxval: f64,
+    ) -> Result<TracerRef, TraceError> {
+        let bits = self.random_bits(shape)?;
+        let mantissa =
+            bits.binary_op_with_literal(Primitive::ShiftRightLogical, fj_core::Literal::U32(9))?;
+        let unit = mantissa
+            .convert_element_type(DType::F64)?
+            .binary_op_with_literal(
+                Primitive::Mul,
+                fj_core::Literal::from_f64(1.0 / 8_388_608.0),
+            )?;
+        let scaled = unit
+            .binary_op_with_literal(Primitive::Mul, fj_core::Literal::from_f64(maxval - minval))?;
+        scaled.binary_op_from_literal(Primitive::Add, fj_core::Literal::from_f64(minval))
+    }
+
+    /// Draw standard normal F64 values with the eager inverse-erf transform.
+    pub fn random_normal(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        let lo = f64::from(f32::from_bits((-1.0_f32).to_bits() - 1));
+        self.random_uniform(shape, lo, 1.0)?
+            .erf_inv()?
+            .binary_op_from_literal(
+                Primitive::Mul,
+                fj_core::Literal::from_f64(std::f64::consts::SQRT_2),
+            )
+    }
+
+    /// Draw boolean Bernoulli samples from the eager uniform stream.
+    pub fn random_bernoulli(&self, shape: &[u32], p: f64) -> Result<TracerRef, TraceError> {
+        self.random_uniform(shape, 0.0, 1.0)?
+            .binary_op_with_literal(Primitive::Lt, fj_core::Literal::from_f64(p))
+    }
+
+    /// Lower the native ThreeFry2x32 key schedule and twenty rounds to ordinary
+    /// wrapping uint32 arithmetic. No callback or host RNG state enters the IR.
+    fn threefry_counter(&self, counter: &TracerRef) -> Result<(TracerRef, TracerRef), TraceError> {
+        if self.aval.dtype != DType::U32 || self.aval.shape.dims != [2] {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive: Primitive::BitwiseXor,
+                detail: "random key must have dtype uint32 and shape [2]".to_owned(),
+            });
+        }
+        if counter.aval.dtype != DType::U32 {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive: Primitive::BitwiseXor,
+                detail: "ThreeFry counters must have dtype uint32".to_owned(),
+            });
+        }
+        let key0 = self.slice(&[0], &[1], None)?.reshape(&[])?;
+        let key1 = self.slice(&[1], &[2], None)?.reshape(&[])?;
+        let parity = key0
+            .bitwise_xor(&key1)?
+            .binary_op_with_literal(Primitive::BitwiseXor, fj_core::Literal::U32(0x1BD1_1BDA))?;
+        let keys = [&key0, &key1, &parity];
+        let mut first = key0.clone();
+        let mut second = counter.add_op(&key1)?;
+        const ROTATIONS: [u32; 8] = [13, 15, 26, 6, 17, 29, 16, 24];
+        for round in 0..20 {
+            first = first.add_op(&second)?;
+            let rotation = ROTATIONS[round % ROTATIONS.len()];
+            let left = second
+                .binary_op_with_literal(Primitive::ShiftLeft, fj_core::Literal::U32(rotation))?;
+            let right = second.binary_op_with_literal(
+                Primitive::ShiftRightLogical,
+                fj_core::Literal::U32(32 - rotation),
+            )?;
+            second = left.bitwise_or(&right)?.bitwise_xor(&first)?;
+            if (round + 1) % 4 == 0 {
+                let injection = (round + 1) / 4;
+                first = first.add_op(keys[injection % 3])?;
+                let injected_key = keys[(injection + 1) % 3].binary_op_with_literal(
+                    Primitive::Add,
+                    fj_core::Literal::U32(injection as u32),
+                )?;
+                second = second.add_op(&injected_key)?;
+            }
+        }
+        Ok((first, second))
+    }
+
     /// 1D complex Fast Fourier Transform along the last axis (`Primitive::Fft`).
     pub fn fft(&self, fft_length: Option<u32>) -> Result<TracerRef, TraceError> {
         let mut params = BTreeMap::new();

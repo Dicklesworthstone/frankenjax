@@ -8732,55 +8732,232 @@ fn random_key(seed: u64) -> (u32, u32) {
     (k.0[0], k.0[1])
 }
 
+/// A legacy JAX key-data array: explicit uint32 storage makes key validation
+/// independent of runtime values and keeps loop carry dtypes stable.
 #[pyfunction]
-fn random_split(key: (u32, u32)) -> ((u32, u32), (u32, u32)) {
-    let (k1, k2) = fj_api::random::split(fj_api::random::PRNGKey([key.0, key.1]));
-    ((k1.0[0], k1.0[1]), (k2.0[0], k2.0[1]))
+fn random_prng_key(seed: u64) -> PyResult<PyValue> {
+    random_key_array(fj_api::random::key(seed))
+}
+
+fn random_key_array(key: fj_api::random::PRNGKey) -> PyResult<PyValue> {
+    TensorValue::new(
+        DType::U32,
+        Shape { dims: vec![2] },
+        key.0.into_iter().map(Literal::U32).collect(),
+    )
+    .map(Value::Tensor)
+    .map(PyValue::from_value)
+    .map_err(value_error)
+}
+
+enum PythonRandomKey {
+    Tuple(fj_api::random::PRNGKey),
+    Array(fj_api::random::PRNGKey),
+    Tracer(fj_trace::TracerRef),
+}
+
+impl PythonRandomKey {
+    fn from_python(key: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let validate = |aval: &fj_trace::ShapedArray| {
+            if aval.dtype != DType::U32 {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "random key arrays require dtype uint32; use random.PRNGKey(seed)",
+                ));
+            }
+            if aval.shape.dims != [2] {
+                return Err(value_error("random key arrays require shape (2,)"));
+            }
+            Ok(())
+        };
+        if let Ok(tracer) = key.extract::<PyRef<'_, PyTracer>>() {
+            validate(tracer.inner.aval())?;
+            return Ok(Self::Tracer(tracer.inner.clone()));
+        }
+        if let Ok(value) = key.extract::<PyRef<'_, PyValue>>() {
+            value.ensure_not_deleted()?;
+            validate(&fj_trace::ShapedArray::from_value(&value.inner))?;
+            let Value::Tensor(tensor) = &value.inner else {
+                return Err(value_error("random key arrays require shape (2,)"));
+            };
+            let (Some(Literal::U32(first)), Some(Literal::U32(second))) =
+                (tensor.elements.first(), tensor.elements.get(1))
+            else {
+                return Err(value_error("random key array has invalid uint32 storage"));
+            };
+            return Ok(Self::Array(fj_api::random::PRNGKey([*first, *second])));
+        }
+        if let Ok(tuple) = key.downcast::<PyTuple>()
+            && tuple
+                .iter()
+                .any(|word| word.extract::<PyRef<'_, PyTracer>>().is_ok())
+        {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "traced random keys must be uint32 arrays of shape (2,); use random.PRNGKey(seed) instead of random.key(seed)",
+            ));
+        }
+        let (first, second) = key.extract::<(u32, u32)>()?;
+        Ok(Self::Tuple(fj_api::random::PRNGKey([first, second])))
+    }
+
+    fn concrete(self, operation: &str) -> PyResult<fj_api::random::PRNGKey> {
+        match self {
+            Self::Tuple(key) | Self::Array(key) => Ok(key),
+            Self::Tracer(_) => Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+                "random.{operation} does not yet support traced keys"
+            ))),
+        }
+    }
 }
 
 #[pyfunction]
-fn random_fold_in(key: (u32, u32), data: u32) -> (u32, u32) {
-    let k = fj_api::random::fold_in(fj_api::random::PRNGKey([key.0, key.1]), data);
-    (k.0[0], k.0[1])
+fn random_split(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tuple(key) => {
+            let (first, second) = fj_api::random::split(key);
+            Ok((
+                (first.0[0], first.0[1])
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind(),
+                (second.0[0], second.0[1])
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind(),
+            ))
+        }
+        PythonRandomKey::Array(key) => {
+            let (first, second) = fj_api::random::split(key);
+            Ok((
+                Py::new(py, random_key_array(first)?)?.into_any(),
+                Py::new(py, random_key_array(second)?)?.into_any(),
+            ))
+        }
+        PythonRandomKey::Tracer(key) => {
+            let (first, second) = key.random_split().map_err(trace_error_to_py_err)?;
+            Ok((
+                Py::new(py, PyTracer::from_tracer(first))?.into_any(),
+                Py::new(py, PyTracer::from_tracer(second))?.into_any(),
+            ))
+        }
+    }
+}
+
+#[pyfunction]
+fn random_fold_in(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let key = PythonRandomKey::from_python(key)?;
+    if let Ok(data) = data.extract::<PyRef<'_, PyTracer>>() {
+        let key = match key {
+            PythonRandomKey::Tracer(key) => key,
+            PythonRandomKey::Array(key) => data
+                .inner
+                .bind_constant(random_key_array(key)?.inner)
+                .map_err(trace_error_to_py_err)?,
+            PythonRandomKey::Tuple(_) => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "traced random.fold_in requires a uint32 key array; use random.PRNGKey(seed)",
+                ));
+            }
+        };
+        let output = key
+            .random_fold_in(&data.inner)
+            .map_err(trace_error_to_py_err)?;
+        return Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any());
+    }
+    let data = data.extract::<u32>()?;
+    match key {
+        PythonRandomKey::Tuple(key) => {
+            let output = fj_api::random::fold_in(key, data);
+            Ok((output.0[0], output.0[1])
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
+        }
+        PythonRandomKey::Array(key) => {
+            Ok(Py::new(py, random_key_array(fj_api::random::fold_in(key, data))?)?.into_any())
+        }
+        PythonRandomKey::Tracer(key) => {
+            let data = key
+                .bind_literal(Literal::U32(data))
+                .map_err(trace_error_to_py_err)?;
+            let output = key.random_fold_in(&data).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction(signature = (key, shape, minval=0.0, maxval=1.0))]
-fn random_uniform(key: (u32, u32), shape: Vec<u32>, minval: f64, maxval: f64) -> PyResult<PyValue> {
-    fj_api::random::uniform(
-        fj_api::random::PRNGKey([key.0, key.1]),
-        fj_core::Shape { dims: shape },
-        minval,
-        maxval,
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_uniform(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    shape: Vec<u32>,
+    minval: f64,
+    maxval: f64,
+) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key
+                .random_uniform(&shape, minval, maxval)
+                .map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output = fj_api::random::uniform(key, Shape { dims: shape }, minval, maxval)
+                .map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_normal(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::normal(
-        fj_api::random::PRNGKey([key.0, key.1]),
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_normal(py: Python<'_>, key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key.random_normal(&shape).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output =
+                fj_api::random::normal(key, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction(signature = (key, p=0.5, shape=vec![]))]
-fn random_bernoulli(key: (u32, u32), p: f64, shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::bernoulli(
-        fj_api::random::PRNGKey([key.0, key.1]),
-        p,
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_bernoulli(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    p: f64,
+    shape: Vec<u32>,
+) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key
+                .random_bernoulli(&shape, p)
+                .map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output =
+                fj_api::random::bernoulli(key, p, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_randint(key: (u32, u32), shape: Vec<u32>, minval: i64, maxval: i64) -> PyResult<PyValue> {
+fn random_randint(
+    key: &Bound<'_, PyAny>,
+    shape: Vec<u32>,
+    minval: i64,
+    maxval: i64,
+) -> PyResult<PyValue> {
     fj_api::random::randint(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("randint")?,
         fj_core::Shape { dims: shape },
         minval,
         maxval,
@@ -8790,22 +8967,28 @@ fn random_randint(key: (u32, u32), shape: Vec<u32>, minval: i64, maxval: i64) ->
 }
 
 #[pyfunction]
-fn random_categorical(key: (u32, u32), logits: Vec<f64>) -> PyResult<usize> {
-    fj_api::random::categorical(fj_api::random::PRNGKey([key.0, key.1]), &logits)
-        .map_err(runtime_error)
+fn random_categorical(key: &Bound<'_, PyAny>, logits: Vec<f64>) -> PyResult<usize> {
+    fj_api::random::categorical(
+        PythonRandomKey::from_python(key)?.concrete("categorical")?,
+        &logits,
+    )
+    .map_err(runtime_error)
 }
 
 #[pyfunction]
-fn random_permutation(key: (u32, u32), n: usize) -> PyResult<PyValue> {
-    fj_api::random::permutation(fj_api::random::PRNGKey([key.0, key.1]), n)
-        .map(PyValue::from_value)
-        .map_err(runtime_error)
+fn random_permutation(key: &Bound<'_, PyAny>, n: usize) -> PyResult<PyValue> {
+    fj_api::random::permutation(
+        PythonRandomKey::from_python(key)?.concrete("permutation")?,
+        n,
+    )
+    .map(PyValue::from_value)
+    .map_err(runtime_error)
 }
 
 #[pyfunction]
-fn random_gumbel(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
+fn random_gumbel(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
     fj_api::random::gumbel(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("gumbel")?,
         fj_core::Shape { dims: shape },
     )
     .map(PyValue::from_value)
@@ -8813,9 +8996,9 @@ fn random_gumbel(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
 }
 
 #[pyfunction]
-fn random_laplace(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
+fn random_laplace(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
     fj_api::random::laplace(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("laplace")?,
         fj_core::Shape { dims: shape },
     )
     .map(PyValue::from_value)
@@ -8823,9 +9006,9 @@ fn random_laplace(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
 }
 
 #[pyfunction]
-fn random_exponential(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
+fn random_exponential(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
     fj_api::random::exponential(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("exponential")?,
         fj_core::Shape { dims: shape },
     )
     .map(PyValue::from_value)
@@ -8833,9 +9016,9 @@ fn random_exponential(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
 }
 
 #[pyfunction]
-fn random_logistic(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
+fn random_logistic(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
     fj_api::random::logistic(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("logistic")?,
         fj_core::Shape { dims: shape },
     )
     .map(PyValue::from_value)
@@ -8843,9 +9026,9 @@ fn random_logistic(key: (u32, u32), shape: Vec<u32>) -> PyResult<PyValue> {
 }
 
 #[pyfunction]
-fn random_gamma(key: (u32, u32), alpha: f64, shape: Vec<u32>) -> PyResult<PyValue> {
+fn random_gamma(key: &Bound<'_, PyAny>, alpha: f64, shape: Vec<u32>) -> PyResult<PyValue> {
     fj_api::random::gamma(
-        fj_api::random::PRNGKey([key.0, key.1]),
+        PythonRandomKey::from_python(key)?.concrete("gamma")?,
         alpha,
         fj_core::Shape { dims: shape },
     )
@@ -10282,6 +10465,7 @@ fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let random_mod = PyModule::new(py, "random")?;
     random_mod.add("key", m.getattr("random_key")?)?;
+    random_mod.add("PRNGKey", m.getattr("random_prng_key")?)?;
     random_mod.add("split", m.getattr("random_split")?)?;
     random_mod.add("fold_in", m.getattr("random_fold_in")?)?;
     random_mod.add("uniform", m.getattr("random_uniform")?)?;
@@ -10417,6 +10601,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(checkpoint, m)?)?;
     m.add_function(wrap_pyfunction!(remat, m)?)?;
     m.add_function(wrap_pyfunction!(random_key, m)?)?;
+    m.add_function(wrap_pyfunction!(random_prng_key, m)?)?;
     m.add_function(wrap_pyfunction!(random_split, m)?)?;
     m.add_function(wrap_pyfunction!(random_fold_in, m)?)?;
     m.add_function(wrap_pyfunction!(random_uniform, m)?)?;
@@ -15723,6 +15908,278 @@ assert fj.grad(lambda p: p["x"].square(), [{"x": x}])[0]["x"].item() == 4
     }
 
     #[test]
+    fn traced_random_bits_match_every_native_word_and_reject_shape_overflow() {
+        for shape in [vec![], vec![0], vec![3, 0, 2], vec![257]] {
+            let closed = fj_trace::make_jaxpr_fallible(
+                |inputs| Ok(vec![inputs[0].random_bits(&shape)?]),
+                vec![fj_trace::ShapedArray {
+                    dtype: DType::U32,
+                    shape: Shape::vector(2),
+                }],
+            )
+            .unwrap();
+            for seed in [0, 42, (1_u64 << 32) + 3, u64::MAX] {
+                let key = random_prng_key(seed).unwrap().inner;
+                let output = fj_interpreters::eval_jaxpr_with_consts(
+                    &closed.jaxpr,
+                    &closed.const_values,
+                    &[key],
+                )
+                .unwrap();
+                let expected = fj_lax::threefry::generate_u32_bits(
+                    fj_api::random::key(seed),
+                    Shape {
+                        dims: shape.clone(),
+                    }
+                    .element_count()
+                    .unwrap() as usize,
+                )
+                .into_iter()
+                .map(Literal::U32)
+                .collect::<Vec<_>>();
+                assert_eq!(output[0].dtype(), DType::U32);
+                match &output[0] {
+                    Value::Scalar(value) => {
+                        assert!(shape.is_empty());
+                        assert_eq!(expected, vec![*value]);
+                    }
+                    Value::Tensor(tensor) => {
+                        assert_eq!(tensor.shape.dims, shape);
+                        assert_eq!(
+                            tensor.elements.iter().copied().collect::<Vec<_>>(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+        let overflow = fj_trace::make_jaxpr_fallible(
+            |inputs| Ok(vec![inputs[0].random_bits(&[u32::MAX, 2])?]),
+            vec![fj_trace::ShapedArray {
+                dtype: DType::U32,
+                shape: Shape::vector(2),
+            }],
+        );
+        assert!(overflow.unwrap_err().to_string().contains("counter space"));
+    }
+
+    #[test]
+    fn python_random_typed_keys_preserve_native_streams_and_dynamic_jit_reuse() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+def draw(key):
+    traces.append(1)
+    left, right = fj.random.split(key)
+    return {
+        "left": left, "right": right, "folded": fj.random.fold_in(right, 4294967295),
+        "uniform": fj.random.uniform(left, (3, 5), -2.5, 1.75),
+        "normal": fj.random.normal(right, (17,)),
+        "mask": fj.random.bernoulli(left, 0.3, (2, 7)),
+    }
+
+compiled = fj.jit(draw)
+for seed in (0, 1, 42, (1 << 32) + 3, (1 << 64) - 1):
+    key = fj.random.PRNGKey(seed)
+    legacy = fj.random.key(seed)
+    assert key.dtype == "U32" and key.shape == (2,) and key.tolist() == list(legacy)
+    left, right = fj.random.split(legacy)
+    output = compiled(key)
+    assert output["left"].dtype == "U32" and output["left"].tolist() == list(left)
+    assert output["right"].tolist() == list(right)
+    assert output["folded"].tolist() == list(fj.random.fold_in(right, 4294967295))
+    assert output["uniform"].tobytes() == fj.random.uniform(left, (3, 5), -2.5, 1.75).tobytes()
+    assert output["normal"].tobytes() == fj.random.normal(right, (17,)).tobytes()
+    assert output["mask"].dtype == "Bool"
+    assert output["mask"].tolist() == fj.random.bernoulli(left, 0.3, (2, 7)).tolist()
+assert traces == [1], "a runtime key must not be frozen into the first compiled draw"
+
+key = fj.random.PRNGKey(42)
+fold = fj.jit(lambda key, data: fj.random.fold_in(key, data))
+captured_fold = fj.jit(lambda data: fj.random.fold_in(key, data))
+for word in (0, 7, 4294967295):
+    data = fj.Array.scalar_i64(word).astype("uint32")
+    assert fold(key, data).tolist() == list(fj.random.fold_in(fj.random.key(42), word))
+    assert captured_fold(data).tolist() == fold(key, data).tolist()
+
+for shape in ((), (0,), (3, 0, 2)):
+    samples = fj.jit(lambda key: (
+        fj.random.uniform(key, shape), fj.random.normal(key, shape),
+        fj.random.bernoulli(key, 0.0, shape),
+    ))(key)
+    for actual, expected in zip(samples, (
+        fj.random.uniform(key, shape), fj.random.normal(key, shape),
+        fj.random.bernoulli(key, 0.0, shape),
+    )):
+        assert actual.shape == expected.shape == shape
+        assert actual.dtype == expected.dtype and actual.tobytes() == expected.tobytes()
+
+short = fj.make_jaxpr(lambda key: fj.random.normal(key, (2,)), [key])
+long = fj.make_jaxpr(lambda key: fj.random.normal(key, (4096,)), [key])
+assert short.num_equations == long.num_equations
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_random_typed_keys_compose_with_batching_scan_and_gradients() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+keys = fj.Array.vector_i64([0, 0, 0, 1, 0, 42]).astype("uint32").reshape(3, 2)
+sample = lambda key: fj.random.normal(key, (2, 3))
+expected = [sample(fj.random.key(seed)).tolist() for seed in (0, 1, 42)]
+assert fj.jit(fj.vmap(sample))(keys).tolist() == expected
+assert fj.jit(fj.vmap(sample, in_axes=1))(keys.T).tolist() == expected
+assert fj.jit(fj.vmap(fj.vmap(sample)))(keys.reshape(1, 3, 2)).tolist() == [expected]
+empty = fj.Array.vector_i64([]).astype("uint32").reshape(0, 2)
+assert fj.jit(fj.vmap(sample))(empty).shape == (0, 2, 3)
+
+step_traces = []
+def step(key, unused):
+    step_traces.append(1)
+    next_key, draw_key = fj.random.split(key)
+    return next_key, fj.random.normal(draw_key, ())
+
+execute = fj.jit(lambda key: fj.lax.scan(step, key, None, length=5))
+for seed in (0, 42):
+    native_key, expected = fj.random.key(seed), []
+    for _ in range(5):
+        native_key, draw_key = fj.random.split(native_key)
+        expected.append(fj.random.normal(draw_key, ()).item())
+    key, samples = execute(fj.random.PRNGKey(seed))
+    assert key.dtype == "U32" and key.tolist() == list(native_key)
+    assert samples.tolist() == expected
+assert step_traces == [1], "scan must stage its random body once and thread each new key"
+
+def loss(scale, key):
+    _, samples = fj.lax.scan(step, key, None, length=5)
+    return (scale * samples).square().sum()
+
+key = fj.random.PRNGKey(42)
+_, samples = execute(key)
+sum_squares = samples.square().sum().item()
+gradient = fj.jit(fj.grad(loss, argnums=0))
+assert abs(gradient(1.5, key).item() - 3.0 * sum_squares) < 1e-11
+second = fj.jit(fj.grad(fj.grad(loss, argnums=0), argnums=0))
+assert abs(second(1.5, key).item() - 2.0 * sum_squares) < 1e-11
+carry, draws = fj.jit(lambda key: fj.lax.scan(step, key, None, length=0))(key)
+assert carry.tolist() == key.tolist() and draws.shape == (0,)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_random_rejects_invalid_keys_and_unsupported_traced_distributions() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+draw = lambda key: fj.random.uniform(key, (2,))
+for bad_key in (
+    fj.Array.vector_i64([0, 42]),
+    fj.Array.vector_i64([0]).astype("uint32"),
+    fj.Array.vector_i64([0, 42]).astype("uint32").reshape(1, 2),
+):
+    for execute in (draw, fj.jit(draw)):
+        try:
+            execute(bad_key)
+        except (TypeError, ValueError) as exc:
+            assert "random key" in str(exc)
+        else:
+            raise AssertionError("keys must have exact uint32 dtype and shape (2,)")
+
+try:
+    fj.jit(draw)(fj.random.key(42))
+except TypeError as exc:
+    assert "PRNGKey" in str(exc)
+else:
+    raise AssertionError("dynamic I64 words must not silently truncate to uint32")
+
+key = fj.random.PRNGKey(42)
+try:
+    fj.jit(lambda data: fj.random.fold_in(fj.random.key(42), data))(
+        fj.Array.scalar_i64(3).astype("uint32")
+    )
+except TypeError as exc:
+    assert "PRNGKey" in str(exc)
+else:
+    raise AssertionError("dynamic fold-in must not change the tuple key output structure")
+for bad_data in (3, 3.0, fj.Array.vector_i64([3]).astype("uint32")):
+    try:
+        fj.jit(lambda data: fj.random.fold_in(key, data))(bad_data)
+    except (TypeError, ValueError) as exc:
+        assert "scalar uint32" in str(exc)
+    else:
+        raise AssertionError("dynamic fold-in data must be scalar uint32")
+
+for bad_key in ((-1, 0), (0, 1 << 32)):
+    try:
+        draw(bad_key)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError("eager tuple key range checks must be preserved")
+
+for unsupported in (
+    lambda key: fj.random.gamma(key, 2.0, (2,)),
+    lambda key: fj.random.randint(key, (2,), 0, 10),
+    lambda key: fj.random.permutation(key, 4),
+):
+    try:
+        fj.jit(unsupported)(key)
+    except NotImplementedError as exc:
+        assert "traced keys" in str(exc)
+    else:
+        raise AssertionError("unsupported traced samplers must fail explicitly")
+
+deleted = fj.random.PRNGKey(0)
+deleted.delete()
+try:
+    draw(deleted)
+except RuntimeError as exc:
+    assert "deleted" in str(exc)
+else:
+    raise AssertionError("deleted key arrays must be rejected")
+assert fj.jit(draw)(key).tobytes() == draw(key).tobytes()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn wave17_python_random_and_tracer_structural_linalg_fft_methods_work() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
@@ -15771,15 +16228,32 @@ assert fj.grad(lambda p: p["x"].square(), [{"x": x}])[0]["x"].item() == 4
 
             // 3. Random key, split, fold_in, and distribution samplers
             let k0 = random_key(42);
-            let (k1, k2) = random_split(k0);
+            let (k1_obj, k2_obj) =
+                random_split(py, k0.into_pyobject(py).unwrap().as_any()).unwrap();
+            let k1: (u32, u32) = k1_obj.bind(py).extract().unwrap();
+            let k2: (u32, u32) = k2_obj.bind(py).extract().unwrap();
             assert_ne!(k1, k2);
-            let k3 = random_fold_in(k1, 7);
+            let k3_obj = random_fold_in(
+                py,
+                k1_obj.bind(py),
+                7_u32.into_pyobject(py).unwrap().as_any(),
+            )
+            .unwrap();
+            let k3: (u32, u32) = k3_obj.bind(py).extract().unwrap();
             assert_ne!(k1, k3);
-            let u = random_uniform(k1, vec![4], -1.0, 1.0).unwrap();
+            let u: PyValue = random_uniform(py, k1_obj.bind(py), vec![4], -1.0, 1.0)
+                .unwrap()
+                .bind(py)
+                .extract()
+                .unwrap();
             assert_eq!(u.shape_dims(), vec![4]);
-            let n = random_normal(k2, vec![2, 3]).unwrap();
+            let n: PyValue = random_normal(py, k2_obj.bind(py), vec![2, 3])
+                .unwrap()
+                .bind(py)
+                .extract()
+                .unwrap();
             assert_eq!(n.shape_dims(), vec![2, 3]);
-            let perm = random_permutation(k3, 5).unwrap();
+            let perm = random_permutation(k3_obj.bind(py), 5).unwrap();
             let mut perm_sorted = perm.as_i64_list().unwrap();
             perm_sorted.sort_unstable();
             assert_eq!(perm_sorted, vec![0, 1, 2, 3, 4]);

@@ -64,6 +64,34 @@ def test_numpy_dataset_roundtrip():
     print("✓ NumPy datasets preserve shape and dtype through JIT/grad and exact round trips")
 
 
+def test_functional_random_keys():
+    """Thread runtime ThreeFry keys through compiled batches and scans."""
+    key = fj.random.PRNGKey(42)
+    exported = np.asarray(key)
+    assert exported.dtype == np.dtype("uint32") and exported.shape == (2,)
+    np.testing.assert_array_equal(exported, fj.random.key(42))
+
+    keys = fj.asarray(np.array([fj.random.key(seed) for seed in (0, 1, 42)], dtype=np.uint32))
+    sampled = fj.jit(fj.vmap(lambda k: fj.random.normal(k, (4,))))(keys)
+    expected = np.array([fj.random.normal(fj.random.key(seed), (4,)).tolist()
+                         for seed in (0, 1, 42)])
+    np.testing.assert_array_equal(np.asarray(sampled), expected)
+
+    def step(carry, unused):
+        next_key, sample_key = fj.random.split(carry)
+        return next_key, fj.random.uniform(sample_key, (4,))
+
+    final_key, samples = fj.jit(lambda k: fj.lax.scan(step, k, None, length=3))(key)
+    reference_key = fj.random.key(42)
+    expected = []
+    for _ in range(3):
+        reference_key, sample_key = fj.random.split(reference_key)
+        expected.append(fj.random.uniform(sample_key, (4,)).tolist())
+    np.testing.assert_array_equal(np.asarray(samples), expected)
+    np.testing.assert_array_equal(np.asarray(final_key), reference_key)
+    print("✓ typed random keys preserve native streams through JIT, vmap, and scan")
+
+
 def test_callable_jacobians_and_hessian():
     """Differentiate structured model parameters without flattening the API."""
     parameters = {"w": fj.asarray([1.0, 2.0]), "b": fj.asarray(3.0)}
@@ -1986,6 +2014,7 @@ if __name__ == "__main__":
     test_float0_sentinel()
     test_environment_info()
     test_numpy_dataset_roundtrip()
+    test_functional_random_keys()
     test_callable_jacobians_and_hessian()
     test_batched_matrix_and_fft_transforms()
     test_complex_cholesky_derivatives()

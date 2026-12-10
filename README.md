@@ -186,6 +186,38 @@ side effects happen during tracing rather than once per iteration. Scans
 compose with `jit`, `grad`, and `vmap`; this Python API does not expose an
 `unroll` option.
 
+Use `fj.random.PRNGKey(seed)` for random keys that travel through transforms.
+It returns a `uint32` array with shape `(2,)`. `split`, `fold_in`, `uniform`,
+`normal`, and `bernoulli` accept these keys inside `jit`, `vmap`, and `scan`:
+
+```python
+def draw_step(key, unused):
+    next_key, draw_key = fj.random.split(key)
+    return next_key, fj.random.normal(draw_key, ())
+
+draw_five = fj.jit(lambda key: fj.lax.scan(draw_step, key, None, length=5))
+key = fj.random.PRNGKey(42)
+next_key, samples = draw_five(key)
+assert samples.shape == (5,) and next_key.shape == (2,)
+assert draw_five(key)[1].tobytes() == samples.tobytes()
+
+def noisy_loss(scale, key):
+    _, draws = draw_five(key)
+    return (scale * draws).square().sum()
+
+gradient = fj.jit(fj.grad(noisy_loss, argnums=0))(1.5, key)
+assert abs(gradient.item() - 3.0 * samples.square().sum().item()) < 1e-11
+```
+
+Keys are explicit values: repeating a key repeats its samples, and splitting
+provides the next key to carry forward. Changing key values reuses a compiled
+specialization. Samples match the eager ThreeFry streams; uniform and normal
+outputs remain F64, while Bernoulli outputs are boolean. Shapes and scalar
+distribution parameters are static. Dynamic `fold_in` data must be a scalar
+`uint32` array. The existing `random.key(seed)` integer tuple remains available
+for eager calls; use `PRNGKey` when passing keys as dynamic arguments. Other
+distributions accept typed keys eagerly and explicitly reject traced keys.
+
 `fj.lax.while_loop(cond, body, init)` repeats while `cond(carry)` is true.
 `fj.lax.fori_loop(lower, upper, body, init)` calls `body(i, carry)` over
 `lower <= i < upper`:
