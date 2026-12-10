@@ -1950,6 +1950,62 @@ def test_callable_scan():
     print("✓ lax.scan preserves pytrees, reverse order, empty axes, and jit/grad/vmap composition")
 
 
+def test_callable_associative_scan():
+    """Generic parallel prefixes retain ordering, axes, trees, and derivatives."""
+    source = np.arange(1, 25, dtype=np.float64).reshape(2, 3, 4)
+    xs = fj.Array.vector_f64(source.ravel().tolist()).reshape(2, 3, 4)
+    for axis in (0, 1, -1):
+        for reverse in (False, True):
+            expected = np.flip(source, axis=axis) if reverse else source
+            expected = np.cumsum(expected, axis=axis)
+            if reverse:
+                expected = np.flip(expected, axis=axis)
+            scan = fj.jit(lambda x: fj.lax.associative_scan(
+                fn=lambda a, b: a + b, elems=x, reverse=reverse, axis=axis
+            ))
+            assert scan(xs).tolist() == expected.tolist()
+
+    def compose(left, right):
+        return {"scale": right["scale"] * left["scale"],
+                "shift": right["scale"] * left["shift"] + right["shift"],
+                "absent": None}
+
+    transforms = {"scale": fj.Array.vector_f64([2.0, 3.0, 4.0]),
+                  "shift": fj.Array.vector_f64([5.0, 7.0, 11.0]),
+                  "absent": None}
+    for reverse, scales, shifts in (
+        (False, [2.0, 6.0, 24.0], [5.0, 22.0, 99.0]),
+        (True, [24.0, 12.0, 4.0], [85.0, 40.0, 11.0]),
+    ):
+        result = fj.jit(lambda x: fj.lax.associative_scan(compose, x, reverse))(transforms)
+        assert result["scale"].tolist() == scales
+        assert result["shift"].tolist() == shifts and result["absent"] is None
+
+    def loss(offset, values):
+        return fj.lax.associative_scan(
+            lambda a, b: a + b + offset * offset, values
+        ).sum()
+
+    values = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0, 5.0])
+    value, (dw, dx) = fj.jit(fj.value_and_grad(loss, argnums=(0, 1)))(2.0, values)
+    assert value.item() == 75.0 and dw.item() == 40.0
+    assert dx.tolist() == [5.0, 4.0, 3.0, 2.0, 1.0]
+    assert fj.jit(fj.grad(fj.grad(loss)))(2.0, values).item() == 20.0
+    prefix = lambda x: fj.lax.associative_scan(lambda a, b: a + b, x)
+    assert fj.jit(fj.vmap(fj.vmap(prefix)))(xs).tolist() == np.cumsum(source, axis=2).tolist()
+    reverse_prefix = lambda x: fj.lax.associative_scan(lambda a, b: a + b, x, reverse=True)
+    reverse_expected = np.flip(np.cumsum(np.flip(source, axis=2), axis=2), axis=2)
+    assert fj.jit(fj.vmap(fj.vmap(reverse_prefix)))(xs).tolist() == reverse_expected.tolist()
+
+    def unused(a, b):
+        raise AssertionError("an empty or singleton scan must not call its combiner")
+
+    for values in (fj.Array.vector_f64([]), fj.Array.vector_f64([-0.0])):
+        result = fj.jit(lambda x: fj.lax.associative_scan(unused, x, reverse=True))(values)
+        assert result.shape == values.shape and result.tobytes() == values.tobytes()
+    print("✓ lax.associative_scan preserves arbitrary associative pytrees, axes, and jit/grad/vmap")
+
+
 def test_callable_loops():
     """Native loops preserve carries, dynamic bounds, and differentiable static counts."""
     @fj.jit
@@ -2087,6 +2143,7 @@ if __name__ == "__main__":
     test_vmap()
     test_vmap_axes_and_empty_batches()
     test_callable_scan()
+    test_callable_associative_scan()
     test_callable_loops()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()

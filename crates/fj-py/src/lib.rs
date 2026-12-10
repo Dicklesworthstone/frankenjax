@@ -10642,6 +10642,222 @@ fn py_lax_scan<'py>(
     Ok((carry, ys).into_pyobject(py)?.into_any().unbind())
 }
 
+fn associative_scan_slice(
+    input: &fj_trace::TracerRef,
+    axis: usize,
+    start: u32,
+    limit: u32,
+    stride: u32,
+) -> Result<fj_trace::TracerRef, fj_trace::TraceError> {
+    let mut starts = vec![0; input.aval().shape.rank()];
+    let mut limits = input.aval().shape.dims.clone();
+    let mut strides = vec![1; starts.len()];
+    starts[axis] = start;
+    limits[axis] = limit;
+    strides[axis] = stride;
+    input.slice(&starts, &limits, Some(&strides))
+}
+
+/// Lower inclusive prefixes through a balanced tree of adjacent pairs. The
+/// combiner sees batches with the scan dimension retained, just as it does in
+/// JAX. All resulting equations are ordinary differentiable/batchable IR.
+fn trace_associative_prefixes(
+    inputs: &[fj_trace::TracerRef],
+    axes: &[usize],
+    length: u32,
+    combine: &impl Fn(
+        &[fj_trace::TracerRef],
+        &[fj_trace::TracerRef],
+    ) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>,
+) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError> {
+    if length < 2 {
+        return Ok(inputs.to_vec());
+    }
+    let slice_inputs = |start, limit, stride| {
+        inputs
+            .iter()
+            .zip(axes)
+            .map(|(input, &axis)| associative_scan_slice(input, axis, start, limit, stride))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let pairs = length / 2;
+    let paired = combine(
+        &slice_inputs(0, length - 1, 2)?,
+        &slice_inputs(1, length, 2)?,
+    )?;
+    let odd_prefixes = trace_associative_prefixes(&paired, axes, pairs, combine)?;
+
+    // A prefix ending at an even position follows the preceding odd prefix.
+    // The first element is already an inclusive prefix and never needs an
+    // identity value, so arbitrary associative operations are supported.
+    let first = slice_inputs(0, 1, 1)?;
+    let even_prefixes = if length > 2 {
+        let preceding = odd_prefixes
+            .iter()
+            .zip(axes)
+            .map(|(input, &axis)| associative_scan_slice(input, axis, 0, (length - 1) / 2, 1))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rest = combine(&preceding, &slice_inputs(2, length, 2)?)?;
+        first
+            .iter()
+            .zip(&rest)
+            .zip(axes)
+            .map(|((first, rest), &axis)| fj_trace::TracerRef::concatenate(&[first, rest], axis))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        first
+    };
+
+    even_prefixes
+        .iter()
+        .zip(&odd_prefixes)
+        .zip(axes)
+        .map(|((even, odd), &axis)| {
+            let paired_even = if length.is_multiple_of(2) {
+                even.clone()
+            } else {
+                associative_scan_slice(even, axis, 0, pairs, 1)?
+            };
+            // Interleave by reshaping and concatenating, with no numerical
+            // padding/addition that could change signed zeros or NaN bits.
+            let mut expanded = odd.aval().shape.dims.clone();
+            expanded.insert(axis + 1, 1);
+            let left = paired_even.reshape(&expanded)?;
+            let right = odd.reshape(&expanded)?;
+            let interleaved = fj_trace::TracerRef::concatenate(&[&left, &right], axis + 1)?;
+            let mut merged = odd.aval().shape.dims.clone();
+            merged[axis] = pairs * 2;
+            let interleaved = interleaved.reshape(&merged)?;
+            if length.is_multiple_of(2) {
+                Ok(interleaved)
+            } else {
+                let last = associative_scan_slice(even, axis, pairs, pairs + 1, 1)?;
+                fj_trace::TracerRef::concatenate(&[&interleaved, &last], axis)
+            }
+        })
+        .collect()
+}
+
+fn python_associative_combine<'py>(
+    py: Python<'py>,
+    function: &Bound<'py, PyAny>,
+    tree: &PythonTree,
+    left: &[fj_trace::TracerRef],
+    right: &[fj_trace::TracerRef],
+) -> PyResult<Vec<fj_trace::TracerRef>> {
+    let mut leaves = left
+        .iter()
+        .chain(right)
+        .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer.clone())).map(Py::into_any))
+        .collect::<PyResult<Vec<_>>>()?
+        .into_iter();
+    let left_tree = tree.rebuild(py, &mut leaves)?;
+    let right_tree = tree.rebuild(py, &mut leaves)?;
+    let result = function.call1((left_tree, right_tree))?;
+    let mut outputs = Vec::new();
+    let output_tree = flatten_python_tree(&result, &mut Vec::new(), &mut |leaf| {
+        outputs.push(py_output_to_tracer(leaf)?);
+        Ok(())
+    })?;
+    if !tree.same_structure(&output_tree, py)? || outputs.len() != left.len() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "associative_scan combiner must preserve the input Python tree structure",
+        ));
+    }
+    for (input, output) in left.iter().zip(&outputs) {
+        if input.aval() != output.aval() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "associative_scan combiner must preserve each input leaf's shape and dtype",
+            ));
+        }
+    }
+    Ok(outputs)
+}
+
+/// Compute inclusive prefixes using an associative binary callable.
+/// The callable receives two trees of arrays with the scan axis retained and
+/// must preserve their structures, shapes and dtypes. Reverse scans combine
+/// elements from right to left, including for noncommutative operations.
+#[pyfunction(name = "associative_scan", signature = (r#fn, elems, reverse=false, axis=0))]
+fn py_lax_associative_scan<'py>(
+    py: Python<'py>,
+    r#fn: &Bound<'py, PyAny>,
+    elems: &Bound<'py, PyAny>,
+    reverse: bool,
+    axis: isize,
+) -> PyResult<Py<PyAny>> {
+    if !r#fn.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "associative_scan combiner must be callable",
+        ));
+    }
+    let mut inputs = Vec::new();
+    let tree = flatten_python_tree(elems, &mut Vec::new(), &mut |leaf| {
+        inputs.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    if inputs.is_empty() {
+        return Err(value_error(
+            "associative_scan requires at least one array leaf",
+        ));
+    }
+    let mut axes = Vec::with_capacity(inputs.len());
+    let mut length = None;
+    for input in &inputs {
+        let aval = input.aval();
+        let axis = normalize_axis(axis, aval.shape.rank())?;
+        let extent = aval.shape.dims[axis];
+        if let Some(expected) = length
+            && expected != extent
+        {
+            return Err(value_error(
+                "associative_scan input leaves must have the same scan-axis size",
+            ));
+        }
+        length = Some(extent);
+        axes.push(axis);
+    }
+    let length = length.ok_or_else(|| value_error("missing associative_scan axis size"))?;
+    let captured_py_err = std::cell::RefCell::new(None);
+    let combine = |left: &[fj_trace::TracerRef], right: &[fj_trace::TracerRef]| {
+        python_associative_combine(py, r#fn, &tree, left, right).map_err(|error| {
+            *captured_py_err.borrow_mut() = Some(error);
+            fj_trace::TraceError::CompositionViolation
+        })
+    };
+    let outputs = execute_python_loop(
+        py,
+        inputs,
+        |tracers| {
+            let reverse_inputs = |inputs: &[fj_trace::TracerRef]| {
+                inputs
+                    .iter()
+                    .zip(&axes)
+                    .map(|(input, &axis)| input.rev(&[axis]))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let inputs = if reverse {
+                reverse_inputs(tracers)?
+            } else {
+                tracers.to_vec()
+            };
+            let prefixes = trace_associative_prefixes(&inputs, &axes, length, &combine)?;
+            if reverse {
+                reverse_inputs(&prefixes)
+            } else {
+                Ok(prefixes)
+            }
+        },
+        &captured_py_err,
+    )?;
+    let mut leaves = outputs.into_iter();
+    let result = tree.rebuild(py, &mut leaves)?;
+    if leaves.next().is_some() {
+        return Err(value_error("unexpected associative_scan output leaves"));
+    }
+    Ok(result)
+}
+
 fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
 
@@ -10651,6 +10867,7 @@ fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lax_mod.add_function(wrap_pyfunction!(py_lax_while_loop, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_fori_loop, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_scan, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_associative_scan, &lax_mod)?)?;
     m.add_submodule(&lax_mod)?;
 
     let nn_mod = PyModule::new(py, "nn")?;
@@ -14723,6 +14940,246 @@ assert fj.jit(fj.grad(recover))(-2.0).item() == 12.0
                 None,
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_associative_scan_preserves_trees_axes_and_all_prefix_lengths() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+for n in range(18):
+    values = list(range(1, n + 1))
+    xs = fj.Array.vector_i64(values)
+    for reverse in (False, True):
+        expected = []
+        total = 0
+        for value in values[::-1] if reverse else values:
+            total += value
+            expected.append(total)
+        if reverse:
+            expected.reverse()
+        result = fj.lax.associative_scan(fn=lambda a, b: a+b, elems=xs, reverse=reverse)
+        assert result.tolist() == expected, (n, reverse, result.tolist(), expected)
+        assert result.dtype == 'I64' and result.shape == (n,)
+
+tree = {'values': (fj.Array.vector_f64([1., 2., 3., 4., 5., 6.]).reshape(2, 3), None),
+        'counts': [fj.Array.vector_i64([2, 3, 4]), {}]}
+def combine(a, b):
+    assert a['values'][0].shape == b['values'][0].shape
+    assert a['values'][0].shape[-1] == a['counts'][0].shape[-1]
+    return {'values': (a['values'][0] + b['values'][0], None),
+            'counts': [a['counts'][0] * b['counts'][0], {}]}
+
+for reverse, sums, products in (
+    (False, [[1., 3., 6.], [4., 9., 15.]], [2, 6, 24]),
+    (True, [[6., 5., 3.], [15., 11., 6.]], [24, 12, 4]),
+):
+    run = lambda x: fj.lax.associative_scan(combine, x, reverse=reverse, axis=-1)
+    for result in (run(tree), fj.jit(run)(tree)):
+        assert result['values'][0].tolist() == sums
+        assert result['values'][0].dtype == 'F64'
+        assert result['counts'][0].tolist() == products
+        assert result['counts'][0].dtype == 'I64'
+        assert isinstance(result['values'], tuple) and result['values'][1] is None
+        assert isinstance(result['counts'], list) and result['counts'][1] == {}
+
+def unused(a, b):
+    raise AssertionError('empty and singleton scans must not call the combiner')
+for xs in (fj.Array.vector_f64([]).reshape(2, 0, 3),
+           fj.Array.vector_f64([-0.0, 2.0]).reshape(2, 1, 1)):
+    for reverse in (False, True):
+        result = fj.jit(lambda x: fj.lax.associative_scan(unused, x, reverse, axis=1))(xs)
+        assert result.shape == xs.shape and result.dtype == xs.dtype
+        assert result.tobytes() == xs.tobytes()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python associative scan tree/axis contract failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_associative_scan_preserves_noncommutative_order_and_exact_bits() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import struct
+
+matrices = fj.Array.vector_f64([1., 2., 0., 1., 2., 0., 1., 1., 1., 1., 0., 2.]).reshape(3, 2, 2)
+forward = [[[1., 2.], [0., 1.]], [[4., 2.], [1., 1.]], [[4., 8.], [1., 3.]]]
+backward = [[[3., 7.], [2., 6.]], [[3., 1.], [2., 2.]], [[1., 1.], [0., 2.]]]
+for reverse, expected in ((False, forward), (True, backward)):
+    run = fj.jit(lambda x: fj.lax.associative_scan(fj.linalg.matmul, x, reverse=reverse))
+    assert run(matrices).tolist() == expected
+
+# A left-selecting associative operation copies the first row exactly. Padding
+# with zeros and then adding would lose its negative zero or alter NaN bits.
+nan = struct.unpack('=d', struct.pack('=Q', 0x7ff8000000000042))[0]
+source = fj.Array.vector_f64([-0.0, nan, 1., 2., 3., 4., 5., 6., 7., 8.]).reshape(5, 2)
+left = fj.jit(lambda x: fj.lax.associative_scan(lambda a, b: a, x))(source)
+assert left.tobytes() == struct.pack('=dd', -0.0, nan) * 5
+right = fj.jit(lambda x: fj.lax.associative_scan(lambda a, b: b, x))(source)
+assert right.tobytes() == source.tobytes()
+
+calls = []
+def counted(a, b):
+    calls.append(a.shape)
+    return a+b
+run = fj.jit(lambda x: fj.lax.associative_scan(counted, x))
+assert run(fj.Array.vector_i64(list(range(1, 66)))).tolist()[-1] == 2145
+traces = len(calls)
+assert 0 < traces <= 2 * (65).bit_length(), 'combiner tracing must have logarithmic depth'
+assert run(fj.Array.vector_i64([1] * 65)).tolist()[-1] == 65
+assert len(calls) == traces, 'a cached call must execute IR without re-entering Python'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python associative scan order/bit preservation failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_associative_scan_composes_with_captured_gradients_jvp_and_nested_vmap() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def objective(offset, xs):
+    return fj.lax.associative_scan(lambda a, b: a+b+offset*offset, xs).sum()
+
+xs = fj.Array.vector_f64([1., 2., 3., 4., 5.])
+value, (dw, dx) = fj.jit(fj.value_and_grad(objective, argnums=(0, 1)))(2.0, xs)
+assert value.item() == 75.0 and dw.item() == 40.0
+assert dx.tolist() == [5., 4., 3., 2., 1.]
+assert fj.jit(fj.grad(fj.grad(objective)))(2.0, xs).item() == 20.0
+value, tangent = fj.jvp(objective, (2.0, xs), (1.0, fj.Array.vector_f64([1.] * 5)))
+assert value.item() == 75.0 and tangent.item() == 55.0
+
+reverse_loss = lambda x: fj.lax.associative_scan(lambda a, b: a+b, x, reverse=True).sum()
+assert fj.jit(fj.grad(reverse_loss))(xs).tolist() == [1., 2., 3., 4., 5.]
+products = lambda x: fj.lax.associative_scan(lambda a, b: a*b, x).sum()
+assert fj.jit(fj.grad(products))(fj.Array.vector_f64([0., 3., 4.])).tolist() == [16., 0., 0.]
+
+batch = fj.Array.vector_f64([1., 2., 3., 4., 5., 2., 3., 4., 5., 6.]).reshape(2, 5)
+offsets = fj.Array.vector_f64([1., 2.])
+assert fj.jit(fj.vmap(objective))(offsets, batch).tolist() == [45., 90.]
+assert fj.jit(fj.vmap(fj.grad(objective)))(offsets, batch).tolist() == [20., 40.]
+assert fj.jit(fj.grad(lambda w: fj.vmap(objective)(w, batch).sum()))(offsets).tolist() == [20., 40.]
+prefixes = lambda x: fj.lax.associative_scan(lambda a, b: a+b, x)
+expected = [[1., 3., 6., 10., 15.], [2., 5., 9., 14., 20.]]
+assert fj.jit(fj.vmap(prefixes))(batch).tolist() == expected
+assert fj.jit(fj.vmap(fj.vmap(prefixes)))(batch.reshape(1, 2, 5)).tolist() == [expected]
+reverse_prefixes = lambda x: fj.lax.associative_scan(lambda a, b: a+b, x, reverse=True)
+expected_reverse = [[15., 14., 12., 9., 5.], [20., 18., 15., 11., 6.]]
+assert fj.jit(fj.vmap(reverse_prefixes))(batch).tolist() == expected_reverse
+assert fj.jit(fj.vmap(fj.vmap(reverse_prefixes)))(batch.reshape(1, 2, 5)).tolist() == [expected_reverse]
+assert fj.jit(fj.vmap(fj.grad(lambda x: reverse_prefixes(x).sum())))(batch).tolist() == [[1., 2., 3., 4., 5.]] * 2
+empty = fj.Array.vector_f64([])
+assert fj.jit(fj.grad(lambda x: prefixes(x).sum()))(empty).shape == (0,)
+assert fj.jit(fj.vmap(reverse_prefixes))(empty.reshape(2, 0)).shape == (2, 0)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python associative scan transform composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_associative_scan_rejects_invalid_contracts_and_preserves_python_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+xs = fj.Array.vector_f64([1., 2., 3., 4., 5.])
+add = lambda a, b: a+b
+for invalid in (
+    lambda: fj.lax.associative_scan(3, xs),
+    lambda: fj.lax.associative_scan(add, 1.0),
+    lambda: fj.lax.associative_scan(add, {}),
+    lambda: fj.lax.associative_scan(add, xs, axis=1),
+    lambda: fj.lax.associative_scan(add, xs, axis=-2),
+    lambda: fj.lax.associative_scan(add, (xs, xs.reshape(1, 5))),
+    lambda: fj.lax.associative_scan(lambda a, b: (a,), xs),
+    lambda: fj.lax.associative_scan(lambda a, b: a.sum(), xs),
+    lambda: fj.lax.associative_scan(lambda a, b: a < b, xs),
+):
+    try:
+        invalid()
+    except (TypeError, ValueError):
+        pass
+    else:
+        raise AssertionError('invalid associative_scan contract was accepted')
+
+class CombinerFailure(Exception):
+    pass
+def fail(a, b):
+    raise CombinerFailure('combiner failed')
+
+@fj.jit
+def recover(x):
+    try:
+        fj.lax.associative_scan(fail, xs)
+    except CombinerFailure as error:
+        assert str(error) == 'combiner failed'
+    return fj.lax.associative_scan(lambda a, b: a+b+x, xs).sum()
+assert recover(2.0).item() == 55.0
+assert fj.jit(fj.grad(recover))(3.0).item() == 10.0
+for context, message in ((fj.no_execution(True), 'execution is disabled'),
+                         (fj.no_tracing(True), 'tracing is disabled')):
+    with context:
+        try:
+            fj.lax.associative_scan(add, xs)
+        except RuntimeError as error:
+            assert message in str(error)
+        else:
+            raise AssertionError('active execution scopes must be respected')
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python associative scan error handling failed: {error}");
+            });
         });
     }
 

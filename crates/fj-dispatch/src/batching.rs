@@ -9396,12 +9396,25 @@ impl SymbolicBatchBuilder {
                 self.emit_equation(&adjusted, inputs, true)
             }
             Primitive::Pad => {
+                let rank = input.logical_shape()?.rank();
+                // Scalar padding is an identity; even a mapped padding value
+                // cannot make a shared scalar operand depend on the lane.
+                if rank == 0 {
+                    if matches!(input.atom, Atom::Lit(_)) {
+                        return Ok(vec![self.emit_one(
+                            Primitive::Copy,
+                            std::slice::from_ref(input),
+                            BTreeMap::new(),
+                            false,
+                        )?]);
+                    }
+                    return Ok(vec![input.clone()]);
+                }
                 // A shared scalar pads each lane in one operation. A mapped
                 // padding value must remain scalar within its own kernel call.
                 if inputs.iter().skip(1).any(|value| value.mapped) {
                     return self.mapped_kernel(equation, inputs, outputs);
                 }
-                let rank = input.logical_shape()?.rank();
                 for key in ["padding_low", "padding_high", "padding_interior"] {
                     let values = match equation.params.get(key) {
                         Some(raw) if is_empty_list(raw) => vec![0; rank],
@@ -10491,6 +10504,218 @@ mod tests {
             vec![make_f64_tensor(
                 &[2, 4],
                 &[5.0, 9.0, 4.0, 6.0, 17.0, 21.0, 4.0, 6.0]
+            )]
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_rev_preserves_logical_axes_and_nested_mapping() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible};
+        let graph = make_jaxpr_fallible(
+            |args| Ok(vec![args[0].rev(&[0, 1])?, args[0].clone()]),
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape { dims: vec![2, 3] },
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = [make_f64_tensor(
+            &[2, 2, 3],
+            &(1..=12).map(f64::from).collect::<Vec<_>>(),
+        )];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(1)],
+            &[Some(2), Some(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![
+                make_f64_tensor(
+                    &[2, 3, 2],
+                    &[
+                        9.0, 12.0, 8.0, 11.0, 7.0, 10.0, 3.0, 6.0, 2.0, 5.0, 1.0, 4.0
+                    ],
+                ),
+                make_f64_tensor(
+                    &[2, 2, 3],
+                    &[
+                        1.0, 2.0, 3.0, 7.0, 8.0, 9.0, 4.0, 5.0, 6.0, 10.0, 11.0, 12.0
+                    ],
+                ),
+            ]
+        );
+        let other = make_f64_tensor(&[2, 2, 3], &(13..=24).map(f64::from).collect::<Vec<_>>());
+        let nested = [Value::Tensor(
+            TensorValue::stack_axis0(&[args[0].clone(), other]).unwrap(),
+        )];
+        assert_symbolic_index_lanes(&batched, &nested, &[Some(0)], 2);
+
+        let empty = [make_f64_tensor(&[2, 0, 3], &[])];
+        let empty_batch = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&empty),
+            &[Some(1)],
+            &[Some(2), Some(0)],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&empty_batch, &empty).unwrap(),
+            vec![
+                make_f64_tensor(&[2, 3, 0], &[]),
+                make_f64_tensor(&[0, 2, 3], &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbolic_batch_pad_and_strided_slice_gradients_preserve_lanes() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible};
+        let graph = make_jaxpr_fallible(
+            |args| Ok(vec![args[0].pad(&args[1], &[-1], &[2], &[1])?]),
+            vec![
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::vector(3),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = [
+            make_f64_tensor(&[3, 2], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
+            Value::scalar_f64(-9.0),
+        ];
+        let batched = batch_jaxpr_with_avals(
+            &graph,
+            &symbolic_batch_input_avals(&args),
+            &[Some(1), None],
+            &[Some(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&batched, &args).unwrap(),
+            vec![make_f64_tensor(
+                &[2, 6],
+                &[
+                    -9.0, 2.0, -9.0, 3.0, -9.0, -9.0, -9.0, 5.0, -9.0, 6.0, -9.0, -9.0
+                ],
+            )]
+        );
+
+        let scalar = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let scalar_pad = make_jaxpr_fallible(
+            |args| Ok(vec![args[0].pad(&args[1], &[], &[], &[])?]),
+            vec![scalar.clone(), scalar],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        for mapped in [false, true] {
+            let data = if mapped {
+                make_f64_tensor(&[2], &[2.0, 3.0])
+            } else {
+                Value::scalar_f64(2.0)
+            };
+            let args = [data.clone(), make_f64_tensor(&[2], &[10.0, 20.0])];
+            let axis = mapped.then_some(0);
+            let lowered = batch_jaxpr_with_avals(
+                &scalar_pad,
+                &symbolic_batch_input_avals(&args),
+                &[axis, Some(0)],
+                &[axis],
+                2,
+            )
+            .unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                vec![data]
+            );
+        }
+
+        let literal_pad = make_jaxpr_fallible(
+            |args| {
+                Ok(vec![
+                    fj_trace::TracerRef::literal(Literal::from_f64(7.0))?.pad(
+                        &args[0],
+                        &[],
+                        &[],
+                        &[],
+                    )?,
+                ])
+            },
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        for (axis_size, fill) in [
+            (2, make_f64_tensor(&[2], &[10.0, 20.0])),
+            (0, make_f64_tensor(&[0], &[])),
+        ] {
+            let args = [fill];
+            let lowered = batch_jaxpr_with_avals(
+                &literal_pad,
+                &symbolic_batch_input_avals(&args),
+                &[Some(0)],
+                &[None],
+                axis_size,
+            )
+            .unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                vec![Value::scalar_f64(7.0)]
+            );
+        }
+
+        let logical = [make_f64_tensor(&[5], &[1.0, 2.0, 3.0, 4.0, 5.0])];
+        let loss = make_jaxpr_fallible(
+            |args| {
+                Ok(vec![
+                    args[0]
+                        .slice(&[1], &[5], Some(&[2]))?
+                        .square()?
+                        .reduce_sum(None)?,
+                ])
+            },
+            logical.iter().map(ShapedArray::from_value).collect(),
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let gradient =
+            fj_ad::build_grad_jaxpr_with_avals(&loss, &[0], &symbolic_batch_input_avals(&logical))
+                .unwrap();
+        let args = [make_f64_tensor(
+            &[2, 5],
+            &(1..=10).map(f64::from).collect::<Vec<_>>(),
+        )];
+        let mapped_gradient = batch_jaxpr_with_avals(
+            &gradient,
+            &symbolic_batch_input_avals(&args),
+            &[Some(0)],
+            &[Some(0)],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&mapped_gradient, &args).unwrap(),
+            vec![make_f64_tensor(
+                &[2, 5],
+                &[0.0, 4.0, 0.0, 8.0, 0.0, 0.0, 14.0, 0.0, 18.0, 0.0]
             )]
         );
     }
@@ -12166,18 +12391,12 @@ mod tests {
     fn symbolic_batch_convolution_retains_grouping_and_dilated_geometry() {
         let cases = [
             (
-                make_f64_tensor(
-                    &[1, 4, 2],
-                    &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0],
-                ),
+                make_f64_tensor(&[1, 4, 2], &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0]),
                 make_f64_tensor(&[2, 1, 2], &[2.0, 3.0, -1.0, 4.0]),
                 BTreeMap::from([("feature_group_count".to_owned(), "2".to_owned())]),
             ),
             (
-                make_f64_tensor(
-                    &[2, 4, 1],
-                    &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0],
-                ),
+                make_f64_tensor(&[2, 4, 1], &[1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 3.0, 1.0]),
                 make_f64_tensor(&[2, 1, 2], &[2.0, 3.0, -1.0, 4.0]),
                 BTreeMap::from([("batch_group_count".to_owned(), "2".to_owned())]),
             ),
@@ -12390,7 +12609,10 @@ mod tests {
             let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
             assert_eq!(
                 fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
-                vec![make_f64_tensor(&[2, (expected.len() / 2) as u32], &expected)],
+                vec![make_f64_tensor(
+                    &[2, (expected.len() / 2) as u32],
+                    &expected
+                )],
                 "{op} {padding}, stride {stride}, base dilation {base}, window dilation {window}",
             );
             assert_symbolic_empty_outputs(

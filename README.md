@@ -214,6 +214,28 @@ side effects happen during tracing rather than once per iteration. Scans
 compose with `jit`, `grad`, and `vmap`; this Python API does not expose an
 `unroll` option.
 
+`fj.lax.associative_scan(fn, elems, reverse=False, axis=0)` computes inclusive
+prefixes with an associative binary callable. It accepts the same nested
+trees, with equal scan lengths across all array leaves, and supports negative
+and nonleading axes:
+
+```python
+prefix_sum = fj.jit(lambda a: fj.lax.associative_scan(lambda x, y: x + y, a))
+x = fj.Array.vector_f64([1.0, 2.0, 3.0, 4.0])
+assert prefix_sum(x).tolist() == [1.0, 3.0, 6.0, 10.0]
+suffixes = fj.lax.associative_scan(lambda x, y: x + y, x, reverse=True)
+assert suffixes.tolist() == [10.0, 9.0, 7.0, 4.0]
+```
+
+The callable combines batches of elements along the scan axis, acting
+independently at each position. It must preserve each leaf's shape and dtype
+as well as the tree structure. It is traced a logarithmic number of times;
+empty and singleton scans return their
+inputs without invoking it. Prefixes use a balanced reduction, so floating
+rounding may differ from a sequential scan. The operation composes with
+`jit`, `grad`, `jvp`, and nested `vmap`. With `reverse=True`, operand order
+follows the reversed sequence, which matters for noncommutative operations.
+
 Use `fj.random.PRNGKey(seed)` for random keys that travel through transforms.
 It returns a `uint32` array with shape `(2,)`. `split`, `fold_in`, `uniform`,
 `normal`, and `bernoulli` accept these keys inside `jit`, `vmap`, and `scan`:
