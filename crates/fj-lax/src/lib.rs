@@ -98,7 +98,7 @@ use arithmetic::{
     eval_cbrt, eval_clamp, eval_complex, eval_conj, eval_cos, eval_cosh, eval_digamma, eval_dot,
     eval_dot_general, eval_erf, eval_erf_inv, eval_erfc, eval_exp, eval_expm1,
     eval_float_complex_unary, eval_fma, eval_igamma, eval_igammac, eval_imag, eval_integer_pow,
-    eval_is_finite, eval_is_inf, eval_is_nan, eval_lgamma, eval_log, eval_log1p, eval_log2,
+    eval_is_finite, eval_is_inf, eval_is_nan, eval_lgamma, eval_log2, eval_log_with_params,
     eval_logistic, eval_neg, eval_nextafter, eval_polygamma, eval_real, eval_round, eval_rsqrt,
     eval_select, eval_select_n, eval_signbit, eval_sin, eval_sinh, eval_tan, eval_tanh,
     eval_unary_elementwise_parallel, eval_unary_int_or_float, eval_zeta,
@@ -390,7 +390,7 @@ fn eval_primitive_inner(
         Primitive::Neg => eval_neg(primitive, inputs),
         Primitive::Abs => eval_abs(primitive, inputs),
         Primitive::Exp => eval_exp(primitive, inputs),
-        Primitive::Log => eval_log(primitive, inputs),
+        Primitive::Log => eval_log_with_params(primitive, inputs, params),
         Primitive::Log2 => eval_log2(primitive, inputs),
         Primitive::Exp2 => eval_float_complex_unary(primitive, inputs, f64::exp2),
         // Sinc carries a sin + div per element (compute-bound), so thread it like
@@ -441,7 +441,7 @@ fn eval_primitive_inner(
         Primitive::Atanh => eval_atanh(primitive, inputs),
         // Additional math
         Primitive::Expm1 => eval_expm1(primitive, inputs),
-        Primitive::Log1p => eval_log1p(primitive, inputs),
+        Primitive::Log1p => eval_log_with_params(primitive, inputs, params),
         Primitive::Sign => eval_unary_int_or_float(
             primitive,
             inputs,
@@ -15465,6 +15465,66 @@ mod tests {
         .unwrap();
         let v = out.as_f64_scalar().unwrap();
         assert!((v - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn logarithms_with_scalar_libm_preserve_bits_across_vector_lengths() {
+        let scalar_params = BTreeMap::from([("scalar_libm".to_owned(), "true".to_owned())]);
+        let default_params = BTreeMap::from([("scalar_libm".to_owned(), "false".to_owned())]);
+        let invalid_params = BTreeMap::from([("scalar_libm".to_owned(), "invalid".to_owned())]);
+        for primitive in [Primitive::Log, Primitive::Log1p] {
+            let scalar: fn(f64) -> f64 = if primitive == Primitive::Log {
+                f64::ln
+            } else {
+                f64::ln_1p
+            };
+            for length in [0, 1, 7, 8, 17, 33] {
+                let values: Vec<_> = (0..length)
+                    .map(|index| f64::from(index + 1) / 37.0)
+                    .collect();
+                let input = Value::Tensor(
+                    TensorValue::new_f64_values(Shape::vector(length), values.clone()).unwrap(),
+                );
+                let output = eval_primitive(
+                    primitive,
+                    std::slice::from_ref(&input),
+                    &scalar_params,
+                )
+                .unwrap();
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, fj_core::DType::F64);
+                assert_eq!(tensor.shape, Shape::vector(length));
+                let bits: Vec<_> = tensor
+                    .elements
+                    .iter()
+                    .map(|value| value.as_f64().unwrap().to_bits())
+                    .collect();
+                let expected: Vec<_> = values
+                    .into_iter()
+                    .map(|value| scalar(value).to_bits())
+                    .collect();
+                assert_eq!(bits, expected, "{primitive:?}, length {length}");
+                assert_eq!(
+                    eval_primitive(primitive, std::slice::from_ref(&input), &default_params),
+                    eval_primitive(primitive, std::slice::from_ref(&input), &no_params()),
+                );
+            }
+            for value in [-0.0, 0.0, f64::MIN_POSITIVE, 0.125, f64::INFINITY] {
+                let output = eval_primitive(
+                    primitive,
+                    &[Value::scalar_f64(value)],
+                    &scalar_params,
+                )
+                .unwrap();
+                assert_eq!(
+                    output.as_f64_scalar().unwrap().to_bits(),
+                    scalar(value).to_bits()
+                );
+            }
+            assert!(eval_primitive(primitive, &[Value::scalar_i64(1)], &scalar_params).is_err());
+            assert!(eval_primitive(primitive, &[], &scalar_params).is_err());
+            assert!(eval_primitive(primitive, &[Value::scalar_f64(1.0)], &invalid_params).is_err());
+        }
     }
 
     #[test]

@@ -130,6 +130,57 @@ def test_functional_random_keys():
     print("✓ typed random keys preserve native streams through JIT, vmap, and scan")
 
 
+def test_extended_random_samplers():
+    """Keep stochastic programs reproducible across compiled and mapped execution."""
+    def draws(key):
+        return {"integer": fj.random.randint(key, (2, 3), -7, 11),
+                "wide_integer": fj.random.randint(key, (2, 3), -(2**63), 2**63 - 1),
+                "permutation": fj.random.permutation(key, 7),
+                "gumbel": fj.random.gumbel(key, (2, 3)),
+                "laplace": fj.random.laplace(key, (2, 3)),
+                "exponential": fj.random.exponential(key, (2, 3)),
+                "logistic": fj.random.logistic(key, (2, 3))}
+
+    compiled = fj.jit(draws)
+    seeds = (0, 1, 42)
+    for seed in seeds:
+        expected = draws(fj.random.key(seed))
+        result = compiled(fj.random.PRNGKey(seed))
+        for name in expected:
+            assert result[name].shape == expected[name].shape
+            assert result[name].dtype == expected[name].dtype
+            assert result[name].tobytes() == expected[name].tobytes(), name
+        assert sorted(result["permutation"].tolist()) == list(range(7))
+
+    keys = fj.asarray(np.array([fj.random.key(seed) for seed in seeds], dtype=np.uint32))
+    mapped = fj.jit(fj.vmap(draws))(keys)
+    for name, value in mapped.items():
+        expected = np.stack([np.asarray(draws(fj.random.key(seed))[name]) for seed in seeds])
+        np.testing.assert_array_equal(np.asarray(value), expected)
+    empty = fj.jit(fj.vmap(draws))(fj.asarray(np.empty((0, 2), dtype=np.uint32)))
+    assert empty["integer"].shape == (0, 2, 3)
+    assert empty["permutation"].shape == (0, 7)
+    assert empty["gumbel"].shape == (0, 2, 3)
+
+    def step(key, unused):
+        next_key, sample_key = fj.random.split(key)
+        return next_key, {"index": fj.random.randint(sample_key, (), 0, 8),
+                          "noise": fj.random.gumbel(sample_key, ())}
+
+    final_key, samples = fj.jit(lambda key: fj.lax.scan(step, key, None, length=4))(
+        fj.random.PRNGKey(42))
+    key = fj.random.key(42)
+    expected_indices, expected_noise = [], []
+    for _ in range(4):
+        key, sample_key = fj.random.split(key)
+        expected_indices.append(fj.random.randint(sample_key, (), 0, 8).item())
+        expected_noise.append(fj.random.gumbel(sample_key, ()).item())
+    np.testing.assert_array_equal(np.asarray(final_key), key)
+    np.testing.assert_array_equal(np.asarray(samples["index"]), expected_indices)
+    np.testing.assert_array_equal(np.asarray(samples["noise"]), expected_noise)
+    print("✓ integer, permutation, and inverse-CDF sampling preserve eager streams under JIT/vmap/scan")
+
+
 def test_callable_jacobians_and_hessian():
     """Differentiate structured model parameters without flattening the API."""
     parameters = {"w": fj.asarray([1.0, 2.0]), "b": fj.asarray(3.0)}
@@ -2218,6 +2269,7 @@ if __name__ == "__main__":
     test_numpy_dataset_roundtrip()
     test_statistical_reductions_and_normalization()
     test_functional_random_keys()
+    test_extended_random_samplers()
     test_callable_jacobians_and_hessian()
     test_batched_matrix_and_fft_transforms()
     test_complex_cholesky_derivatives()

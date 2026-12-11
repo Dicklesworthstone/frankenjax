@@ -7445,8 +7445,8 @@ fn simplify_linear_transpose_shapes(
 ) -> PyResult<Jaxpr> {
     use fj_core::{Atom, Primitive};
 
-    let avals = fj_trace::infer_jaxpr_var_avals(program, input_avals)
-        .map_err(trace_error_to_py_err)?;
+    let avals =
+        fj_trace::infer_jaxpr_var_avals(program, input_avals).map_err(trace_error_to_py_err)?;
     let mut equations = program.equations.to_vec();
     for equation in &mut equations {
         let fill = if equation.primitive == Primitive::Select {
@@ -7464,7 +7464,10 @@ fn simplify_linear_transpose_shapes(
         };
         let reshape_like = equation.primitive == Primitive::Reshape
             && equation.inputs.len() == 2
-            && equation.params.get("like").is_some_and(|value| value == "true");
+            && equation
+                .params
+                .get("like")
+                .is_some_and(|value| value == "true");
         if fill.is_none() && !reshape_like {
             continue;
         }
@@ -7514,7 +7517,11 @@ fn build_python_linear_transpose(
 ) -> PyResult<(Jaxpr, Vec<bool>)> {
     if explicit_inputs == 0 {
         let invars = (0..output_avals.len())
-            .map(|index| u32::try_from(index).map(fj_core::VarId).map_err(value_error))
+            .map(|index| {
+                u32::try_from(index)
+                    .map(fj_core::VarId)
+                    .map_err(value_error)
+            })
             .collect::<PyResult<Vec<_>>>()?;
         return Ok((
             Jaxpr::new(invars, Vec::new(), Vec::new(), Vec::new()),
@@ -7529,8 +7536,8 @@ fn build_python_linear_transpose(
         })
         .collect::<Vec<_>>();
     let argnums = (0..explicit_inputs).collect::<Vec<_>>();
-    let program = fj_api::build_vjp_jaxpr_with_avals(jaxpr, &argnums, &abstracts)
-        .map_err(runtime_error)?;
+    let program =
+        fj_api::build_vjp_jaxpr_with_avals(jaxpr, &argnums, &abstracts).map_err(runtime_error)?;
     let mut transpose_avals = input_avals.to_vec();
     transpose_avals.extend_from_slice(output_avals);
     let program = simplify_linear_transpose_shapes(&program, &transpose_avals)?;
@@ -7546,9 +7553,8 @@ fn build_python_linear_transpose(
     }
     let primal_count = input_avals.len();
     let retained_captures = used_inputs[explicit_inputs..primal_count].to_vec();
-    let retain = |index: usize| {
-        index >= primal_count || (index >= explicit_inputs && used_inputs[index])
-    };
+    let retain =
+        |index: usize| index >= primal_count || (index >= explicit_inputs && used_inputs[index]);
     program.invars = program
         .invars
         .iter()
@@ -7609,14 +7615,15 @@ fn py_linear_transpose(
         ));
     };
     let explicit_inputs = input_avals.len();
-    let (jaxpr, output, captures) =
-        trace_python_callable(py, target, &trees, input_avals.clone())?;
+    let (jaxpr, output, captures) = trace_python_callable(py, target, &trees, input_avals.clone())?;
     if callable_jacobian_has_effects(&jaxpr) {
-        return Err(value_error("linear_transpose requires an effect-free callable"));
+        return Err(value_error(
+            "linear_transpose requires an effect-free callable",
+        ));
     }
     input_avals.extend(captures.iter().map(|capture| capture.aval().clone()));
-    let var_avals = fj_trace::infer_jaxpr_var_avals(&jaxpr, &input_avals)
-        .map_err(trace_error_to_py_err)?;
+    let var_avals =
+        fj_trace::infer_jaxpr_var_avals(&jaxpr, &input_avals).map_err(trace_error_to_py_err)?;
     let output_avals = jaxpr
         .outvars
         .iter()
@@ -9831,19 +9838,25 @@ fn random_bernoulli(
 
 #[pyfunction]
 fn random_randint(
+    py: Python<'_>,
     key: &Bound<'_, PyAny>,
     shape: Vec<u32>,
     minval: i64,
     maxval: i64,
-) -> PyResult<PyValue> {
-    fj_api::random::randint(
-        PythonRandomKey::from_python(key)?.concrete("randint")?,
-        fj_core::Shape { dims: shape },
-        minval,
-        maxval,
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key
+                .random_randint(&shape, minval, maxval)
+                .map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output = fj_api::random::randint(key, Shape { dims: shape }, minval, maxval)
+                .map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
@@ -9856,53 +9869,82 @@ fn random_categorical(key: &Bound<'_, PyAny>, logits: Vec<f64>) -> PyResult<usiz
 }
 
 #[pyfunction]
-fn random_permutation(key: &Bound<'_, PyAny>, n: usize) -> PyResult<PyValue> {
-    fj_api::random::permutation(
-        PythonRandomKey::from_python(key)?.concrete("permutation")?,
-        n,
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_permutation(py: Python<'_>, key: &Bound<'_, PyAny>, n: usize) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key.random_permutation(n).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output = fj_api::random::permutation(key, n).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_gumbel(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::gumbel(
-        PythonRandomKey::from_python(key)?.concrete("gumbel")?,
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_gumbel(py: Python<'_>, key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key.random_gumbel(&shape).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output = fj_api::random::gumbel(key, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_laplace(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::laplace(
-        PythonRandomKey::from_python(key)?.concrete("laplace")?,
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_laplace(py: Python<'_>, key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key.random_laplace(&shape).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output =
+                fj_api::random::laplace(key, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_exponential(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::exponential(
-        PythonRandomKey::from_python(key)?.concrete("exponential")?,
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_exponential(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    shape: Vec<u32>,
+) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key
+                .random_exponential(&shape)
+                .map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output =
+                fj_api::random::exponential(key, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
-fn random_logistic(key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<PyValue> {
-    fj_api::random::logistic(
-        PythonRandomKey::from_python(key)?.concrete("logistic")?,
-        fj_core::Shape { dims: shape },
-    )
-    .map(PyValue::from_value)
-    .map_err(runtime_error)
+fn random_logistic(py: Python<'_>, key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyResult<Py<PyAny>> {
+    match PythonRandomKey::from_python(key)? {
+        PythonRandomKey::Tracer(key) => {
+            let output = key.random_logistic(&shape).map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let output =
+                fj_api::random::logistic(key, Shape { dims: shape }).map_err(runtime_error)?;
+            Ok(Py::new(py, PyValue::from_value(output))?.into_any())
+        }
+    }
 }
 
 #[pyfunction]
@@ -17936,6 +17978,12 @@ def draw(key):
         "uniform": fj.random.uniform(left, (3, 5), -2.5, 1.75),
         "normal": fj.random.normal(right, (17,)),
         "mask": fj.random.bernoulli(left, 0.3, (2, 7)),
+        "integers": fj.random.randint(right, (2, 3), -(1 << 63), (1 << 63) - 1),
+        "permutation": fj.random.permutation(left, 17),
+        "gumbel": fj.random.gumbel(right, (2, 3)),
+        "laplace": fj.random.laplace(right, (2, 3)),
+        "exponential": fj.random.exponential(right, (2, 3)),
+        "logistic": fj.random.logistic(right, (2, 3)),
     }
 
 compiled = fj.jit(draw)
@@ -17952,6 +18000,16 @@ for seed in (0, 1, 42, (1 << 32) + 3, (1 << 64) - 1):
     assert output["normal"].tobytes() == fj.random.normal(right, (17,)).tobytes()
     assert output["mask"].dtype == "Bool"
     assert output["mask"].tolist() == fj.random.bernoulli(left, 0.3, (2, 7)).tolist()
+    assert output["integers"].dtype == "I64"
+    assert output["integers"].tobytes() == fj.random.randint(right, (2, 3), -(1 << 63), (1 << 63) - 1).tobytes()
+    assert output["permutation"].dtype == "I64"
+    assert output["permutation"].tobytes() == fj.random.permutation(left, 17).tobytes()
+    for name in ("gumbel", "laplace", "exponential", "logistic"):
+        expected = getattr(fj.random, name)(right, (2, 3))
+        array_key = fj.random.PRNGKey(seed)
+        _, array_right = fj.random.split(array_key)
+        assert getattr(fj.random, name)(array_right, (2, 3)).tobytes() == expected.tobytes()
+        assert output[name].dtype == "F64" and output[name].tobytes() == expected.tobytes(), name
 assert traces == [1], "a runtime key must not be frozen into the first compiled draw"
 
 key = fj.random.PRNGKey(42)
@@ -17962,14 +18020,20 @@ for word in (0, 7, 4294967295):
     assert fold(key, data).tolist() == list(fj.random.fold_in(fj.random.key(42), word))
     assert captured_fold(data).tolist() == fold(key, data).tolist()
 
-for shape in ((), (0,), (3, 0, 2)):
+for shape in ((), (17,), (33,), (0,), (3, 0, 2)):
     samples = fj.jit(lambda key: (
         fj.random.uniform(key, shape), fj.random.normal(key, shape),
         fj.random.bernoulli(key, 0.0, shape),
+        fj.random.randint(key, shape, -7, 11),
+        fj.random.gumbel(key, shape), fj.random.laplace(key, shape),
+        fj.random.exponential(key, shape), fj.random.logistic(key, shape),
     ))(key)
     for actual, expected in zip(samples, (
         fj.random.uniform(key, shape), fj.random.normal(key, shape),
         fj.random.bernoulli(key, 0.0, shape),
+        fj.random.randint(key, shape, -7, 11),
+        fj.random.gumbel(key, shape), fj.random.laplace(key, shape),
+        fj.random.exponential(key, shape), fj.random.logistic(key, shape),
     )):
         assert actual.shape == expected.shape == shape
         assert actual.dtype == expected.dtype and actual.tobytes() == expected.tobytes()
@@ -17977,12 +18041,87 @@ for shape in ((), (0,), (3, 0, 2)):
 short = fj.make_jaxpr(lambda key: fj.random.normal(key, (2,)), [key])
 long = fj.make_jaxpr(lambda key: fj.random.normal(key, (4096,)), [key])
 assert short.num_equations == long.num_equations
+
+with fj.no_tracing(True):
+    assert compiled(key)["logistic"].tobytes() == draw(key)["logistic"].tobytes()
+with fj.no_execution(True):
+    try:
+        compiled(key)
+    except RuntimeError as error:
+        assert "execution is disabled" in str(error)
+    else:
+        raise AssertionError("compiled random sampling ignored no_execution")
 "#
                 ),
                 Some(&globals),
                 None,
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_random_integer_streams_cover_extreme_ranges_and_permutation_rounds() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+ranges = (
+    (0, 1), (-7, 11), (0, (1 << 32) - 1), (0, 1 << 32),
+    (-(1 << 63), (1 << 63) - 1), (-(1 << 63), -1),
+    (-1, (1 << 63) - 1), ((1 << 63) - 10, (1 << 63) - 1),
+    (-(1 << 63), -(1 << 63) + 9),
+)
+for lower, upper in ranges:
+    compiled = fj.jit(lambda key: fj.random.randint(key, (17,), lower, upper))
+    for seed in (0, 42, (1 << 64) - 1):
+        key = fj.random.PRNGKey(seed)
+        expected = fj.random.randint(fj.random.key(seed), (17,), lower, upper)
+        actual = compiled(key)
+        assert actual.dtype == "I64" and actual.tobytes() == expected.tobytes(), (lower, upper, seed)
+        assert fj.random.randint(key, (17,), lower, upper).tobytes() == expected.tobytes()
+        assert all(lower <= item < upper for item in actual.tolist())
+
+# 2048 requires two stable-sort rounds; zero and one use the identity path.
+for size in (0, 1, 17, 2048):
+    compiled = fj.jit(lambda key: fj.random.permutation(key, size))
+    for seed in (0, 42):
+        key = fj.random.PRNGKey(seed)
+        expected = fj.random.permutation(fj.random.key(seed), size)
+        actual = compiled(key)
+        assert actual.dtype == "I64" and actual.shape == (size,)
+        assert actual.tobytes() == expected.tobytes()
+        assert fj.random.permutation(key, size).tobytes() == expected.tobytes()
+        assert sorted(actual.tolist()) == list(range(size))
+
+key = fj.random.PRNGKey(42)
+for lower, upper in ((0, 0), (2, -1)):
+    try:
+        fj.random.randint(key, (2,), lower, upper)
+    except RuntimeError as error:
+        assert "minval < maxval" in str(error)
+    else:
+        raise AssertionError("eager randint range validation changed")
+    try:
+        fj.jit(lambda key: fj.random.randint(key, (2,), lower, upper))(key)
+    except (ValueError, RuntimeError) as error:
+        assert "minval < maxval" in str(error)
+    else:
+        raise AssertionError("compiled randint accepted an empty or reversed range")
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("compiled integer random sampling failed: {error}");
+            });
         });
     }
 
@@ -18046,6 +18185,112 @@ assert carry.tolist() == key.tolist() and draws.shape == (0,)
     }
 
     #[test]
+    fn python_random_distributions_compose_with_nested_batching_scan_and_scale_gradients() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+continuous = ("gumbel", "laplace", "exponential", "logistic")
+def draw(key):
+    return {
+        "small_integers": fj.random.randint(key, (3,), -7, 11),
+        "wide_integers": fj.random.randint(key, (3,), -(1 << 63), (1 << 63) - 1),
+        "permutation": fj.random.permutation(key, 5),
+        "gumbel": fj.random.gumbel(key, (3,)),
+        "laplace": fj.random.laplace(key, (3,)),
+        "exponential": fj.random.exponential(key, (3,)),
+        "logistic": fj.random.logistic(key, (3,)),
+    }
+
+keys = fj.Array.vector_i64([0, 0, 0, 1, 0, 42]).astype("uint32").reshape(3, 2)
+native = [draw(fj.random.key(seed)) for seed in (0, 1, 42)]
+# Three draws per key cross the eight-element SIMD boundary when batched.
+expected = {name: b"".join(sample[name].tobytes() for sample in native) for name in native[0]}
+for function, inputs in (
+    (fj.jit(fj.vmap(draw)), keys),
+    (fj.jit(fj.vmap(draw, in_axes=1)), keys.T),
+):
+    actual = function(inputs)
+    for name in expected:
+        assert actual[name].dtype == native[0][name].dtype
+        assert actual[name].shape == (3,) + native[0][name].shape
+        assert actual[name].tobytes() == expected[name], name
+nested = fj.jit(fj.vmap(fj.vmap(draw)))(keys.reshape(1, 3, 2))
+for name in expected:
+    assert nested[name].shape == (1, 3) + native[0][name].shape
+    assert nested[name].tobytes() == expected[name], name
+empty_keys = fj.Array.vector_i64([]).astype("uint32").reshape(0, 2)
+empty = fj.jit(fj.vmap(draw))(empty_keys)
+for name in expected:
+    assert empty[name].shape == (0,) + native[0][name].shape
+    assert empty[name].dtype == native[0][name].dtype
+
+step_traces = []
+def step(key, unused):
+    step_traces.append(1)
+    next_key, draw_key = fj.random.split(key)
+    return next_key, draw(draw_key)
+
+execute = fj.jit(lambda key: fj.lax.scan(step, key, None, length=3))
+for seed in (0, 42):
+    native_key = fj.random.key(seed)
+    expected = {name: [] for name in native[0]}
+    for _ in range(3):
+        native_key, draw_key = fj.random.split(native_key)
+        samples = draw(draw_key)
+        for name in expected:
+            expected[name].append(samples[name].tobytes())
+    final_key, samples = execute(fj.random.PRNGKey(seed))
+    assert final_key.dtype == "U32" and final_key.tolist() == list(native_key)
+    for name in expected:
+        assert samples[name].shape == (3,) + native[0][name].shape
+        assert samples[name].tobytes() == b"".join(expected[name]), name
+assert step_traces == [1], "scan must preserve a staged random stream as its key advances"
+
+key = fj.random.PRNGKey(42)
+for name in continuous:
+    sampler = getattr(fj.random, name)
+    def loss(scale, key):
+        return (scale * sampler(key, (2, 3))).square().sum()
+    energy = sampler(key, (2, 3)).square().sum().item()
+    gradient = fj.jit(fj.grad(loss, argnums=0))(1.5, key).item()
+    second = fj.jit(fj.grad(fj.grad(loss, argnums=0), argnums=0))(1.5, key).item()
+    assert abs(gradient - 3 * energy) < 1e-10 * max(1, energy), name
+    assert abs(second - 2 * energy) < 1e-10 * max(1, energy), name
+    value, tangent = fj.jit(lambda scale, key: fj.jvp(
+        lambda s: loss(s, key), (scale,), (1.0,)))(1.5, key)
+    assert abs(value.item() - 2.25 * energy) < 1e-10 * max(1, energy), name
+    assert abs(tangent.item() - 3 * energy) < 1e-10 * max(1, energy), name
+
+def trajectory_loss(scale, key):
+    _, samples = fj.lax.scan(step, key, None, length=3)
+    return sum((scale * samples[name]).square().sum() for name in continuous)
+_, trajectory = execute(key)
+energy = sum(trajectory[name].square().sum().item() for name in continuous)
+gradient = fj.jit(fj.grad(trajectory_loss, argnums=0))(1.5, key).item()
+assert abs(gradient - 3 * energy) < 1e-10 * max(1, energy)
+carry, empty = fj.jit(lambda key: fj.lax.scan(step, key, None, length=0))(key)
+assert carry.tolist() == key.tolist()
+for name in native[0]:
+    assert empty[name].shape == (0,) + native[0][name].shape
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("random distribution transform composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
     fn python_random_rejects_invalid_keys_and_unsupported_traced_distributions() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
@@ -18104,8 +18349,7 @@ for bad_key in ((-1, 0), (0, 1 << 32)):
 
 for unsupported in (
     lambda key: fj.random.gamma(key, 2.0, (2,)),
-    lambda key: fj.random.randint(key, (2,), 0, 10),
-    lambda key: fj.random.permutation(key, 4),
+    lambda key: fj.random.categorical(key, [0.0, 1.0]),
 ):
     try:
         fj.jit(unsupported)(key)
@@ -18206,7 +18450,11 @@ assert fj.jit(draw)(key).tobytes() == draw(key).tobytes()
                 .extract()
                 .unwrap();
             assert_eq!(n.shape_dims(), vec![2, 3]);
-            let perm = random_permutation(k3_obj.bind(py), 5).unwrap();
+            let perm: PyValue = random_permutation(py, k3_obj.bind(py), 5)
+                .unwrap()
+                .bind(py)
+                .extract()
+                .unwrap();
             let mut perm_sorted = perm.as_i64_list().unwrap();
             perm_sorted.sort_unstable();
             assert_eq!(perm_sorted, vec![0, 1, 2, 3, 4]);

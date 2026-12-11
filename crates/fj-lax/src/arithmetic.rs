@@ -6499,6 +6499,36 @@ fn complex_log_dense_simd(
     )?))
 }
 
+/// RNG transforms need the same libm result for every lane regardless of
+/// batching or tensor length. This equation-local option retains ordinary
+/// logarithms' SIMD paths while keeping seeded samples bit-reproducible.
+pub(crate) fn eval_log_with_params(
+    primitive: Primitive,
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    let scalar_libm = match params.get("scalar_libm").map(|value| value.trim()) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(value) => {
+            return Err(EvalError::Unsupported {
+                primitive,
+                detail: format!("scalar_libm must be true or false, got {value:?}"),
+            });
+        }
+    };
+    match (primitive, scalar_libm) {
+        (Primitive::Log, true) => eval_float_complex_unary(primitive, inputs, f64::ln),
+        (Primitive::Log1p, true) => eval_float_complex_unary(primitive, inputs, f64::ln_1p),
+        (Primitive::Log, false) => eval_log(primitive, inputs),
+        (Primitive::Log1p, false) => eval_log1p(primitive, inputs),
+        _ => Err(EvalError::Unsupported {
+            primitive,
+            detail: "scalar_libm is only supported for logarithms".to_owned(),
+        }),
+    }
+}
+
 pub(crate) fn eval_log(primitive: Primitive, inputs: &[Value]) -> Result<Value, EvalError> {
     // JAX log_p = standard_unop(_float | _complex): integer operands are rejected.
     if let Some(input) = inputs.first() {

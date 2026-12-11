@@ -6581,6 +6581,12 @@ impl TracerRef {
     /// Word `i` is `threefry2x32(key, [0, i])[0] ^ [1]`, matching the eager
     /// generator. The number of IR equations is independent of the draw size.
     pub fn random_bits(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        let counter = self.random_counter(shape)?;
+        let (first, second) = self.threefry_counter(&counter)?;
+        first.bitwise_xor(&second)?.reshape(shape)
+    }
+
+    fn random_counter(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
         let count = if shape.contains(&0) {
             0
         } else {
@@ -6594,9 +6600,7 @@ impl TracerRef {
                     })
             })?
         };
-        let counter = Self::iota_in(&self.ctx, count, DType::U32)?;
-        let (first, second) = self.threefry_counter(&counter)?;
-        first.bitwise_xor(&second)?.reshape(shape)
+        Self::iota_in(&self.ctx, count, DType::U32)
     }
 
     /// Draw uniform F64 values using the eager generator's 23-bit mantissa
@@ -6638,15 +6642,172 @@ impl TracerRef {
             .binary_op_with_literal(Primitive::Lt, fj_core::Literal::from_f64(p))
     }
 
-    /// Lower the native ThreeFry2x32 key schedule and twenty rounds to ordinary
-    /// wrapping uint32 arithmetic. No callback or host RNG state enters the IR.
-    fn threefry_counter(&self, counter: &TracerRef) -> Result<(TracerRef, TracerRef), TraceError> {
+    /// Draw I64 integers in `[minval, maxval)` using the eager split-key stream.
+    /// Narrow spans reduce two uint32 words; wider spans reduce two uint64
+    /// words made from the paired ThreeFry outputs. All arithmetic wraps at
+    /// the same word width as the native sampler.
+    pub fn random_randint(
+        &self,
+        shape: &[u32],
+        minval: i64,
+        maxval: i64,
+    ) -> Result<TracerRef, TraceError> {
+        use fj_core::Literal;
+        if minval >= maxval {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive: Primitive::Rem,
+                detail: format!("randint requires minval < maxval, got [{minval}, {maxval})"),
+            });
+        }
+        let counter = self.random_counter(shape)?;
+        let (higher_key, lower_key) = self.random_split()?;
+        let (higher_first, higher_second) = higher_key.threefry_counter(&counter)?;
+        let (lower_first, lower_second) = lower_key.threefry_counter(&counter)?;
+        let span = maxval.wrapping_sub(minval) as u64;
+        let offset = if span <= u64::from(u32::MAX) {
+            let span = span as u32;
+            let half = (1_u32 << 16) % span;
+            let multiplier = half.wrapping_mul(half) % span;
+            let higher = higher_first.bitwise_xor(&higher_second)?;
+            let lower = lower_first.bitwise_xor(&lower_second)?;
+            let higher = higher
+                .binary_op_with_literal(Primitive::Rem, Literal::U32(span))?
+                .binary_op_with_literal(Primitive::Mul, Literal::U32(multiplier))?;
+            let lower = lower.binary_op_with_literal(Primitive::Rem, Literal::U32(span))?;
+            higher
+                .add_op(&lower)?
+                .binary_op_with_literal(Primitive::Rem, Literal::U32(span))?
+                .convert_element_type(DType::I64)?
+        } else {
+            let word = |first: &TracerRef, second: &TracerRef| {
+                first
+                    .convert_element_type(DType::U64)?
+                    .binary_op_with_literal(Primitive::ShiftLeft, Literal::U64(32))?
+                    .bitwise_or(&second.convert_element_type(DType::U64)?)
+            };
+            let half = (1_u64 << 32) % span;
+            let multiplier = half.wrapping_mul(half) % span;
+            let higher = word(&higher_first, &higher_second)?
+                .binary_op_with_literal(Primitive::Rem, Literal::U64(span))?
+                .binary_op_with_literal(Primitive::Mul, Literal::U64(multiplier))?;
+            let lower = word(&lower_first, &lower_second)?
+                .binary_op_with_literal(Primitive::Rem, Literal::U64(span))?;
+            let offset = higher
+                .add_op(&lower)?
+                .binary_op_with_literal(Primitive::Rem, Literal::U64(span))?;
+            // U64 -> I64 conversion rejects values above i64::MAX. Rebuild
+            // the signed bit pattern from two representable uint32 halves
+            // so every offset survives, including full-width intervals.
+            let low = offset
+                .binary_op_with_literal(Primitive::BitwiseAnd, Literal::U64(u64::from(u32::MAX)))?
+                .convert_element_type(DType::I64)?;
+            offset
+                .binary_op_with_literal(Primitive::ShiftRightLogical, Literal::U64(32))?
+                .convert_element_type(DType::I64)?
+                .binary_op_with_literal(Primitive::ShiftLeft, Literal::I64(32))?
+                .bitwise_or(&low)?
+        };
+        offset
+            .binary_op_with_literal(Primitive::Add, Literal::I64(minval))?
+            .reshape(shape)
+    }
+
+    /// Draw a permutation of `0..n` using the native stable random-key sorts.
+    /// The static sort-round count grows logarithmically with `n`; sample
+    /// elements are never individually unrolled into the graph.
+    pub fn random_permutation(&self, n: usize) -> Result<TracerRef, TraceError> {
+        self.validate_random_key()?;
+        let length = u32::try_from(n).map_err(|_| TraceError::ShapeInferenceFailed {
+            primitive: Primitive::Iota,
+            detail: "traced random permutation length exceeds the uint32 counter space".to_owned(),
+        })?;
+        let mut values = Self::iota_in(&self.ctx, length, DType::I64)?;
+        if n <= 1 {
+            return Ok(values);
+        }
+        let rounds = (3.0 * (n as f64).ln() / f64::from(u32::MAX).ln()).ceil() as usize;
+        let mut key = self.clone();
+        for _ in 0..rounds {
+            let (next_key, draw_key) = key.random_split()?;
+            key = next_key;
+            let keys = draw_key.random_bits(&[length])?;
+            let mut sorted =
+                keys.primitive_with_params(Primitive::Sort, &[&values], BTreeMap::new())?;
+            values = sorted.pop().ok_or_else(|| TraceError::ShapeInferenceFailed {
+                primitive: Primitive::Sort,
+                detail: "key-value sort did not return a permutation".to_owned(),
+            })?;
+        }
+        Ok(values)
+    }
+
+    /// Draw standard Gumbel F64 values from the eager uniform domain.
+    pub fn random_gumbel(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        self.random_uniform(shape, f64::from(f32::MIN_POSITIVE), 1.0)?
+            .random_logarithm(Primitive::Log)?
+            .neg_op()?
+            .random_logarithm(Primitive::Log)?
+            .binary_op_from_literal(Primitive::Mul, fj_core::Literal::from_f64(1.0))?
+            .binary_op_from_literal(Primitive::Sub, fj_core::Literal::from_f64(0.0))
+    }
+
+    /// Draw standard Laplace F64 values, retaining the native sign and
+    /// arithmetic order even when the uniform sample is exactly zero.
+    pub fn random_laplace(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        let uniform = self.random_uniform(shape, f64::from(f32::EPSILON - 1.0), 1.0)?;
+        let sign = uniform
+            .binary_op_from_literal(Primitive::CopySign, fj_core::Literal::from_f64(1.0))?
+            .binary_op_from_literal(Primitive::Mul, fj_core::Literal::from_f64(1.0))?;
+        let logarithm = uniform.abs()?.neg_op()?.random_logarithm(Primitive::Log1p)?;
+        sign.mul_op(&logarithm)?
+            .binary_op_from_literal(Primitive::Add, fj_core::Literal::from_f64(0.0))
+    }
+
+    /// Draw standard exponential F64 values with the finite `-log1p(-u)`
+    /// transform, including the exact zero endpoint of the uniform stream.
+    pub fn random_exponential(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        self.random_uniform(shape, 0.0, 1.0)?
+            .neg_op()?
+            .random_logarithm(Primitive::Log1p)?
+            .neg_op()?
+            .binary_op_with_literal(Primitive::Div, fj_core::Literal::from_f64(1.0))
+    }
+
+    /// Draw standard logistic F64 values with the native two-term logit.
+    pub fn random_logistic(&self, shape: &[u32]) -> Result<TracerRef, TraceError> {
+        let uniform = self.random_uniform(shape, f64::from(f32::MIN_POSITIVE), 1.0)?;
+        let complement = uniform.neg_op()?.random_logarithm(Primitive::Log1p)?;
+        uniform
+            .random_logarithm(Primitive::Log)?
+            .sub_op(&complement)?
+            .binary_op_from_literal(Primitive::Mul, fj_core::Literal::from_f64(1.0))?
+            .binary_op_from_literal(Primitive::Add, fj_core::Literal::from_f64(0.0))
+    }
+
+    fn random_logarithm(&self, primitive: Primitive) -> Result<TracerRef, TraceError> {
+        // Native samplers use scalar libm. Ordinary Log/Log1p may use SIMD
+        // approximations, whose last bits can depend on the batch length.
+        self.single_output_with_params(
+            primitive,
+            &[],
+            BTreeMap::from([("scalar_libm".to_owned(), "true".to_owned())]),
+        )
+    }
+
+    fn validate_random_key(&self) -> Result<(), TraceError> {
         if self.aval.dtype != DType::U32 || self.aval.shape.dims != [2] {
             return Err(TraceError::ShapeInferenceFailed {
                 primitive: Primitive::BitwiseXor,
                 detail: "random key must have dtype uint32 and shape [2]".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    /// Lower the native ThreeFry2x32 key schedule and twenty rounds to ordinary
+    /// wrapping uint32 arithmetic. No callback or host RNG state enters the IR.
+    fn threefry_counter(&self, counter: &TracerRef) -> Result<(TracerRef, TracerRef), TraceError> {
+        self.validate_random_key()?;
         if counter.aval.dtype != DType::U32 {
             return Err(TraceError::ShapeInferenceFailed {
                 primitive: Primitive::BitwiseXor,
@@ -8369,6 +8530,312 @@ mod tests {
 
     const PACKET_ID: &str = "FJ-P2C-001";
     const SUITE_ID: &str = "fj-trace";
+
+    fn random_sampler_program(
+        sample: impl FnOnce(&TracerRef) -> Result<Vec<TracerRef>, TraceError>,
+    ) -> Jaxpr {
+        make_jaxpr_fallible(
+            |args| sample(&args[0]),
+            vec![ShapedArray {
+                dtype: DType::U32,
+                shape: Shape::vector(2),
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr()
+    }
+
+    fn random_sampler_key(seed: u64) -> Value {
+        Value::Tensor(
+            TensorValue::new_u32_values(
+                Shape::vector(2),
+                vec![(seed >> 32) as u32, seed as u32],
+            )
+            .unwrap(),
+        )
+    }
+
+    fn random_sample_floats(value: &Value) -> Vec<f64> {
+        match value {
+            Value::Scalar(value) => vec![value.as_f64().unwrap()],
+            Value::Tensor(value) => value
+                .elements
+                .iter()
+                .map(|value| value.as_f64().unwrap())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn traced_random_randint_matches_independent_word_width_vectors() {
+        let graph = random_sampler_program(|key| {
+            Ok(vec![
+                key.random_randint(&[8], 0, 10)?,
+                key.random_randint(&[8], -5, 13)?,
+                key.random_randint(&[8], 0, 1_i64 << 32)?,
+                key.random_randint(&[8], i64::MIN, i64::MAX)?,
+            ])
+        });
+        let actual = fj_interpreters::eval_jaxpr(&graph, &[random_sampler_key(42)]).unwrap();
+        // Independent scalar ThreeFry vectors, including the existing native
+        // full-width fixtures. The narrow and wide intervals use different
+        // word streams and cannot be implemented by scaling float samples.
+        let expected = [
+            vec![4, 4, 1, 9, 9, 9, 7, 7],
+            vec![-5, 1, 4, -4, 6, 10, 6, 4],
+            vec![
+                129_218_101,
+                1_168_365_246,
+                567_757_975,
+                289_976_367,
+                3_895_272_353,
+                714_897_346,
+                3_471_455_040,
+                68_019_029,
+            ],
+            vec![
+                4_466_307_427_195_926_069,
+                869_870_568_124_700_350,
+                -8_118_644_187_909_895_017,
+                -3_282_265_486_791_233_489,
+                8_391_861_063_664_870_305,
+                -7_402_815_350_181_693_502,
+                2_287_330_264_825_344_832,
+                -6_986_408_543_380_446_379,
+            ],
+        ];
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(
+                actual,
+                &Value::Tensor(
+                    TensorValue::new_i64_values(Shape::vector(8), expected).unwrap(),
+                ),
+            );
+        }
+        for shape in [vec![], vec![2, 3], vec![0], vec![2, 0, 3]] {
+            let graph = random_sampler_program(|key| {
+                Ok(vec![
+                    key.random_randint(&shape, 0, 17)?,
+                    key.random_randint(&shape, i64::MAX - 17, i64::MAX)?,
+                    key.random_randint(&shape, i64::MIN, i64::MIN + 1)?,
+                ])
+            });
+            let actual = fj_interpreters::eval_jaxpr(&graph, &[random_sampler_key(42)]).unwrap();
+            let integers = |value: &Value| match value {
+                Value::Scalar(value) => vec![value.as_i64().unwrap()],
+                Value::Tensor(value) => value
+                    .elements
+                    .iter()
+                    .map(|value| value.as_i64().unwrap())
+                    .collect(),
+            };
+            for value in &actual {
+                assert_eq!(
+                    ShapedArray::from_value(value),
+                    ShapedArray {
+                        dtype: DType::I64,
+                        shape: Shape {
+                            dims: shape.clone(),
+                        },
+                    },
+                );
+            }
+            assert_eq!(
+                integers(&actual[1]),
+                integers(&actual[0])
+                    .into_iter()
+                    .map(|value| i64::MAX - 17 + value)
+                    .collect::<Vec<_>>(),
+            );
+            assert!(integers(&actual[2]).into_iter().all(|value| value == i64::MIN));
+        }
+    }
+
+    #[test]
+    fn traced_random_inverse_cdf_matches_scalar_arithmetic_and_empty_shapes() {
+        for shape in [vec![], vec![2, 3], vec![17], vec![2, 17], vec![0], vec![3, 0, 2]] {
+            let graph = random_sampler_program(|key| {
+                Ok(vec![
+                    key.random_gumbel(&shape)?,
+                    key.random_laplace(&shape)?,
+                    key.random_exponential(&shape)?,
+                    key.random_logistic(&shape)?,
+                    key.random_uniform(&shape, f64::from(f32::MIN_POSITIVE), 1.0)?,
+                    key.random_uniform(&shape, f64::from(f32::EPSILON - 1.0), 1.0)?,
+                    key.random_uniform(&shape, 0.0, 1.0)?,
+                ])
+            });
+            let logarithms: Vec<_> = graph
+                .equations
+                .iter()
+                .filter(|equation| matches!(equation.primitive, Primitive::Log | Primitive::Log1p))
+                .collect();
+            assert_eq!(logarithms.len(), 6);
+            for equation in logarithms {
+                assert_eq!(
+                    equation.params.get("scalar_libm").map(String::as_str),
+                    Some("true"),
+                );
+            }
+            for seed in [0, 42, (1_u64 << 32) + 3, u64::MAX] {
+                let output =
+                    fj_interpreters::eval_jaxpr(&graph, &[random_sampler_key(seed)]).unwrap();
+                let positive = random_sample_floats(&output[4]);
+                let symmetric = random_sample_floats(&output[5]);
+                let unit = random_sample_floats(&output[6]);
+                let expected = [
+                    positive
+                        .iter()
+                        .map(|&u| 0.0 - 1.0 * (-u.ln()).ln())
+                        .collect::<Vec<_>>(),
+                    symmetric
+                        .iter()
+                        .map(|&u| 0.0 + 1.0 * u.signum() * (-u.abs()).ln_1p())
+                        .collect(),
+                    unit.iter().map(|&u| -(-u).ln_1p() / 1.0).collect(),
+                    positive
+                        .iter()
+                        .map(|&u| 0.0 + 1.0 * (u.ln() - (-u).ln_1p()))
+                        .collect(),
+                ];
+                for (index, expected) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        ShapedArray::from_value(&output[index]),
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape {
+                                dims: shape.clone(),
+                            },
+                        },
+                    );
+                    assert_eq!(
+                        random_sample_floats(&output[index])
+                            .into_iter()
+                            .map(f64::to_bits)
+                            .collect::<Vec<_>>(),
+                        expected.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                        "sampler {index}, seed {seed}, shape {shape:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traced_random_permutation_preserves_rounds_and_dynamic_key_dependence() {
+        for (length, rounds) in [(0, 0), (1, 0), (8, 1), (64, 1), (2048, 2)] {
+            let graph = random_sampler_program(|key| Ok(vec![key.random_permutation(length)?]));
+            assert_eq!(
+                graph
+                    .equations
+                    .iter()
+                    .filter(|eq| eq.primitive == Primitive::Sort)
+                    .count(),
+                rounds,
+            );
+            let mut first = None;
+            for seed in [42, 7] {
+                let output =
+                    fj_interpreters::eval_jaxpr(&graph, &[random_sampler_key(seed)]).unwrap();
+                let tensor = output[0].as_tensor().unwrap();
+                assert_eq!(tensor.dtype, DType::I64);
+                assert_eq!(tensor.shape, Shape::vector(length as u32));
+                let values: Vec<_> = tensor
+                    .elements
+                    .iter()
+                    .map(|value| value.as_i64().unwrap())
+                    .collect();
+                let mut sorted = values.clone();
+                sorted.sort();
+                assert_eq!(sorted, (0..length as i64).collect::<Vec<_>>());
+                if length == 8 && seed == 42 {
+                    assert_eq!(values, [7, 4, 2, 5, 3, 6, 0, 1]);
+                }
+                if length > 1 {
+                    if let Some(first) = &first {
+                        assert_ne!(&values, first, "the key must remain a runtime input");
+                    }
+                    first = Some(values);
+                }
+            }
+        }
+        let short = random_sampler_program(|key| Ok(vec![key.random_permutation(8)?]));
+        let long = random_sampler_program(|key| Ok(vec![key.random_permutation(128)?]));
+        assert_eq!(short.equations.len(), long.equations.len());
+    }
+
+    #[test]
+    fn traced_random_samplers_validate_shapes_keys_and_ranges_without_unrolling() {
+        type Sampler = fn(&TracerRef, &[u32]) -> Result<TracerRef, TraceError>;
+        for sampler in [
+            TracerRef::random_gumbel as Sampler,
+            TracerRef::random_laplace,
+            TracerRef::random_exponential,
+            TracerRef::random_logistic,
+        ] {
+            let short = random_sampler_program(|key| Ok(vec![sampler(key, &[2])?]));
+            let long = random_sampler_program(|key| Ok(vec![sampler(key, &[4096])?]));
+            assert_eq!(short.equations.len(), long.equations.len());
+            let error = make_jaxpr_fallible(
+                |args| Ok(vec![sampler(&args[0], &[u32::MAX, 2])?]),
+                vec![ShapedArray {
+                    dtype: DType::U32,
+                    shape: Shape::vector(2),
+                }],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("counter space"));
+        }
+        for (minval, maxval) in [(0, 10), (i64::MIN, i64::MAX)] {
+            let short =
+                random_sampler_program(|key| Ok(vec![key.random_randint(&[2], minval, maxval)?]));
+            let long = random_sampler_program(|key| {
+                Ok(vec![key.random_randint(&[4096], minval, maxval)?])
+            });
+            assert_eq!(short.equations.len(), long.equations.len());
+        }
+        for (minval, maxval) in [(0, 0), (10, -1), (i64::MAX, i64::MIN)] {
+            let error = make_jaxpr_fallible(
+                |args| Ok(vec![args[0].random_randint(&[0], minval, maxval)?]),
+                vec![ShapedArray {
+                    dtype: DType::U32,
+                    shape: Shape::vector(2),
+                }],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("minval < maxval"));
+        }
+        for (dtype, dims) in [
+            (DType::I64, vec![2]),
+            (DType::U32, vec![]),
+            (DType::U32, vec![1]),
+            (DType::U32, vec![1, 2]),
+        ] {
+            // Even an identity permutation must reject malformed key avals.
+            for length in [0, 1, 8] {
+                let error = make_jaxpr_fallible(
+                    |args| Ok(vec![args[0].random_permutation(length)?]),
+                    vec![ShapedArray {
+                        dtype,
+                        shape: Shape { dims: dims.clone() },
+                    }],
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("random key"));
+            }
+        }
+        if let Ok(oversized) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let error = make_jaxpr_fallible(
+                |args| Ok(vec![args[0].random_permutation(oversized)?]),
+                vec![ShapedArray {
+                    dtype: DType::U32,
+                    shape: Shape::vector(2),
+                }],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("counter space"));
+        }
+    }
 
     #[test]
     fn sort_inference_preserves_key_value_shapes_dtypes_and_result_arity() {

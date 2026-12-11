@@ -238,7 +238,8 @@ follows the reversed sequence, which matters for noncommutative operations.
 
 Use `fj.random.PRNGKey(seed)` for random keys that travel through transforms.
 It returns a `uint32` array with shape `(2,)`. `split`, `fold_in`, `uniform`,
-`normal`, and `bernoulli` accept these keys inside `jit`, `vmap`, and `scan`:
+`normal`, `bernoulli`, `randint`, `permutation`, `gumbel`, `laplace`,
+`exponential`, and `logistic` accept these keys inside `jit`, `vmap`, and `scan`:
 
 ```python
 def draw_step(key, unused):
@@ -261,12 +262,31 @@ assert abs(gradient.item() - 3.0 * samples.square().sum().item()) < 1e-11
 
 Keys are explicit values: repeating a key repeats its samples, and splitting
 provides the next key to carry forward. Changing key values reuses a compiled
-specialization. Samples match the eager ThreeFry streams; uniform and normal
-outputs remain F64, while Bernoulli outputs are boolean. Shapes and scalar
-distribution parameters are static. Dynamic `fold_in` data must be a scalar
-`uint32` array. The existing `random.key(seed)` integer tuple remains available
-for eager calls; use `PRNGKey` when passing keys as dynamic arguments. Other
-distributions accept typed keys eagerly and explicitly reject traced keys.
+specialization. Samples match the eager ThreeFry streams: continuous samplers
+return F64, Bernoulli returns boolean values, and integer samples and
+permutations return I64. Shapes, permutation lengths, and scalar distribution
+parameters are static. `randint` preserves the eager integer stream for both
+narrow and full-width I64 intervals; `permutation` uses the same stable random
+key sorting rounds as eager execution.
+
+```python
+@fj.jit
+def shuffle_and_draw(key):
+    next_key, shuffle_key = fj.random.split(key)
+    index_key, noise_key = fj.random.split(next_key)
+    return {"order": fj.random.permutation(shuffle_key, 8),
+            "indices": fj.random.randint(index_key, (4,), 0, 8),
+            "noise": fj.random.gumbel(noise_key, (4,))}
+
+draws = shuffle_and_draw(fj.random.PRNGKey(42))
+assert sorted(draws["order"].tolist()) == list(range(8))
+assert draws["indices"].shape == draws["noise"].shape == (4,)
+```
+
+Dynamic `fold_in` data must be a scalar `uint32` array. The existing
+`random.key(seed)` integer tuple remains available for eager calls; use
+`PRNGKey` when passing keys as dynamic arguments. `gamma` and `categorical`
+still accept typed keys eagerly and explicitly reject traced keys.
 
 `fj.lax.while_loop(cond, body, init)` repeats while `cond(carry)` is true.
 `fj.lax.fori_loop(lower, upper, body, init)` calls `body(i, carry)` over
