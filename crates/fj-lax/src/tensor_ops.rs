@@ -32172,8 +32172,7 @@ mod tests {
                 assert!(super::eval_top_k(&[input], &invalid).is_err());
             }
         }
-        let output =
-            super::eval_top_k(&[v_f64(&[3.0, 1.0, 2.0])], &params(&[("k", "0")])).unwrap();
+        let output = super::eval_top_k(&[v_f64(&[3.0, 1.0, 2.0])], &params(&[("k", "0")])).unwrap();
         assert_eq!(output[0].as_tensor().unwrap().shape.dims, vec![0]);
         assert_eq!(output[1].as_tensor().unwrap().dtype, DType::I64);
         assert!(super::eval_top_k(&[Value::scalar_f64(1.0)], &params(&[("k", "0")])).is_err());

@@ -1087,7 +1087,11 @@ fn integer_array_index(
     }
     let sliced_dims = sliced.aval().shape.dims;
     let other_axes = (0..sliced_dims.len())
-        .filter(|axis| !indexed_axes.iter().any(|(indexed, _, _, _)| indexed == axis))
+        .filter(|axis| {
+            !indexed_axes
+                .iter()
+                .any(|(indexed, _, _, _)| indexed == axis)
+        })
         .collect::<Vec<_>>();
     let other_dims = other_axes
         .iter()
@@ -1187,7 +1191,11 @@ fn integer_array_index(
             packed,
             linear.ok_or_else(|| runtime_error("integer indexing requires an index"))?,
         ],
-        [("slice_sizes".to_owned(), index_dimensions_param(&packed_dims))].into(),
+        [(
+            "slice_sizes".to_owned(),
+            index_dimensions_param(&packed_dims),
+        )]
+        .into(),
     )?;
     let advanced_rank = index_shape.len();
     let permutation = (advanced_rank..advanced_rank + insertion_axis)

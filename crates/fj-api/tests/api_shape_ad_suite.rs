@@ -212,6 +212,873 @@ struct SumPoolingDerivatives {
     second: Vec<f64>,
 }
 
+fn nonlinear_pooling_loss(case: &SumPoolingCase<'_>, dtype: DType, reducer: &str) -> Jaxpr {
+    nonlinear_pooling_program(case, dtype, reducer, true)
+}
+
+fn nonlinear_pooling_program(
+    case: &SumPoolingCase<'_>,
+    dtype: DType,
+    reducer: &str,
+    with_loss: bool,
+) -> Jaxpr {
+    fj_api::make_jaxpr_fallible(
+        |xs| {
+            let pooled = xs[0].reduce_window_dilated(
+                reducer,
+                case.window,
+                case.strides,
+                case.padding,
+                case.base_dilation,
+                case.window_dilation,
+            )?;
+            // The linear term exposes product cross derivatives at multiple
+            // zeros, which a squared product alone would conceal.
+            Ok(vec![if with_loss {
+                pooled.square()?.add_op(&pooled)?.reduce_sum(None)?
+            } else {
+                pooled
+            }])
+        },
+        vec![fj_api::ShapedArray {
+            dtype,
+            shape: Shape {
+                dims: case.shape.to_vec(),
+            },
+        }],
+    )
+    .unwrap()
+    .into_executable_jaxpr()
+}
+
+// Differentiate scalar polynomials over test-supplied memberships. This
+// oracle does not derive window indices from stride, padding, or dilation.
+fn nonlinear_pooling_derivatives(
+    values: &[f64],
+    direction: &[f64],
+    windows: &[&[usize]],
+    reducer: &str,
+) -> SumPoolingDerivatives {
+    let mut result = SumPoolingDerivatives {
+        value: 0.0,
+        gradient: vec![0.0; values.len()],
+        hvp: vec![0.0; values.len()],
+        second: vec![0.0; values.len()],
+    };
+    for window in windows {
+        if matches!(reducer, "prod" | "mul") {
+            let product: f64 = window.iter().map(|&index| values[index]).product();
+            result.value += product * product + product;
+            let first = window
+                .iter()
+                .map(|&index| {
+                    window
+                        .iter()
+                        .filter(|&&other| other != index)
+                        .map(|&other| values[other])
+                        .product::<f64>()
+                })
+                .collect::<Vec<_>>();
+            for (i, &index) in window.iter().enumerate() {
+                result.gradient[index] += (1.0 + 2.0 * product) * first[i];
+                for (j, &other) in window.iter().enumerate() {
+                    let mixed = if i == j {
+                        0.0
+                    } else {
+                        window
+                            .iter()
+                            .filter(|&&remaining| remaining != index && remaining != other)
+                            .map(|&remaining| values[remaining])
+                            .product::<f64>()
+                    };
+                    let entry = 2.0 * first[i] * first[j] + (1.0 + 2.0 * product) * mixed;
+                    result.hvp[index] += entry * direction[other];
+                    result.second[index] += entry;
+                }
+            }
+        } else if let Some((&first, remaining)) = window.split_first() {
+            let selected = remaining.iter().fold(first, |best, &candidate| {
+                let replace = if reducer == "max" {
+                    values[candidate] > values[best]
+                } else {
+                    values[candidate] < values[best]
+                };
+                if replace { candidate } else { best }
+            });
+            let value = values[selected];
+            result.value += value * value + value;
+            result.gradient[selected] += 2.0 * value + 1.0;
+            result.hvp[selected] += 2.0 * direction[selected];
+            result.second[selected] += 2.0;
+        }
+    }
+    result
+}
+
+#[test]
+fn nonlinear_pooling_has_exact_compiled_gradients_and_higher_derivatives() {
+    let cases = [
+        SumPoolingCase {
+            shape: &[5],
+            window: &[3],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1, 2], &[2, 3, 4]],
+        },
+        SumPoolingCase {
+            shape: &[4],
+            window: &[3],
+            strides: &[2],
+            padding: "SAME",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1, 2], &[2, 3]],
+        },
+        SumPoolingCase {
+            shape: &[4],
+            window: &[3],
+            strides: &[2],
+            padding: "SAME_LOWER",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[&[0, 1], &[1, 2, 3]],
+        },
+        SumPoolingCase {
+            shape: &[3],
+            window: &[2],
+            strides: &[2],
+            padding: "EXPLICIT:2,1",
+            base_dilation: &[2],
+            window_dilation: &[2],
+            windows: &[&[0], &[0, 1], &[1, 2]],
+        },
+        SumPoolingCase {
+            shape: &[3, 4],
+            window: &[2, 2],
+            strides: &[2, 1],
+            padding: "VALID",
+            base_dilation: &[1, 2],
+            window_dilation: &[2, 1],
+            windows: &[&[0, 8], &[1, 9], &[1, 9], &[2, 10], &[2, 10], &[3, 11]],
+        },
+        SumPoolingCase {
+            shape: &[2, 3],
+            window: &[2, 2],
+            strides: &[1, 2],
+            padding: "EXPLICIT:1,0,2,1",
+            base_dilation: &[2, 1],
+            window_dilation: &[1, 2],
+            windows: &[&[0], &[0, 2], &[0], &[0, 2], &[3], &[3, 5]],
+        },
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for reducer in ["max", "min", "prod", "mul"] {
+            for case in &cases {
+                let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
+                // Adjacent zeros expose a mixed product Hessian. Repeated
+                // nonzero values expose first-winner extrema ties.
+                let values = (0..size)
+                    .map(|index| [0.0, 0.0, 2.0, -1.0, 2.0][index % 5])
+                    .collect::<Vec<_>>();
+                let direction = (0..size)
+                    .map(|index| index as f64 * 0.25 - 0.5)
+                    .collect::<Vec<_>>();
+                let expected =
+                    nonlinear_pooling_derivatives(&values, &direction, case.windows, reducer);
+                let loss = nonlinear_pooling_loss(case, dtype, reducer);
+                let args = vec![tensor(dtype, case.shape, &values)];
+                assert_values(
+                    &jit(loss.clone()).call(args.clone()).unwrap()[0],
+                    &[expected.value],
+                );
+                let tangent = tensor(dtype, case.shape, &direction);
+                let jvp = fj_api::build_jvp_jaxpr_with_avals(&loss, &input_avals(&args)).unwrap();
+                let directional: f64 = expected
+                    .gradient
+                    .iter()
+                    .zip(&direction)
+                    .map(|(g, t)| g * t)
+                    .sum();
+                assert_values(
+                    &jit(jvp)
+                        .call(vec![args[0].clone(), tangent.clone()])
+                        .unwrap()[1],
+                    &[directional],
+                );
+                assert_values(
+                    &fj_api::jvp(&loss, &args, std::slice::from_ref(&tangent))
+                        .unwrap()
+                        .tangents[0],
+                    &[directional],
+                );
+                check_indexed_derivatives(
+                    loss,
+                    args,
+                    vec![tangent],
+                    &[expected.gradient],
+                    &[expected.hvp],
+                    &[expected.second],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nonlinear_pooling_derivatives_preserve_empty_and_scalar_shapes() {
+    let cases = [
+        SumPoolingCase {
+            shape: &[0],
+            window: &[3],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[2],
+            window_dilation: &[2],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[3],
+            window: &[5],
+            strides: &[2],
+            padding: "VALID",
+            base_dilation: &[1],
+            window_dilation: &[1],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[0, 3],
+            window: &[2, 2],
+            strides: &[1, 2],
+            padding: "SAME_LOWER",
+            base_dilation: &[2, 2],
+            window_dilation: &[2, 1],
+            windows: &[],
+        },
+        SumPoolingCase {
+            shape: &[],
+            window: &[],
+            strides: &[],
+            padding: "VALID",
+            base_dilation: &[],
+            window_dilation: &[],
+            windows: &[&[0]],
+        },
+        SumPoolingCase {
+            shape: &[1],
+            window: &[1],
+            strides: &[usize::MAX],
+            padding: "SAME",
+            base_dilation: &[usize::MAX],
+            window_dilation: &[usize::MAX],
+            windows: &[&[0]],
+        },
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for reducer in ["max", "min", "prod"] {
+            for case in &cases {
+                let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
+                let values = vec![2.0; size];
+                let direction = vec![-3.0; size];
+                let expected =
+                    nonlinear_pooling_derivatives(&values, &direction, case.windows, reducer);
+                check_indexed_derivatives(
+                    nonlinear_pooling_loss(case, dtype, reducer),
+                    vec![tensor(dtype, case.shape, &values)],
+                    vec![tensor(dtype, case.shape, &direction)],
+                    &[expected.gradient],
+                    &[expected.hvp],
+                    &[expected.second],
+                );
+            }
+        }
+        for case in [
+            SumPoolingCase {
+                shape: &[0],
+                window: &[3],
+                strides: &[1],
+                padding: "EXPLICIT:2,2",
+                base_dilation: &[2],
+                window_dilation: &[1],
+                windows: &[&[], &[]],
+            },
+            SumPoolingCase {
+                shape: &[2],
+                window: &[2],
+                strides: &[2],
+                padding: "EXPLICIT:5,4",
+                base_dilation: &[1],
+                window_dilation: &[1],
+                windows: &[&[], &[], &[0], &[1], &[]],
+            },
+        ] {
+            let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
+            let values = vec![2.0; size];
+            let direction = vec![-3.0; size];
+            let expected =
+                nonlinear_pooling_derivatives(&values, &direction, case.windows, "prod");
+            let loss = nonlinear_pooling_loss(&case, dtype, "prod");
+            let args = vec![tensor(dtype, case.shape, &values)];
+            assert_values(
+                &jit(loss.clone()).call(args.clone()).unwrap()[0],
+                &[expected.value],
+            );
+            check_indexed_derivatives(
+                loss,
+                args,
+                vec![tensor(dtype, case.shape, &direction)],
+                &[expected.gradient],
+                &[expected.hvp],
+                &[expected.second],
+            );
+        }
+    }
+}
+
+#[test]
+fn nonlinear_pooling_derivative_graph_depends_on_window_volume_not_image_size() {
+    for reducer in ["max", "min", "prod"] {
+        let mut counts = Vec::new();
+        for size in [16, 65_536] {
+            let case = SumPoolingCase {
+                shape: &[size],
+                window: &[3],
+                strides: &[2],
+                padding: "SAME",
+                base_dilation: &[2],
+                window_dilation: &[2],
+                windows: &[],
+            };
+            let loss = nonlinear_pooling_loss(&case, DType::F64, reducer);
+            let avals = [AbstractValue {
+                dtype: DType::F64,
+                shape: Shape::vector(size),
+            }];
+            let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            assert!(gradient.equations.len() < 100);
+            assert!(
+                !gradient
+                    .equations
+                    .iter()
+                    .any(|eq| matches!(eq.primitive, Primitive::Gather | Primitive::Iota))
+            );
+            counts.push((gradient.equations.len(), hvp.equations.len()));
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+}
+
+#[test]
+fn nonlinear_pooling_extrema_follow_jax_selector_boundaries() {
+    // JAX 0.9.2 windowed_reductions.py uses a paired ReduceWindow for JVP,
+    // initialized with (identity, 0), and explicit identity padding followed
+    // by SelectAndScatter for the CPU VJP. OpenXLA's HloEvaluator skips
+    // implicit padding/dilation holes for ReduceWindow and initializes
+    // SelectAndScatter from its first operand tap. These source-defined
+    // boundary rules deliberately differ; neither follows equality to the
+    // NaN-propagating primal result.
+    struct Case {
+        values: &'static [f64],
+        window: usize,
+        padding: &'static str,
+        base: usize,
+        tangent: &'static [f64],
+        cotangent: &'static [f64],
+        pullback: &'static [f64],
+    }
+    let cases = [
+        Case {
+            values: &[2.0, 2.0, 1.0],
+            window: 2,
+            padding: "VALID",
+            base: 1,
+            tangent: &[10.0, 20.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[2.0, 3.0, 0.0],
+        },
+        Case {
+            values: &[f64::NEG_INFINITY, f64::NEG_INFINITY],
+            window: 2,
+            padding: "VALID",
+            base: 1,
+            tangent: &[0.0],
+            cotangent: &[2.0],
+            pullback: &[2.0, 0.0],
+        },
+        Case {
+            values: &[f64::INFINITY, f64::INFINITY],
+            window: 2,
+            padding: "VALID",
+            base: 1,
+            tangent: &[10.0],
+            cotangent: &[2.0],
+            pullback: &[2.0, 0.0],
+        },
+        Case {
+            values: &[f64::NEG_INFINITY, f64::NEG_INFINITY],
+            window: 2,
+            padding: "SAME",
+            base: 1,
+            tangent: &[0.0, 0.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[2.0, 3.0],
+        },
+        Case {
+            values: &[f64::NEG_INFINITY, f64::NEG_INFINITY],
+            window: 2,
+            padding: "SAME_LOWER",
+            base: 1,
+            tangent: &[0.0, 0.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[3.0, 0.0],
+        },
+        Case {
+            values: &[f64::NEG_INFINITY, f64::NEG_INFINITY],
+            window: 2,
+            padding: "VALID",
+            base: 2,
+            tangent: &[0.0, 0.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[2.0, 0.0],
+        },
+        Case {
+            values: &[f64::NAN, 2.0, 3.0],
+            window: 2,
+            padding: "VALID",
+            base: 1,
+            tangent: &[20.0, 30.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[0.0, 2.0, 3.0],
+        },
+        Case {
+            values: &[3.0, f64::NAN, 2.0],
+            window: 3,
+            padding: "VALID",
+            base: 1,
+            tangent: &[30.0],
+            cotangent: &[2.0],
+            pullback: &[0.0, 0.0, 2.0],
+        },
+        Case {
+            values: &[3.0, 2.0, f64::NAN],
+            window: 3,
+            padding: "VALID",
+            base: 1,
+            tangent: &[30.0],
+            cotangent: &[2.0],
+            pullback: &[0.0, 0.0, 2.0],
+        },
+        Case {
+            values: &[f64::NAN, f64::NAN],
+            window: 2,
+            padding: "VALID",
+            base: 1,
+            tangent: &[20.0],
+            cotangent: &[2.0],
+            pullback: &[0.0, 2.0],
+        },
+        Case {
+            values: &[2.0, f64::NAN],
+            window: 2,
+            padding: "SAME",
+            base: 1,
+            tangent: &[20.0, 20.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[0.0, 2.0],
+        },
+        Case {
+            values: &[f64::NAN, 2.0],
+            window: 2,
+            padding: "VALID",
+            base: 2,
+            tangent: &[10.0, 20.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[0.0, 3.0],
+        },
+        Case {
+            values: &[f64::NEG_INFINITY],
+            window: 2,
+            padding: "EXPLICIT:3,2",
+            base: 1,
+            tangent: &[0.0; 5],
+            cotangent: &[2.0, 3.0, 5.0, 7.0, 11.0],
+            pullback: &[7.0],
+        },
+        Case {
+            values: &[],
+            window: 3,
+            padding: "EXPLICIT:2,2",
+            base: 2,
+            tangent: &[0.0, 0.0],
+            cotangent: &[2.0, 3.0],
+            pullback: &[],
+        },
+    ];
+    for dtype in [DType::F32, DType::F64] {
+        for reducer in ["max", "min"] {
+            for fixture in &cases {
+                let values = fixture
+                    .values
+                    .iter()
+                    .map(|&value| if reducer == "min" { -value } else { value })
+                    .collect::<Vec<_>>();
+                let shape = [values.len() as u32];
+                let window = [fixture.window];
+                let base = [fixture.base];
+                let case = SumPoolingCase {
+                    shape: &shape,
+                    window: &window,
+                    strides: &[1],
+                    padding: fixture.padding,
+                    base_dilation: &base,
+                    window_dilation: &[1],
+                    windows: &[],
+                };
+                let program = nonlinear_pooling_program(&case, dtype, reducer, false);
+                let input = tensor(dtype, &shape, &values);
+                let direction = tensor(
+                    dtype,
+                    &shape,
+                    &(0..values.len())
+                        .map(|index| (index + 1) as f64 * 10.0)
+                        .collect::<Vec<_>>(),
+                );
+                let avals = input_avals(std::slice::from_ref(&input));
+                let jvp = fj_api::build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let output = jit(jvp)
+                    .call(vec![input.clone(), direction.clone()])
+                    .unwrap();
+                assert_eq!(output[1].dtype(), dtype);
+                assert_values(&output[1], fixture.tangent);
+                if values.iter().any(|value| value.is_nan()) {
+                    assert!(numbers(&output[0]).iter().any(|value| value.is_nan()));
+                }
+                let direct = fj_api::jvp(
+                    &program,
+                    std::slice::from_ref(&input),
+                    &[direction],
+                )
+                .unwrap();
+                assert_values(&direct.tangents[0], fixture.tangent);
+
+                let cotangent = tensor(
+                    dtype,
+                    &[fixture.cotangent.len() as u32],
+                    fixture.cotangent,
+                );
+                let vjp = fj_api::build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                let output = jit(vjp)
+                    .call(vec![input.clone(), cotangent.clone()])
+                    .unwrap();
+                assert_eq!(output[0].dtype(), dtype);
+                assert_values(&output[0], fixture.pullback);
+                let direct = fj_api::vjp(program, vec![input]).unwrap();
+                assert_values(
+                    &direct.pullback.call(cotangent).unwrap()[0],
+                    fixture.pullback,
+                );
+            }
+        }
+    }
+}
+
+fn pooling_linear_loss(case: &SumPoolingCase<'_>, dtype: DType, reducer: &str) -> Jaxpr {
+    let mut program = nonlinear_pooling_program(case, dtype, reducer, false);
+    let mut output = program.outvars[0].0;
+    let mut next = program
+        .equations
+        .iter()
+        .flat_map(|eq| eq.outputs.iter())
+        .map(|var| var.0)
+        .max()
+        .unwrap()
+        + 1;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        program
+            .equations
+            .push(equation(Primitive::Real, &[output], next));
+        output = next;
+        next += 1;
+    }
+    program
+        .equations
+        .push(equation(Primitive::ReduceSum, &[output], next));
+    program.outvars = vec![VarId(next)];
+    program
+}
+
+#[test]
+fn nonlinear_pooling_preserves_half_precision_gradients_and_hvp() {
+    let case = SumPoolingCase {
+        shape: &[3],
+        window: &[2],
+        strides: &[2],
+        padding: "EXPLICIT:2,1",
+        base_dilation: &[2],
+        window_dilation: &[2],
+        windows: &[&[0], &[0, 1], &[1, 2]],
+    };
+    for dtype in [DType::BF16, DType::F16] {
+        for (reducer, values, gradient, hvp, derivative) in [
+            (
+                "max",
+                [2.0, -1.0, 3.0],
+                [2.0, 0.0, 1.0],
+                [0.0; 3],
+                3.0,
+            ),
+            (
+                "min",
+                [2.0, -1.0, 3.0],
+                [1.0, 2.0, 0.0],
+                [0.0; 3],
+                -1.5,
+            ),
+            (
+                "prod",
+                [2.0, 0.0, 3.0],
+                [1.0, 5.0, 0.0],
+                [-1.0, 2.5, -1.0],
+                -4.5,
+            ),
+        ] {
+            let loss = pooling_linear_loss(&case, dtype, reducer);
+            let input = fft_test_array(dtype, &[3], &values.map(|value| (value, 0.0)));
+            let direction = fft_test_array(dtype, &[3], &[(0.5, 0.0), (-1.0, 0.0), (2.0, 0.0)]);
+            let avals = input_avals(std::slice::from_ref(&input));
+            let gradient_ir = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let output = jit(gradient_ir).call(vec![input.clone()]).unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_values(&output[0], &gradient);
+            let direct = grad(loss.clone()).call(vec![input.clone()]).unwrap();
+            assert_eq!(direct[0].dtype(), dtype);
+            assert_values(&direct[0], &gradient);
+            let hvp_ir = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+            let output = jit(hvp_ir)
+                .call(vec![input.clone(), direction.clone()])
+                .unwrap();
+            assert_eq!(output[0].dtype(), dtype);
+            assert_values(&output[0], &hvp);
+            let jvp_ir = fj_api::build_jvp_jaxpr_with_avals(&loss, &avals).unwrap();
+            let output = jit(jvp_ir).call(vec![input, direction]).unwrap();
+            assert_eq!(output[1].dtype(), dtype);
+            assert_values(&output[1], &[derivative]);
+        }
+    }
+}
+
+#[test]
+fn nonlinear_pooling_complex_product_has_bilinear_jvp_vjp_and_hvp() {
+    let case = SumPoolingCase {
+        shape: &[3],
+        window: &[2],
+        strides: &[2],
+        padding: "EXPLICIT:2,1",
+        base_dilation: &[2],
+        window_dilation: &[2],
+        windows: &[&[0], &[0, 1], &[1, 2]],
+    };
+    for dtype in [DType::Complex64, DType::Complex128] {
+        let program = nonlinear_pooling_program(&case, dtype, "prod", false);
+        let input = fft_test_array(dtype, &[3], &[(1.0, 2.0), (0.0, 0.0), (3.0, -1.0)]);
+        let direction = fft_test_array(dtype, &[3], &[(0.5, -1.0), (2.0, 1.0), (-0.5, 0.5)]);
+        let cotangent = fft_test_array(dtype, &[3], &[(1.0, -0.5), (-2.0, 1.0), (0.5, -1.0)]);
+        let avals = input_avals(std::slice::from_ref(&input));
+        let jvp_ir = fj_api::build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+        let compiled = jit(jvp_ir)
+            .call(vec![input.clone(), direction.clone()])
+            .unwrap();
+        let direct = fj_api::jvp(
+            &program,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&direction),
+        )
+        .unwrap();
+        // y = [x0, x0*x1, x1*x2], differentiated by complex multiplication.
+        for tangent in [&compiled[1], &direct.tangents[0]] {
+            assert_eq!(tangent.dtype(), dtype);
+            assert_fft_components(tangent, &[(0.5, -1.0), (0.0, 5.0), (7.0, 1.0)], 1e-6);
+        }
+        let real_dtype = if dtype == DType::Complex64 {
+            DType::F32
+        } else {
+            DType::F64
+        };
+        let real_direction = tensor(real_dtype, &[3], &[0.5, 2.0, -0.5]);
+        let mixed = fj_api::jvp(
+            &program,
+            std::slice::from_ref(&input),
+            &[real_direction],
+        )
+        .unwrap();
+        assert_eq!(mixed.tangents[0].dtype(), dtype);
+        assert_fft_components(
+            &mixed.tangents[0],
+            &[(0.5, 0.0), (2.0, 4.0), (6.0, -2.0)],
+            1e-6,
+        );
+        let vjp_ir = fj_api::build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+        let compiled = jit(vjp_ir)
+            .call(vec![input.clone(), cotangent.clone()])
+            .unwrap();
+        let direct = fj_api::vjp(program, vec![input.clone()])
+            .unwrap()
+            .pullback
+            .call(cotangent)
+            .unwrap();
+        // JAX pairs complex cotangents bilinearly, without conjugating x.
+        for gradient in [&compiled[0], &direct[0]] {
+            assert_eq!(gradient.dtype(), dtype);
+            assert_fft_components(gradient, &[(1.0, -0.5), (-3.5, -6.5), (0.0, 0.0)], 1e-6);
+        }
+        let loss = pooling_linear_loss(&case, dtype, "prod");
+        let gradient_ir = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        let gradient = jit(gradient_ir).call(vec![input.clone()]).unwrap();
+        assert_eq!(gradient[0].dtype(), dtype);
+        assert_fft_components(&gradient[0], &[(1.0, 0.0), (4.0, 1.0), (0.0, 0.0)], 1e-6);
+        let hvp_ir = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        let hvp = jit(hvp_ir).call(vec![input, direction]).unwrap();
+        assert_eq!(hvp[0].dtype(), dtype);
+        assert_fft_components(&hvp[0], &[(2.0, 1.0), (0.0, -0.5), (2.0, 1.0)], 1e-6);
+    }
+}
+
+#[test]
+fn nonlinear_pooling_nested_vmap_commutes_with_gradient_and_hvp() {
+    let case = SumPoolingCase {
+        shape: &[3],
+        window: &[2],
+        strides: &[2],
+        padding: "EXPLICIT:2,1",
+        base_dilation: &[2],
+        window_dilation: &[2],
+        windows: &[&[0], &[0, 1], &[1, 2]],
+    };
+    for dtype in [DType::F32, DType::F64] {
+        for reducer in ["max", "min", "prod"] {
+            let loss = nonlinear_pooling_loss(&case, dtype, reducer);
+            let logical = [AbstractValue {
+                dtype,
+                shape: Shape::vector(3),
+            }];
+            let gradient = fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+            let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &logical).unwrap();
+            let inner_avals = [AbstractValue {
+                dtype,
+                shape: Shape { dims: vec![3, 2] },
+            }];
+            let inner_gradient = fj_api::batch_jaxpr_with_avals(
+                &gradient,
+                &inner_avals,
+                &[Some(1)],
+                &[Some(1)],
+                2,
+            )
+            .unwrap();
+            let inner_hvp = fj_api::batch_jaxpr_with_avals(
+                &hvp,
+                &[inner_avals[0].clone(), inner_avals[0].clone()],
+                &[Some(1); 2],
+                &[Some(1)],
+                2,
+            )
+            .unwrap();
+            let inner_loss =
+                fj_api::batch_jaxpr_with_avals(&loss, &inner_avals, &[Some(1)], &[Some(0)], 2)
+                    .unwrap();
+            for outer_size in [0_u32, 2] {
+                let shape = [outer_size, 3, 2];
+                let values = (0..outer_size as usize * 6)
+                    .map(|index| [0.0, 2.0, 0.0, -1.0, 3.0, 2.0][index % 6])
+                    .collect::<Vec<_>>();
+                let direction = (0..values.len())
+                    .map(|index| (index % 5) as f64 * 0.25 - 0.5)
+                    .collect::<Vec<_>>();
+                let mut expected_gradient = vec![0.0; values.len()];
+                let mut expected_hvp = vec![0.0; values.len()];
+                for outer in 0..outer_size as usize {
+                    for lane in 0..2 {
+                        let indices = [
+                            outer * 6 + lane,
+                            outer * 6 + 2 + lane,
+                            outer * 6 + 4 + lane,
+                        ];
+                        let expected = nonlinear_pooling_derivatives(
+                            &indices.map(|index| values[index]),
+                            &indices.map(|index| direction[index]),
+                            case.windows,
+                            reducer,
+                        );
+                        for (row, index) in indices.into_iter().enumerate() {
+                            expected_gradient[index] = expected.gradient[row];
+                            expected_hvp[index] = expected.hvp[row];
+                        }
+                    }
+                }
+                let input = tensor(dtype, &shape, &values);
+                let avals = input_avals(std::slice::from_ref(&input));
+                let mapped_gradient = fj_api::batch_jaxpr_with_avals(
+                    &inner_gradient,
+                    &avals,
+                    &[Some(0)],
+                    &[Some(0)],
+                    outer_size as usize,
+                )
+                .unwrap();
+                let output = jit(mapped_gradient).call(vec![input.clone()]).unwrap();
+                assert_eq!(output[0].dtype(), dtype);
+                assert_eq!(output[0].as_tensor().unwrap().shape.dims, shape);
+                assert_values(&output[0], &expected_gradient);
+                let mapped_hvp = fj_api::batch_jaxpr_with_avals(
+                    &inner_hvp,
+                    &[avals[0].clone(), avals[0].clone()],
+                    &[Some(0); 2],
+                    &[Some(0)],
+                    outer_size as usize,
+                )
+                .unwrap();
+                let output = jit(mapped_hvp)
+                    .call(vec![input.clone(), tensor(dtype, &shape, &direction)])
+                    .unwrap();
+                assert_eq!(output[0].dtype(), dtype);
+                assert_values(&output[0], &expected_hvp);
+
+                // Reverse the transform order and differentiate the sum of
+                // both mapped losses. This must produce the same lane values.
+                let mut mapped_loss = fj_api::batch_jaxpr_with_avals(
+                    &inner_loss,
+                    &avals,
+                    &[Some(0)],
+                    &[Some(0)],
+                    outer_size as usize,
+                )
+                .unwrap();
+                let next = mapped_loss
+                    .equations
+                    .iter()
+                    .flat_map(|eq| eq.outputs.iter())
+                    .map(|var| var.0)
+                    .max()
+                    .unwrap()
+                    + 1;
+                mapped_loss.equations.push(equation(
+                    Primitive::ReduceSum,
+                    &[mapped_loss.outvars[0].0],
+                    next,
+                ));
+                mapped_loss.outvars = vec![VarId(next)];
+                let after_batch =
+                    fj_api::build_grad_jaxpr_with_avals(&mapped_loss, &[0], &avals).unwrap();
+                let output = jit(after_batch).call(vec![input]).unwrap();
+                assert_eq!(output[0].dtype(), dtype);
+                assert_values(&output[0], &expected_gradient);
+            }
+        }
+    }
+}
+
 // Each test supplies the actual input indices in each window. Differentiate
 // that explicit quadratic polynomial, independently of pooling geometry and
 // the padding-based transpose implementation.

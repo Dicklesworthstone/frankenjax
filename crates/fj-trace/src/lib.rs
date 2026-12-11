@@ -2147,10 +2147,7 @@ impl SimpleTraceContext {
                 if num_keys == 0 || num_keys > inputs.len() {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
-                        detail: format!(
-                            "sort num_keys={num_keys} must be in 1..={}",
-                            inputs.len()
-                        ),
+                        detail: format!("sort num_keys={num_keys} must be in 1..={}", inputs.len()),
                     });
                 }
                 let rank = first.shape.rank();
@@ -8377,7 +8374,9 @@ mod tests {
     fn sort_inference_preserves_key_value_shapes_dtypes_and_result_arity() {
         let aval = |dtype, dims: &[u32]| ShapedArray {
             dtype,
-            shape: Shape { dims: dims.to_vec() },
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
         };
         for dims in [&[][..], &[2, 3][..], &[0, 3][..], &[2, 0][..]] {
             let inputs = vec![

@@ -7346,6 +7346,17 @@ fn vjp_reduce_window(
     };
 
     let rank = input_tensor.shape.rank();
+    if rank == 0 {
+        return Ok(vec![g.clone()]);
+    }
+    if matches!(input_tensor.dtype, DType::Complex64 | DType::Complex128)
+        && params
+            .get("reduce_op")
+            .is_some_and(|op| matches!(op.as_str(), "max" | "min"))
+    {
+        // JAX's extrema derivative selector uses ordered real comparisons.
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
 
     // window_dilation (atrous pooling) gradient is supported below (dilated tap
     // mapping in compute_flat_index). base_dilation (operand dilation) IS supported in
@@ -7448,19 +7459,8 @@ fn vjp_reduce_window(
         std::borrow::Cow::Owned(Vec::new())
     };
     let input_vals: &[f64] = &input_cow;
-    let input_pairs: Vec<(f64, f64)> = if want_prod && is_complex {
-        input_tensor
-            .elements
-            .iter()
-            .map(|l| match l {
-                Literal::Complex64Bits(re, im) => (
-                    f64::from(f32::from_bits(*re)),
-                    f64::from(f32::from_bits(*im)),
-                ),
-                Literal::Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-                _ => (0.0, 0.0),
-            })
-            .collect()
+    let input_pairs = if want_prod && is_complex {
+        extract_complex_elems(&inputs[0])?
     } else {
         Vec::new()
     };
@@ -7472,19 +7472,8 @@ fn vjp_reduce_window(
         vjp_extract_dense_f64(g_tensor)
     };
     let g_vals: &[f64] = &g_cow;
-    let g_pairs: Vec<(f64, f64)> = if is_complex {
-        g_tensor
-            .elements
-            .iter()
-            .map(|l| match l {
-                Literal::Complex64Bits(re, im) => (
-                    f64::from(f32::from_bits(*re)),
-                    f64::from(f32::from_bits(*im)),
-                ),
-                Literal::Complex128Bits(re, im) => (f64::from_bits(*re), f64::from_bits(*im)),
-                _ => (0.0, 0.0),
-            })
-            .collect()
+    let g_pairs = if is_complex {
+        extract_complex_elems(g)?
     } else {
         Vec::new()
     };
@@ -7526,20 +7515,28 @@ fn vjp_reduce_window(
             };
             if interior {
                 let base = corner_flat as usize;
+                // SelectAndScatter starts from the first operand tap, without
+                // the JVP's synthetic identity competitor. A real -inf/+inf
+                // therefore receives a VALID cotangent when every tap ties.
+                if let Some(&first_offset) = tap_offsets.first() {
+                    best_flat = Some(base + first_offset);
+                    best_val = input_vals[base + first_offset];
+                }
                 for &off in &tap_offsets {
                     let flat_idx = base + off;
                     let val = input_vals[flat_idx];
-                    let is_better = if want_max {
-                        val > best_val
+                    let keep = if want_max {
+                        best_val >= val
                     } else {
-                        val < best_val
+                        best_val <= val
                     };
-                    if is_better {
+                    if !keep {
                         best_val = val;
                         best_flat = Some(flat_idx);
                     }
                 }
             } else {
+                let mut initialized = false;
                 let mut win_idx = vec![0usize; rank];
                 for _ in 0..win_total {
                     let flat = compute_flat_index(
@@ -7551,18 +7548,27 @@ fn vjp_reduce_window(
                         &window_dilation,
                         rank,
                     )?;
-                    if let Some(flat_idx) = flat {
-                        let val = input_vals[flat_idx];
-                        let is_better = if want_max {
-                            val > best_val
+                    // JAX's CPU transpose pads explicitly before selection.
+                    // A chosen padding tap absorbs the cotangent. Ordered
+                    // ge/le comparisons choose the right pair on NaN.
+                    let val = flat.map_or(
+                        if want_max {
+                            f64::NEG_INFINITY
                         } else {
-                            val < best_val
-                        };
-                        if is_better {
-                            best_val = val;
-                            best_flat = Some(flat_idx);
-                        }
+                            f64::INFINITY
+                        },
+                        |index| input_vals[index],
+                    );
+                    let keep = if want_max {
+                        best_val >= val
+                    } else {
+                        best_val <= val
+                    };
+                    if !initialized || !keep {
+                        best_val = val;
+                        best_flat = flat;
                     }
+                    initialized = true;
                     increment_nd_index(&mut win_idx, &window_dims);
                 }
             }
@@ -7674,12 +7680,17 @@ fn jvp_reduce_window_prod(
         Value::Tensor(t) => t,
         Value::Scalar(_) => return Ok(tangents[0].clone()),
     };
+    if tan_tensor.shape != input_tensor.shape {
+        return Err(AdError::EvalFailed(
+            "reduce_window product JVP tangent shape must match the input".to_owned(),
+        ));
+    }
     let rank = input_tensor.shape.rank();
 
     let base_dilation = parse_reduce_window_base_dilation(params, rank);
     if base_dilation.iter().any(|&d| d > 1) {
         let primal_fill = reduce_window_grad_init_lit("prod", input_tensor.dtype);
-        let tan_fill = literal_from_f64_for_dtype(tan_tensor.dtype, 0.0);
+        let tan_fill = zero_literal_for_dtype(tan_tensor.dtype);
         let dilated_primal = dilate_with_fill(input_tensor, &base_dilation, primal_fill)?;
         let dilated_tangent = dilate_with_fill(tan_tensor, &base_dilation, tan_fill)?;
         let mut inner = params.clone();
@@ -7725,10 +7736,29 @@ fn jvp_reduce_window_prod(
         &strides,
     )?;
 
-    let input_cow = vjp_extract_dense_f64(input_tensor);
+    let is_complex = matches!(input_tensor.dtype, DType::Complex64 | DType::Complex128);
+    let input_cow = if is_complex {
+        std::borrow::Cow::Owned(Vec::new())
+    } else {
+        vjp_extract_dense_f64(input_tensor)
+    };
     let input_vals: &[f64] = &input_cow;
-    let tan_cow = vjp_extract_dense_f64(tan_tensor);
+    let tan_cow = if is_complex {
+        std::borrow::Cow::Owned(Vec::new())
+    } else {
+        vjp_extract_dense_f64(tan_tensor)
+    };
     let tan_vals: &[f64] = &tan_cow;
+    let (input_pairs, tangent_pairs) = if is_complex {
+        // The shared extractor preserves imaginary parts, accepts real
+        // tangents as (value, 0), and reports invalid element storage.
+        (
+            extract_complex_elems(&primals[0])?,
+            extract_complex_elems(&tangents[0])?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let win_total = ad_checked_usize_product("reduce_window window", &window_dims)?;
     let mut tap_buf: Vec<usize> = Vec::with_capacity(win_total);
@@ -7753,33 +7783,56 @@ fn jvp_reduce_window_prod(
             increment_nd_index(&mut win_idx, &window_dims);
         }
 
-        let mut dy = 0.0_f64;
-        for (m, &in_flat) in tap_buf.iter().enumerate() {
-            let mut prod_others = 1.0_f64;
-            for (j, &other_flat) in tap_buf.iter().enumerate() {
-                if j != m {
-                    prod_others *= input_vals[other_flat];
+        if is_complex {
+            let (mut dy_re, mut dy_im) = (0.0, 0.0);
+            for (m, &in_flat) in tap_buf.iter().enumerate() {
+                let (mut re, mut im) = tangent_pairs[in_flat];
+                for (j, &other_flat) in tap_buf.iter().enumerate() {
+                    if j != m {
+                        let (xr, xi) = input_pairs[other_flat];
+                        (re, im) = (re * xr - im * xi, re * xi + im * xr);
+                    }
                 }
+                dy_re += re;
+                dy_im += im;
             }
-            dy += tan_vals[in_flat] * prod_others;
+            out_elems.push(if input_tensor.dtype == DType::Complex64 {
+                Literal::from_complex64(dy_re as f32, dy_im as f32)
+            } else {
+                Literal::from_complex128(dy_re, dy_im)
+            });
+        } else {
+            let mut dy = 0.0_f64;
+            for (m, &in_flat) in tap_buf.iter().enumerate() {
+                let mut prod_others = 1.0_f64;
+                for (j, &other_flat) in tap_buf.iter().enumerate() {
+                    if j != m {
+                        prod_others *= input_vals[other_flat];
+                    }
+                }
+                dy += tan_vals[in_flat] * prod_others;
+            }
+            out_elems.push(literal_from_f64_for_dtype(tan_tensor.dtype, dy));
         }
-        out_elems.push(literal_from_f64_for_dtype(tan_tensor.dtype, dy));
         increment_nd_index(&mut out_idx, &out_dims);
     }
 
-    let out = TensorValue::new(tan_tensor.dtype, out_tensor.shape.clone(), out_elems)
+    let output_dtype = if is_complex {
+        input_tensor.dtype
+    } else {
+        tan_tensor.dtype
+    };
+    let out = TensorValue::new(output_dtype, out_tensor.shape.clone(), out_elems)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
     Ok(Value::Tensor(out))
 }
 
 /// ReduceWindow JVP for MAX/MIN pooling.
 ///
-/// Max/min pooling is a SELECTION, not a linear map: the output tangent at each
-/// window must be the operand tangent AT the primal's arg-extremum position —
-/// the SAME position `vjp_reduce_window` scatters the cotangent to — NOT the
-/// windowed extremum of the tangent (which is what `ep_p(ReduceWindow, [dx])`
-/// computes). This mirrors JAX's `_select_and_gather_add` jvp for reduce-window
-/// max/min. Sum reduction is linear (`d rw(x) = rw(dx)`) and stays on `ep_p`.
+/// JAX's select_and_gather_add starts from (identity, zero tangent), whereas
+/// its CPU SelectAndScatter transpose starts from the first padded operand
+/// tap. The JVP skips implicit padding and base-dilation holes. These rules
+/// intentionally differ on all-identity windows and some NaN boundaries.
 fn jvp_reduce_window_select(
     primals: &[Value],
     tangents: &[Value],
@@ -7794,33 +7847,12 @@ fn jvp_reduce_window_select(
         Value::Scalar(_) => return Ok(tangents[0].clone()),
     };
     let rank = input_tensor.shape.rank();
-
-    // window_dilation (atrous max/min pooling) is supported via the dilated tap
-    // mapping below. base_dilation (operand dilation) is supported in the forward, so
-    // its JVP dilates BOTH the primal (holes = reduction init, ±∞, so a hole is never
-    // the window extremum) and the tangent (holes = 0, since the inserted operand
-    // elements are constants with zero tangent), then runs the plain (db==1) select
-    // JVP. The output shape is the dilated-input output shape — i.e. exactly the
-    // base_dilation output — so no de-dilation of the result is needed (unlike the VJP,
-    // whose gradient lives on the dilated INPUT and is de-dilated).
-    let base_dilation = parse_reduce_window_base_dilation(params, rank);
-    if base_dilation.iter().any(|&d| d > 1) {
-        let reduce_op_str = params.get("reduce_op").map(|s| s.as_str()).unwrap_or("max");
-        let primal_fill = reduce_window_grad_init_lit(reduce_op_str, input_tensor.dtype);
-        let tan_fill = literal_from_f64_for_dtype(tan_tensor.dtype, 0.0);
-        let dilated_primal = dilate_with_fill(input_tensor, &base_dilation, primal_fill)?;
-        let dilated_tangent = dilate_with_fill(tan_tensor, &base_dilation, tan_fill)?;
-        let mut inner = params.clone();
-        inner.remove("base_dilation");
-        return jvp_reduce_window_select(
-            &[Value::Tensor(dilated_primal)],
-            &[Value::Tensor(dilated_tangent)],
-            &inner,
-        );
+    if rank == 0 {
+        return Ok(tangents[0].clone());
     }
-
-    // Window geometry: parsed identically to vjp_reduce_window / the fj-lax
-    // forward pass.
+    if matches!(input_tensor.dtype, DType::Complex64 | DType::Complex128) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
     let window_dims: Vec<usize> = params
         .get("window_dimensions")
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
@@ -7829,10 +7861,10 @@ fn jvp_reduce_window_select(
         .get("window_strides")
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![1; rank]);
+    let base_dilation = parse_reduce_window_base_dilation(params, rank);
     let window_dilation = parse_reduce_window_grad_dilation(params, rank);
     let reduce_op = params.get("reduce_op").map(|s| s.as_str()).unwrap_or("sum");
     let want_max = reduce_op == "max";
-
     let input_dims: Vec<usize> = input_tensor
         .shape
         .dims
@@ -7840,8 +7872,7 @@ fn jvp_reduce_window_select(
         .map(|d| *d as usize)
         .collect();
 
-    // Output geometry from the primal forward pass — matches fj-lax exactly
-    // (including any padding the manual loop would otherwise re-derive).
+    // Forward evaluation validates geometry before any coordinate indexing.
     let primal_out = eval_primitive(Primitive::ReduceWindow, &[primals[0].clone()], params)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
     let out_tensor = match &primal_out {
@@ -7850,29 +7881,39 @@ fn jvp_reduce_window_select(
     };
     let out_dims: Vec<usize> = out_tensor.shape.dims.iter().map(|d| *d as usize).collect();
     let total_output = ad_checked_usize_product("reduce_window output", &out_dims)?;
+    let dilated_input_dims = input_dims
+        .iter()
+        .zip(&base_dilation)
+        .map(|(&size, &factor)| {
+            if size == 0 {
+                return Ok(0);
+            }
+            (size - 1)
+                .checked_mul(factor)
+                .and_then(|span| span.checked_add(1))
+                .ok_or_else(|| {
+                    AdError::EvalFailed("reduce_window JVP dilated extent overflow".to_owned())
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let padding = params.get("padding").map(|s| s.as_str()).unwrap_or("valid");
     let pad_lows = reduce_window_grad_pad_lows(
         padding,
         &out_dims,
-        &input_dims,
+        &dilated_input_dims,
         &window_dims,
         &window_dilation,
         &strides,
     )?;
-
     let input_cow = vjp_extract_dense_f64(input_tensor);
     let input_vals: &[f64] = &input_cow;
-    let tan_elems: Vec<Literal> = tan_tensor.elements.iter().cloned().collect();
-    let zero = literal_from_f64_for_dtype(tan_tensor.dtype, 0.0);
-    let mut out_elems: Vec<Literal> = vec![zero; total_output];
-
+    let tan_elems = tan_tensor.elements.to_vec();
+    let zero = zero_literal_for_dtype(tan_tensor.dtype);
+    let mut out_elems = vec![zero; total_output];
     let win_total = ad_checked_usize_product("reduce_window window", &window_dims)?;
     let mut out_idx = vec![0usize; rank];
-    for out_elem in out_elems.iter_mut().take(total_output) {
-        // Find the same arg-extremum the VJP routes the cotangent to (strict
-        // comparison → ties keep the FIRST window position, matching the VJP so
-        // the JVP/VJP stay exact transposes).
-        let mut best_flat: Option<usize> = None;
+    for out_elem in &mut out_elems {
+        let mut best_flat = None;
         let mut best_val = if want_max {
             f64::NEG_INFINITY
         } else {
@@ -7880,34 +7921,56 @@ fn jvp_reduce_window_select(
         };
         let mut win_idx = vec![0usize; rank];
         for _ in 0..win_total {
-            if let Some(flat_idx) = compute_flat_index(
-                &out_idx,
-                &win_idx,
-                &strides,
-                &input_dims,
-                &pad_lows,
-                &window_dilation,
-                rank,
-            )? {
-                let val = input_vals[flat_idx];
-                let is_better = if want_max {
-                    val > best_val
-                } else {
-                    val < best_val
+            let mut valid = true;
+            let mut flat = 0usize;
+            for axis in 0..rank {
+                let overflow = || {
+                    AdError::EvalFailed("reduce_window JVP coordinate overflow".to_owned())
                 };
-                if is_better {
+                let coordinate = out_idx[axis]
+                    .checked_mul(strides[axis])
+                    .and_then(|start| {
+                        win_idx[axis]
+                            .checked_mul(window_dilation[axis])
+                            .and_then(|offset| start.checked_add(offset))
+                    })
+                    .ok_or_else(overflow)?;
+                let Some(position) = coordinate.checked_sub(pad_lows[axis]) else {
+                    valid = false;
+                    break;
+                };
+                if position >= dilated_input_dims[axis]
+                    || !position.is_multiple_of(base_dilation[axis])
+                {
+                    valid = false;
+                    break;
+                }
+                flat = flat
+                    .checked_mul(input_dims[axis])
+                    .and_then(|prefix| prefix.checked_add(position / base_dilation[axis]))
+                    .ok_or_else(overflow)?;
+            }
+            if valid {
+                let val = input_vals[flat];
+                // Ordered ties retain the earlier pair; NaN selects the
+                // right pair. Invalid taps were skipped, not filled.
+                let keep = if want_max {
+                    best_val >= val
+                } else {
+                    best_val <= val
+                };
+                if !keep {
                     best_val = val;
-                    best_flat = Some(flat_idx);
+                    best_flat = Some(flat);
                 }
             }
             increment_nd_index(&mut win_idx, &window_dims);
         }
-        if let Some(idx) = best_flat {
-            *out_elem = tan_elems[idx];
+        if let Some(index) = best_flat {
+            *out_elem = tan_elems[index];
         }
         increment_nd_index(&mut out_idx, &out_dims);
     }
-
     let out = TensorValue::new(tan_tensor.dtype, out_tensor.shape.clone(), out_elems)
         .map_err(|e| AdError::EvalFailed(e.to_string()))?;
     Ok(Value::Tensor(out))
@@ -9477,10 +9540,15 @@ fn dilate_with_fill(
 /// Reduction init literal (the value reduce_window dilation-holes carry), typed to
 /// `dtype`: −∞ for max, +∞ for min, 1 for prod/mul, 0 for sum.
 fn reduce_window_grad_init_lit(reduce_op: &str, dtype: DType) -> Literal {
+    if matches!(reduce_op, "prod" | "mul") {
+        return one_literal_for_dtype(dtype);
+    }
+    if !matches!(reduce_op, "max" | "min") {
+        return zero_literal_for_dtype(dtype);
+    }
     let v = match reduce_op {
         "max" => f64::NEG_INFINITY,
         "min" => f64::INFINITY,
-        "prod" | "mul" => 1.0,
         _ => 0.0,
     };
     match dtype {
@@ -14628,6 +14696,508 @@ fn emit_symbolic_reduce_window_sum_pullback(
     ))
 }
 
+/// A tap is a strided slice of the padded operand containing that tap from
+/// every output window. Nonlinear pooling derivatives grow with the window
+/// volume, not the number of input or output elements, and do not construct an
+/// output-by-window index matrix.
+struct SymbolicReduceWindowTaps {
+    input: AbstractValue,
+    output: AbstractValue,
+    window: Vec<usize>,
+    window_dilation: Vec<usize>,
+    strides: Vec<usize>,
+    field_extents: Vec<usize>,
+    padded_shape: Shape,
+    padding: BTreeMap<String, String>,
+    unpadding: BTreeMap<String, String>,
+    count: usize,
+}
+
+impl SymbolicReduceWindowTaps {
+    fn new(
+        equation: &Equation,
+        var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+    ) -> Result<Self, AdError> {
+        let avals = var_avals.ok_or_else(|| {
+            AdError::EvalFailed(
+                "symbolic nonlinear reduce_window derivatives require input shapes; use an AD builder with_avals"
+                    .to_owned(),
+            )
+        })?;
+        let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+        let output = symbolic_atom_aval(&Atom::Var(equation.outputs[0]), avals)?;
+        let rank = input.shape.rank();
+        let sizes = |key: &str, default: usize| -> Result<Vec<usize>, AdError> {
+            let Some(raw) = equation.params.get(key) else {
+                return Ok(vec![default; rank]);
+            };
+            if rank == 0 && raw.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let values = raw
+                .split(',')
+                .map(|token| {
+                    token
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&value| value > 0)
+                        .ok_or_else(|| {
+                            AdError::EvalFailed(format!(
+                                "invalid positive reduce_window {key} token: {token:?}"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.len() != rank {
+                return Err(AdError::EvalFailed(format!(
+                    "reduce_window {key} length {} does not match rank {rank}",
+                    values.len()
+                )));
+            }
+            Ok(values)
+        };
+        let window = sizes("window_dimensions", 2)?;
+        let original_strides = sizes("window_strides", 1)?;
+        let mut strides = original_strides.clone();
+        let mut base_dilation = sizes("base_dilation", 1)?;
+        let window_dilation = sizes("window_dilation", 1)?;
+        let count = ad_checked_usize_product("reduce_window window", &window)?;
+        if output.shape.rank() != rank {
+            return Err(AdError::EvalFailed(
+                "reduce_window derivative output rank mismatch".to_owned(),
+            ));
+        }
+        let out_dims = output
+            .shape
+            .dims
+            .iter()
+            .map(|&dim| dim as usize)
+            .collect::<Vec<_>>();
+        let mut input_extents = Vec::with_capacity(rank);
+        let mut window_extents = Vec::with_capacity(rank);
+        let mut field_extents = Vec::with_capacity(rank);
+        for axis in 0..rank {
+            let extent = |size: usize, dilation: usize| {
+                if size == 0 {
+                    return Ok(0);
+                }
+                (size - 1)
+                    .checked_mul(dilation)
+                    .and_then(|span| span.checked_add(1))
+                    .ok_or_else(|| {
+                        AdError::EvalFailed(format!(
+                            "reduce_window derivative dilated extent overflow on axis {axis}"
+                        ))
+                    })
+            };
+            input_extents.push(extent(input.shape.dims[axis] as usize, base_dilation[axis])?);
+            let window_extent = extent(window[axis], window_dilation[axis])?;
+            out_dims[axis]
+                .saturating_sub(1)
+                .checked_mul(strides[axis])
+                .and_then(|span| span.checked_add(window_extent))
+                .ok_or_else(|| {
+                    AdError::EvalFailed(format!(
+                        "reduce_window derivative covered extent overflow on axis {axis}"
+                    ))
+                })?;
+            window_extents.push(window_extent);
+            field_extents.push(extent(out_dims[axis], strides[axis])?);
+            // These parameters have no geometric effect on singleton axes.
+            if input.shape.dims[axis] == 1 {
+                base_dilation[axis] = 1;
+            }
+            if out_dims[axis] == 1 {
+                strides[axis] = 1;
+            }
+        }
+        let pad_lows = reduce_window_grad_pad_lows(
+            equation
+                .params
+                .get("padding")
+                .map(String::as_str)
+                .unwrap_or("VALID"),
+            &out_dims,
+            &input_extents,
+            &window,
+            &window_dilation,
+            &original_strides,
+        )?;
+        let mut result = Self {
+            padded_shape: input.shape.clone(),
+            input,
+            output,
+            window,
+            window_dilation,
+            strides,
+            field_extents,
+            padding: BTreeMap::new(),
+            unpadding: BTreeMap::new(),
+            count,
+        };
+        // Typed callers have already validated the forward geometry. Empty
+        // derivatives are zero without constructing a padded empty operand.
+        if result.is_empty() || rank == 0 {
+            return Ok(result);
+        }
+        let join = |values: &[usize]| {
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut highs = Vec::with_capacity(rank);
+        let mut limits = Vec::with_capacity(rank);
+        for axis in 0..rank {
+            let overflow = || {
+                AdError::EvalFailed(format!(
+                    "reduce_window derivative intermediate extent exceeds supported shape on axis {axis}"
+                ))
+            };
+            let limit = pad_lows[axis]
+                .checked_add(input_extents[axis])
+                .ok_or_else(overflow)?;
+            let covered = result.field_extents[axis]
+                .checked_add(window_extents[axis] - 1)
+                .ok_or_else(overflow)?;
+            // Retain trailing input positions unused by any output window.
+            let padded = limit.max(covered);
+            result.padded_shape.dims[axis] = u32::try_from(padded).map_err(|_| overflow())?;
+            u32::try_from(base_dilation[axis]).map_err(|_| overflow())?;
+            u32::try_from(result.strides[axis]).map_err(|_| overflow())?;
+            highs.push(padded - limit);
+            limits.push(limit);
+        }
+        ad_checked_usize_product(
+            "reduce_window derivative padded input",
+            &result
+                .padded_shape
+                .dims
+                .iter()
+                .map(|&dim| dim as usize)
+                .collect::<Vec<_>>(),
+        )?;
+        result.padding = BTreeMap::from([
+            ("padding_low".to_owned(), join(&pad_lows)),
+            ("padding_high".to_owned(), join(&highs)),
+            (
+                "padding_interior".to_owned(),
+                join(
+                    &base_dilation
+                        .iter()
+                        .map(|factor| factor - 1)
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+        ]);
+        result.unpadding = BTreeMap::from([
+            ("start_indices".to_owned(), join(&pad_lows)),
+            ("limit_indices".to_owned(), join(&limits)),
+            ("strides".to_owned(), join(&base_dilation)),
+        ]);
+        Ok(result)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input.shape.dims.contains(&0) || self.output.shape.dims.contains(&0)
+    }
+
+    fn slice_params(&self, mut tap: usize) -> BTreeMap<String, String> {
+        let rank = self.window.len();
+        let mut starts = vec![0; rank];
+        for axis in (0..rank).rev() {
+            starts[axis] = (tap % self.window[axis]) * self.window_dilation[axis];
+            tap /= self.window[axis];
+        }
+        let join = |values: &[usize]| {
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let limits = starts
+            .iter()
+            .zip(&self.field_extents)
+            .map(|(&start, &extent)| start + extent)
+            .collect::<Vec<_>>();
+        BTreeMap::from([
+            ("start_indices".to_owned(), join(&starts)),
+            ("limit_indices".to_owned(), join(&limits)),
+            ("strides".to_owned(), join(&self.strides)),
+        ])
+    }
+
+    fn field(&self, builder: &mut SymbolicJaxprBuilder, padded: VarId, tap: usize) -> VarId {
+        builder.emit_unary_params(Primitive::Slice, Atom::Var(padded), self.slice_params(tap))
+    }
+
+    fn validity(&self, builder: &mut SymbolicJaxprBuilder) -> VarId {
+        let valid = builder.emit_unary_params(
+            Primitive::BroadcastInDim,
+            Atom::Lit(Literal::Bool(true)),
+            BTreeMap::from([
+                (
+                    "shape".to_owned(),
+                    self.input
+                        .shape
+                        .dims
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                ("broadcast_dimensions".to_owned(), String::new()),
+            ]),
+        );
+        builder.emit_binary_params(
+            Primitive::Pad,
+            Atom::Var(valid),
+            Atom::Lit(Literal::Bool(false)),
+            self.padding.clone(),
+        )
+    }
+
+    fn transpose_field(
+        &self,
+        builder: &mut SymbolicJaxprBuilder,
+        cotangent: VarId,
+        tap: usize,
+    ) -> Result<VarId, AdError> {
+        let padding = slice_transpose_padding(
+            &self.padded_shape,
+            &self.output.shape,
+            &self.slice_params(tap),
+        )?;
+        Ok(builder.emit_binary_params(
+            Primitive::Pad,
+            Atom::Var(cotangent),
+            Atom::Lit(zero_literal_for_dtype(self.input.dtype)),
+            padding,
+        ))
+    }
+}
+
+/// Differentiate the product recurrence directly, without division or a
+/// zero-count branch. Mixed derivatives at multiple zeros remain polynomial.
+fn emit_symbolic_reduce_window_nonlinear_jvp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    tangent: Atom,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let taps = SymbolicReduceWindowTaps::new(equation, var_avals)?;
+    if taps.is_empty() {
+        return Ok(builder.emit_zeros_like(Atom::Var(equation.outputs[0])));
+    }
+    if taps.input.shape.rank() == 0 {
+        return Ok(builder.emit_unary(Primitive::Copy, tangent));
+    }
+    let reducer = equation
+        .params
+        .get("reduce_op")
+        .map(String::as_str)
+        .unwrap_or("sum");
+    let product = matches!(reducer, "prod" | "mul");
+    if !product && !matches!(reducer, "max" | "min") {
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
+    if !product && matches!(taps.input.dtype, DType::Complex64 | DType::Complex128) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
+    let identity = if product {
+        one_literal_for_dtype(taps.input.dtype)
+    } else {
+        reduce_window_grad_init_lit(reducer, taps.input.dtype)
+    };
+    let padded = builder.emit_binary_params(
+        Primitive::Pad,
+        equation.inputs[0].clone(),
+        Atom::Lit(identity),
+        taps.padding.clone(),
+    );
+    let tangent_padded = builder.emit_binary_params(
+        Primitive::Pad,
+        tangent,
+        Atom::Lit(zero_literal_for_dtype(taps.input.dtype)),
+        taps.padding.clone(),
+    );
+    let validity = (!product).then(|| taps.validity(builder));
+    let mut primal = Atom::Lit(identity);
+    let mut derivative = Atom::Lit(zero_literal_for_dtype(taps.input.dtype));
+    for tap in 0..taps.count {
+        let field = taps.field(builder, padded, tap);
+        let tangent_field = taps.field(builder, tangent_padded, tap);
+        if product {
+            let left = builder.emit_binary(Primitive::Mul, derivative, Atom::Var(field));
+            let right =
+                builder.emit_binary(Primitive::Mul, primal.clone(), Atom::Var(tangent_field));
+            derivative = Atom::Var(builder.emit_binary(
+                Primitive::Add,
+                Atom::Var(left),
+                Atom::Var(right),
+            ));
+            primal = Atom::Var(builder.emit_binary(Primitive::Mul, primal, Atom::Var(field)));
+        } else if let Some(validity) = validity {
+            // JAX's select_and_gather_add retains the left key/tangent pair
+            // on ge/le, including its synthetic (identity, zero) initial pair.
+            // ReduceWindow skips implicit padding and base-dilation holes.
+            // Mask those taps explicitly: an invalid identity must not replace
+            // a selected NaN and erase its tangent.
+            let comparison = builder.emit_binary(
+                if reducer == "max" {
+                    Primitive::Ge
+                } else {
+                    Primitive::Le
+                },
+                primal.clone(),
+                Atom::Var(field),
+            );
+            let valid = taps.field(builder, validity, tap);
+            let keep = builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(valid),
+                Atom::Var(comparison),
+                Atom::Lit(Literal::Bool(true)),
+            );
+            derivative = Atom::Var(builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(keep),
+                derivative,
+                Atom::Var(tangent_field),
+            ));
+            primal = Atom::Var(builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(keep),
+                primal,
+                Atom::Var(field),
+            ));
+        }
+    }
+    match derivative {
+        Atom::Var(derivative) => Ok(derivative),
+        Atom::Lit(_) => Err(AdError::EvalFailed(
+            "nonlinear reduce_window derivative has no window taps".to_owned(),
+        )),
+    }
+}
+
+fn emit_symbolic_reduce_window_nonlinear_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangent: VarId,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let taps = SymbolicReduceWindowTaps::new(equation, var_avals)?;
+    if taps.is_empty() {
+        return Ok(builder.emit_zeros_like(equation.inputs[0].clone()));
+    }
+    if taps.input.shape.rank() == 0 {
+        return Ok(cotangent);
+    }
+    let reducer = equation
+        .params
+        .get("reduce_op")
+        .map(String::as_str)
+        .unwrap_or("sum");
+    let product = matches!(reducer, "prod" | "mul");
+    if !product && !matches!(reducer, "max" | "min") {
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
+    if !product && matches!(taps.input.dtype, DType::Complex64 | DType::Complex128) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+    }
+    let identity = if product {
+        one_literal_for_dtype(taps.input.dtype)
+    } else {
+        reduce_window_grad_init_lit(reducer, taps.input.dtype)
+    };
+    let zero = Atom::Lit(zero_literal_for_dtype(taps.input.dtype));
+    let padded = builder.emit_binary_params(
+        Primitive::Pad,
+        equation.inputs[0].clone(),
+        Atom::Lit(identity),
+        taps.padding.clone(),
+    );
+    let mut primal = Atom::Lit(identity);
+    let mut residuals = Vec::new();
+    for tap in 0..taps.count {
+        let field = taps.field(builder, padded, tap);
+        if product {
+            residuals.push((field, primal.clone()));
+            primal = Atom::Var(builder.emit_binary(Primitive::Mul, primal, Atom::Var(field)));
+        } else {
+            if tap == 0 {
+                // JAX's CPU SelectAndScatter VJP explicitly pads with identity
+                // values and starts from the first padded operand tap, without
+                // the JVP's extra synthetic initial competitor.
+                residuals.push((field, Atom::Lit(Literal::Bool(false))));
+                primal = Atom::Var(field);
+                continue;
+            }
+            let keep = builder.emit_binary(
+                if reducer == "max" {
+                    Primitive::Ge
+                } else {
+                    Primitive::Le
+                },
+                primal.clone(),
+                Atom::Var(field),
+            );
+            residuals.push((field, Atom::Var(keep)));
+            primal = Atom::Var(builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(keep),
+                primal,
+                Atom::Var(field),
+            ));
+        }
+    }
+    let mut remaining = cotangent;
+    let mut total = None;
+    for (tap, (field, residual)) in residuals.into_iter().enumerate().rev() {
+        let field_cotangent = if product {
+            // Prefix times reverse suffix excludes this tap, even at zero.
+            let contribution =
+                builder.emit_binary(Primitive::Mul, Atom::Var(remaining), residual);
+            remaining =
+                builder.emit_binary(Primitive::Mul, Atom::Var(remaining), Atom::Var(field));
+            contribution
+        } else {
+            let contribution = builder.emit_ternary(
+                Primitive::Select,
+                residual.clone(),
+                zero.clone(),
+                Atom::Var(remaining),
+            );
+            remaining = builder.emit_ternary(
+                Primitive::Select,
+                residual,
+                Atom::Var(remaining),
+                zero.clone(),
+            );
+            contribution
+        };
+        let scattered = taps.transpose_field(builder, field_cotangent, tap)?;
+        total = Some(match total {
+            None => scattered,
+            Some(previous) => {
+                builder.emit_binary(Primitive::Add, Atom::Var(previous), Atom::Var(scattered))
+            }
+        });
+    }
+    let total = total.ok_or_else(|| {
+        AdError::EvalFailed("nonlinear reduce_window transpose has no window taps".to_owned())
+    })?;
+    Ok(builder.emit_unary_params(
+        Primitive::Slice,
+        Atom::Var(total),
+        taps.unpadding,
+    ))
+}
+
 /// Transpose a convolution into two compact convolutions. For one spatial axis,
 /// y[o] = sum_k x[o*s + k*r - p] w[k], with x dilated by l. Its input
 /// pullback convolves the s-dilated cotangent with the reversed kernel and
@@ -16939,10 +17509,11 @@ fn emit_symbolic_jvp_equation(
         }
         Primitive::ReduceWindow => {
             let reduce_op = params.get("reduce_op").map(|s| s.as_str()).unwrap_or("sum");
-            if reduce_op != "sum" && reduce_op != "add" {
-                return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
+            if matches!(reduce_op, "sum" | "add") {
+                builder.emit_unary_params(Primitive::ReduceWindow, t(0), params.clone())
+            } else {
+                emit_symbolic_reduce_window_nonlinear_jvp(builder, eqn, t(0), var_avals)?
             }
-            builder.emit_unary_params(Primitive::ReduceWindow, t(0), params.clone())
         }
         Primitive::AssociativeScan => {
             let op = params
@@ -18307,14 +18878,14 @@ fn emit_symbolic_vjp_equation(
         }
         Primitive::ReduceWindow => {
             let reduce_op = params.get("reduce_op").map(String::as_str).unwrap_or("sum");
-            if !matches!(reduce_op, "sum" | "add") {
-                return Err(AdError::UnsupportedPrimitive(Primitive::ReduceWindow));
-            }
             if !need_input[0] {
                 return Ok(vec![None]);
             }
-            let gradient =
-                emit_symbolic_reduce_window_sum_pullback(builder, eqn, g_var, var_avals)?;
+            let gradient = if matches!(reduce_op, "sum" | "add") {
+                emit_symbolic_reduce_window_sum_pullback(builder, eqn, g_var, var_avals)?
+            } else {
+                emit_symbolic_reduce_window_nonlinear_pullback(builder, eqn, g_var, var_avals)?
+            };
             Ok(vec![Some(gradient)])
         }
         Primitive::ReduceMax | Primitive::ReduceMin => Ok(vec![need_input[0].then(|| {
