@@ -8865,6 +8865,17 @@ pub(crate) fn eval_top_k(
             let mut output_dims = tensor.shape.dims.clone();
             output_dims[rank - 1] = k as u32;
 
+            // Empty selected axes have stride zero; empty leading axes have
+            // no slices. Neither case should enter radix/comparison selection.
+            if k == 0 || tensor.elements.is_empty() {
+                let shape = Shape { dims: output_dims };
+                let values = TensorValue::new(tensor.dtype, shape.clone(), Vec::new())
+                    .map_err(EvalError::InvalidTensor)?;
+                let indices = TensorValue::new_i64_values(shape, Vec::new())
+                    .map_err(EvalError::InvalidTensor)?;
+                return Ok(vec![Value::Tensor(values), Value::Tensor(indices)]);
+            }
+
             let stride = axis_size;
             // An empty trailing axis admits only k=0 (validated above), so
             // both outputs are empty regardless of the leading dimensions.
@@ -32125,6 +32136,48 @@ mod tests {
     }
 
     // ── TopK ──
+
+    #[test]
+    fn top_k_empty_outputs_preserve_shape_and_dtype_without_selection() {
+        for dtype in [
+            DType::F16,
+            DType::BF16,
+            DType::F32,
+            DType::F64,
+            DType::I32,
+            DType::I64,
+            DType::U32,
+            DType::U64,
+            DType::Bool,
+        ] {
+            for dims in [vec![0], vec![3, 0], vec![2, 0, 4], vec![0, 256]] {
+                let last = *dims.last().unwrap();
+                let input = Value::Tensor(
+                    TensorValue::new(dtype, Shape { dims: dims.clone() }, Vec::new()).unwrap(),
+                );
+                for k in [0, last.min(2)] {
+                    let p = BTreeMap::from([("k".to_owned(), k.to_string())]);
+                    let outputs = super::eval_top_k(std::slice::from_ref(&input), &p).unwrap();
+                    let mut expected_dims = dims.clone();
+                    *expected_dims.last_mut().unwrap() = k;
+                    assert_eq!(outputs.len(), 2);
+                    for (output, expected_dtype) in outputs.iter().zip([dtype, DType::I64]) {
+                        let output = output.as_tensor().unwrap();
+                        assert_eq!(output.dtype, expected_dtype);
+                        assert_eq!(output.shape.dims, expected_dims);
+                        assert!(output.elements.is_empty());
+                    }
+                }
+                let invalid = BTreeMap::from([("k".to_owned(), (last + 1).to_string())]);
+                assert!(super::eval_top_k(&[input], &invalid).is_err());
+            }
+        }
+        let output =
+            super::eval_top_k(&[v_f64(&[3.0, 1.0, 2.0])], &params(&[("k", "0")])).unwrap();
+        assert_eq!(output[0].as_tensor().unwrap().shape.dims, vec![0]);
+        assert_eq!(output[1].as_tensor().unwrap().dtype, DType::I64);
+        assert!(super::eval_top_k(&[Value::scalar_f64(1.0)], &params(&[("k", "0")])).is_err());
+    }
 
     #[test]
     fn top_k_basic() {

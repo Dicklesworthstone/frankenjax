@@ -9261,44 +9261,52 @@ impl SymbolicBatchBuilder {
                 )?;
                 self.emit_equation(&adjusted, inputs, true)
             }
-            Primitive::Cumsum
-            | Primitive::Cumprod
-            | Primitive::Cummax
-            | Primitive::Cummin
-            | Primitive::Sort
-            | Primitive::Argsort
-            | Primitive::Argmin
-            | Primitive::Argmax => {
-                let shape = input.logical_shape()?;
-                let rank = shape.rank();
-                let indices = matches!(
-                    equation.primitive,
-                    Primitive::Argsort | Primitive::Argmin | Primitive::Argmax
-                );
+            Primitive::Cumsum | Primitive::Cumprod | Primitive::Cummax | Primitive::Cummin => {
+                let rank = input.logical_shape()?.rank();
                 if rank == 0 {
-                    // Scalar scans/sort are identities; scalar ordering
-                    // indices are zero. Never scan or sort the mapped axis.
-                    return if indices {
-                        Ok(vec![self.broadcast(
-                            &SymbolicBatchValue::literal(Literal::I64(0)),
-                            &[self.axis_size],
-                            &[],
-                            true,
-                        )?])
-                    } else {
-                        Ok(vec![input.clone()])
-                    };
+                    return Ok(vec![input.clone()]);
                 }
-                let cumulative = matches!(
-                    equation.primitive,
-                    Primitive::Cumsum | Primitive::Cumprod | Primitive::Cummax | Primitive::Cummin
-                );
                 let axis = match equation.params.get("axis") {
                     Some(raw) => symbolic_batch_axis(
                         raw.trim().parse::<i64>().map_err(symbolic_batch_error)?,
                         rank,
                     )?,
-                    None if cumulative => 0,
+                    None => 0,
+                };
+                adjusted.params.insert("axis".to_owned(), (axis + 1).to_string());
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::Sort | Primitive::Argsort | Primitive::Argmin | Primitive::Argmax => {
+                let shape = input.logical_shape()?;
+                let rank = shape.rank();
+                if rank == 0 {
+                    if equation.primitive == Primitive::Sort {
+                        // Scalar key/value sorting is the identity for each
+                        // operand, including shared payloads and literal keys.
+                        return inputs
+                            .iter()
+                            .map(|value| {
+                                self.emit_one(
+                                    Primitive::Copy,
+                                    std::slice::from_ref(value),
+                                    BTreeMap::new(),
+                                    value.mapped,
+                                )
+                            })
+                            .collect();
+                    }
+                    return Ok(vec![self.broadcast(
+                        &SymbolicBatchValue::literal(Literal::I64(0)),
+                        &[self.axis_size],
+                        &[],
+                        true,
+                    )?]);
+                }
+                let axis = match equation.params.get("axis") {
+                    Some(raw) => symbolic_batch_axis(
+                        raw.trim().parse::<i64>().map_err(symbolic_batch_error)?,
+                        rank,
+                    )?,
                     None => rank - 1,
                 };
                 if matches!(equation.primitive, Primitive::Argmin | Primitive::Argmax)
@@ -9308,14 +9316,16 @@ impl SymbolicBatchBuilder {
                         "argmin/argmax requires a nonempty reduction axis",
                     ));
                 }
-                adjusted
-                    .params
-                    .insert("axis".to_owned(), (axis + 1).to_string());
-                self.emit_equation(&adjusted, inputs, true)
+                adjusted.params.insert("axis".to_owned(), (axis + 1).to_string());
+                // A mapped key can reorder shared payloads, and shared keys
+                // can order mapped payloads. All non-scalar operands therefore
+                // need the same leading batch dimension before sorting.
+                let promoted = inputs
+                    .iter()
+                    .map(|value| self.promote_batch(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit_equation(&adjusted, &promoted, true)
             }
-            // Keep the existing scan kernel and its combine order for every
-            // supported mode. Mapping a single body also preserves its axis
-            // semantics without ever scanning across separate lanes.
             Primitive::AssociativeScan => {
                 let mode = equation
                     .params
@@ -9340,7 +9350,38 @@ impl SymbolicBatchBuilder {
                         rank,
                     )?;
                 }
-                self.mapped_kernel(equation, inputs, outputs)
+                if let Some(raw_axis) = equation.params.get("axis")
+                    && raw_axis.trim() != "0"
+                {
+                    if matches!(mode, "add" | "sum" | "mul" | "prod" | "max" | "min") {
+                        // Explicit nonzero numeric axes follow the evaluator's
+                        // cumulative-op path, including its arithmetic order.
+                        let axis = symbolic_batch_axis(
+                            raw_axis.trim().parse::<i64>().map_err(symbolic_batch_error)?,
+                            rank,
+                        )?;
+                        adjusted.params.insert("axis".to_owned(), (axis + 1).to_string());
+                        return self.emit_equation(&adjusted, inputs, true);
+                    }
+                    return self.mapped_kernel(equation, inputs, outputs);
+                }
+                // The default primitive scans its leading axis. Move time
+                // before the mapped dimension and restore it afterwards;
+                // changing the primitive to Cumsum would add an identity to
+                // the first element and could change its signed-zero bits.
+                let mut permutation: Vec<_> = (0..input.aval.shape.rank()).collect();
+                permutation.swap(0, 1);
+                let mut time_front = self.transpose(input, &permutation)?;
+                time_front.mapped = false;
+                let scanned = self.emit_one(
+                    Primitive::AssociativeScan,
+                    &[time_front],
+                    equation.params.clone(),
+                    false,
+                )?;
+                let mut restored = self.transpose(&scanned, &permutation)?;
+                restored.mapped = true;
+                Ok(vec![restored])
             }
             Primitive::Tile => {
                 let shape = input.logical_shape()?;
@@ -10828,6 +10869,210 @@ mod tests {
                 &[0.0, 4.0, 0.0, 8.0, 0.0, 0.0, 14.0, 0.0, 18.0, 0.0]
             )]
         );
+    }
+
+    #[test]
+    fn symbolic_batch_cumulative_ops_match_independent_prefix_values() {
+        let logical = [make_f64_tensor(&[3], &[3.0, 1.0, 2.0])];
+        let args = [make_f64_tensor(&[3, 2], &[3.0, 0.0, 1.0, 4.0, 2.0, -1.0])];
+        for (primitive, forward, reverse) in [
+            (Primitive::Cumsum, [3.0, 4.0, 6.0, 0.0, 4.0, 3.0], [6.0, 3.0, 2.0, 3.0, 3.0, -1.0]),
+            (Primitive::Cumprod, [3.0, 3.0, 6.0, 0.0, 0.0, -0.0], [6.0, 2.0, 2.0, -0.0, -4.0, -1.0]),
+            (Primitive::Cummax, [3.0, 3.0, 3.0, 0.0, 4.0, 4.0], [3.0, 2.0, 2.0, 4.0, 4.0, -1.0]),
+            (Primitive::Cummin, [3.0, 1.0, 1.0, 0.0, 0.0, -1.0], [1.0, 1.0, 2.0, -1.0, -1.0, -1.0]),
+        ] {
+            for backwards in [false, true] {
+                for axis in [None, Some("0"), Some("-1")] {
+                    let mut params = BTreeMap::from([("reverse".to_owned(), backwards.to_string())]);
+                    if let Some(axis) = axis {
+                        params.insert("axis".to_owned(), axis.to_owned());
+                    }
+                    let graph = symbolic_primitive_program(primitive, &logical, params);
+                    let lowered = batch_jaxpr_with_avals(
+                        &graph,
+                        &symbolic_batch_input_avals(&args),
+                        &[Some(1)],
+                        &[Some(1)],
+                        2,
+                    ).unwrap();
+                    let expected = make_f64_tensor(&[2, 3], if backwards { &reverse } else { &forward });
+                    assert_eq!(
+                        fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                        vec![move_batch_dim_from_front(&expected, 1).unwrap()],
+                        "{primitive:?}, axis {axis:?}, reverse {backwards}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_ranking_preserves_stable_indices_and_top_k_outputs() {
+        use fj_trace::{ShapedArray, make_jaxpr_fallible};
+        let logical = [make_f64_tensor(&[4], &[3.0, 1.0, 3.0, 2.0])];
+        let graph = make_jaxpr_fallible(
+            |args| {
+                let (values, indices) = args[0].top_k(2)?;
+                Ok(vec![
+                    args[0].sort(None, false)?, args[0].sort(Some(-1), true)?,
+                    args[0].argsort(None, false)?, args[0].argsort(Some(-1), true)?,
+                    args[0].argmin(None)?, args[0].argmax(None)?, values, indices,
+                ])
+            },
+            logical.iter().map(ShapedArray::from_value).collect(),
+        ).unwrap().into_executable_jaxpr();
+        let args = [make_f64_tensor(&[4, 2], &[3.0, 0.0, 1.0, -1.0, 3.0, 4.0, 2.0, 4.0])];
+        let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&args), &[Some(1)], &[Some(0); 8], 2).unwrap();
+        assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(), vec![
+            make_f64_tensor(&[2, 4], &[1.0, 2.0, 3.0, 3.0, -1.0, 0.0, 4.0, 4.0]),
+            make_f64_tensor(&[2, 4], &[3.0, 3.0, 2.0, 1.0, 4.0, 4.0, 0.0, -1.0]),
+            make_i64_matrix(2, 4, &[1, 3, 0, 2, 1, 0, 2, 3]),
+            make_i64_matrix(2, 4, &[0, 2, 3, 1, 2, 3, 0, 1]),
+            make_i64_vector(&[1, 1]), make_i64_vector(&[0, 2]),
+            make_f64_tensor(&[2, 2], &[3.0, 3.0, 4.0, 4.0]),
+            make_i64_matrix(2, 2, &[0, 2, 2, 3]),
+        ]);
+        for count in [0, 4] {
+            let logical = [make_f64_tensor(&[count], &vec![1.0; count as usize])];
+            let graph = symbolic_primitive_program(Primitive::TopK, &logical, BTreeMap::from([("k".to_owned(), "0".to_owned())]));
+            for batch in [0, 2] {
+                let args = [make_f64_tensor(&[count, batch], &vec![1.0; (count * batch) as usize])];
+                let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&args), &[Some(1)], &[Some(0); 2], batch as usize).unwrap();
+                assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(), vec![
+                    make_f64_tensor(&[batch, 0], &[]), make_i64_matrix(batch as usize, 0, &[]),
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_sort_keeps_shared_payloads_and_lexicographic_keys_aligned() {
+        let logical = [make_f64_tensor(&[3], &[2.0, 1.0, 2.0]), make_i64_vector(&[10, 11, 12])];
+        let graph = symbolic_primitive_program(Primitive::Sort, &logical, BTreeMap::new());
+        let mapped_keys = [make_f64_tensor(&[3, 2], &[2.0, 0.0, 1.0, 3.0, 2.0, 0.0]), logical[1].clone()];
+        let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&mapped_keys), &[Some(1), None], &[Some(0); 2], 2).unwrap();
+        assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &mapped_keys).unwrap(), vec![
+            make_f64_tensor(&[2, 3], &[1.0, 2.0, 2.0, 0.0, 0.0, 3.0]),
+            make_i64_matrix(2, 3, &[11, 10, 12, 10, 12, 11]),
+        ]);
+        let nested = [Value::Tensor(TensorValue::stack_axis0(&[mapped_keys[0].clone(), mapped_keys[0].clone()]).unwrap()), mapped_keys[1].clone()];
+        assert_symbolic_index_lanes(&lowered, &nested, &[Some(0), None], 2);
+        assert_symbolic_empty_outputs(&graph, &logical, &[make_f64_tensor(&[3, 0], &[]), logical[1].clone()], &[Some(1), None]);
+
+        let mapped_payloads = [logical[0].clone(), make_i64_matrix(3, 2, &[10, 20, 11, 21, 12, 22])];
+        let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&mapped_payloads), &[None, Some(1)], &[Some(0); 2], 2).unwrap();
+        assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &mapped_payloads).unwrap(), vec![
+            make_f64_tensor(&[2, 3], &[1.0, 2.0, 2.0, 1.0, 2.0, 2.0]),
+            make_i64_matrix(2, 3, &[11, 10, 12, 21, 20, 22]),
+        ]);
+
+        let logical = [make_f64_tensor(&[4], &[1.0, 1.0, 0.0, 1.0]), make_i64_vector(&[2, 1, 9, 1]), make_f64_tensor(&[4], &[10.0, 20.0, 30.0, 40.0])];
+        let graph = symbolic_primitive_program(Primitive::Sort, &logical, BTreeMap::from([("num_keys".to_owned(), "2".to_owned())]));
+        let args = [logical[0].clone(), make_i64_matrix(4, 2, &[2, 0, 1, 2, 9, 9, 1, 1]), logical[2].clone()];
+        let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&args), &[None, Some(1), None], &[Some(0); 3], 2).unwrap();
+        assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(), vec![
+            make_f64_tensor(&[2, 4], &[0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]),
+            make_i64_matrix(2, 4, &[9, 1, 1, 2, 9, 0, 1, 2]),
+            make_f64_tensor(&[2, 4], &[30.0, 20.0, 40.0, 10.0, 30.0, 10.0, 40.0, 20.0]),
+        ]);
+
+        // Scalar sort does not make a shared key depend on the mapped payload.
+        let scalar = fj_trace::make_jaxpr_fallible(
+            |args| fj_trace::TracerRef::literal(Literal::I64(7))?.primitive_with_params(Primitive::Sort, &[&args[0]], BTreeMap::new()),
+            vec![fj_trace::ShapedArray::from_value(&Value::scalar_f64(2.0))],
+        ).unwrap().into_executable_jaxpr();
+        let args = [make_f64_tensor(&[2], &[2.0, 5.0])];
+        let lowered = batch_jaxpr_with_avals(&scalar, &symbolic_batch_input_avals(&args), &[Some(0)], &[None, Some(0)], 2).unwrap();
+        assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(), vec![Value::Scalar(Literal::I64(7)), args[0].clone()]);
+    }
+
+    #[test]
+    fn symbolic_batch_associative_scan_preserves_modes_axes_and_seed_bits() {
+        let logical = [make_i64_vector(&[3, 1, 2])];
+        let args = [make_i64_matrix(3, 2, &[3, 4, 1, 0, 2, 5])];
+        for (mode, forward, reverse) in [
+            ("sum", [3, 4, 6, 4, 4, 9], [6, 3, 2, 9, 5, 5]),
+            ("prod", [3, 3, 6, 4, 0, 0], [6, 2, 2, 0, 0, 5]),
+            ("max", [3, 3, 3, 4, 4, 5], [3, 2, 2, 5, 5, 5]),
+            ("min", [3, 1, 1, 4, 0, 0], [1, 1, 2, 0, 0, 5]),
+            ("xor", [3, 2, 0, 4, 4, 1], [0, 3, 2, 1, 5, 5]),
+            ("and", [3, 1, 0, 4, 0, 0], [0, 0, 2, 0, 0, 5]),
+            ("or", [3, 3, 3, 4, 4, 5], [3, 3, 2, 5, 5, 5]),
+        ] {
+            for backwards in [false, true] {
+                let graph = symbolic_primitive_program(Primitive::AssociativeScan, &logical, BTreeMap::from([
+                    ("mode".to_owned(), mode.to_owned()), ("reverse".to_owned(), backwards.to_string()),
+                ]));
+                let lowered = batch_jaxpr_with_avals(&graph, &symbolic_batch_input_avals(&args), &[Some(1)], &[Some(0)], 2).unwrap();
+                assert_eq!(fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(), vec![make_i64_matrix(2, 3, if backwards { &reverse } else { &forward })], "{mode}, reverse {backwards}");
+            }
+        }
+
+        let logical = [make_f64_tensor(&[2], &[-0.0, 1.0])];
+        let graph = symbolic_primitive_program(Primitive::AssociativeScan, &logical, BTreeMap::new());
+        let args = [make_f64_tensor(&[2, 2], &[-0.0, 1.0, -0.0, 2.0])];
+        let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(0)], 2);
+        let result = fj_interpreters::eval_jaxpr(&lowered, &args).unwrap();
+        let values = result[0].as_tensor().unwrap().elements.as_f64_slice().unwrap();
+        assert_eq!(values[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(values[2].to_bits(), (-0.0_f64).to_bits());
+        let larger = [make_f64_tensor(&[5, 2], &[-0.0, 1.0, -0.0, 2.0, -0.0, 3.0, -0.0, 4.0, -0.0, 5.0])];
+        let larger_lowered = assert_symbolic_index_lanes(&graph, &larger, &[Some(0)], 5);
+        assert_eq!(lowered.equations.len(), larger_lowered.equations.len());
+    }
+
+    #[test]
+    fn symbolic_batch_sum_scans_compose_value_grad_and_jit_in_both_orders() {
+        fn compiled(graph: &Jaxpr, args: &[Value]) -> Vec<Value> {
+            let mut ledger = fj_core::TraceTransformLedger::new(graph.clone());
+            ledger.push_transform(fj_core::Transform::Jit, "jit");
+            crate::dispatch(crate::DispatchRequest {
+                mode: fj_core::CompatibilityMode::Strict,
+                ledger,
+                args: args.to_vec(),
+                backend: "cpu".to_owned(),
+                compile_options: BTreeMap::new(),
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            }).unwrap().outputs
+        }
+        let logical = [make_f64_tensor(&[3], &[1.0, 2.0, 3.0])];
+        let args = [make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 2.0, 0.0, -1.0])];
+        for primitive in [Primitive::Cumsum, Primitive::AssociativeScan] {
+            for reverse in [false, true] {
+                let loss = fj_trace::make_jaxpr_fallible(
+                    |args| {
+                        let mut prefix = args[0].primitive_with_params(primitive, &[], BTreeMap::from([("reverse".to_owned(), reverse.to_string())]))?;
+                        Ok(vec![prefix.remove(0).square()?.reduce_sum(None)?])
+                    },
+                    logical.iter().map(fj_trace::ShapedArray::from_value).collect(),
+                ).unwrap().into_executable_jaxpr();
+                let value_gradient = fj_ad::build_value_and_grad_jaxpr_with_avals(&loss, &[0], &symbolic_batch_input_avals(&logical)).unwrap();
+                let mapped_value_gradient = batch_jaxpr_with_avals(&value_gradient, &symbolic_batch_input_avals(&args), &[Some(0)], &[Some(0); 2], 2).unwrap();
+                let (values, gradient) = if reverse {
+                    (make_f64_tensor(&[2], &[70.0, 3.0]), make_f64_tensor(&[2, 3], &[12.0, 22.0, 28.0, 2.0, 0.0, -2.0]))
+                } else {
+                    (make_f64_tensor(&[2], &[46.0, 9.0]), make_f64_tensor(&[2, 3], &[20.0, 18.0, 12.0, 10.0, 6.0, 2.0]))
+                };
+                assert_eq!(compiled(&mapped_value_gradient, &args), vec![values, gradient.clone()], "{primitive:?}, reverse {reverse}");
+                let nested = [Value::Tensor(TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap())];
+                assert_symbolic_index_lanes(&mapped_value_gradient, &nested, &[Some(0)], 2);
+
+                let mut batched_loss = batch_jaxpr_with_avals(&loss, &symbolic_batch_input_avals(&args), &[Some(0)], &[Some(0)], 2).unwrap();
+                let next = VarId(batched_loss.equations.iter().flat_map(|equation| equation.outputs.iter()).map(|id| id.0).max().unwrap() + 1);
+                batched_loss.equations.push(Equation {
+                    primitive: Primitive::ReduceSum,
+                    inputs: smallvec![Atom::Var(batched_loss.outvars[0])],
+                    outputs: smallvec![next],
+                    params: BTreeMap::new(),
+                    effects: vec![],
+                    sub_jaxprs: vec![],
+                });
+                batched_loss.outvars = vec![next];
+                let gradient_after_batch = fj_ad::build_grad_jaxpr_with_avals(&batched_loss, &[0], &symbolic_batch_input_avals(&args)).unwrap();
+                assert_eq!(compiled(&gradient_after_batch, &args), vec![gradient], "{primitive:?}, reverse {reverse}");
+            }
+        }
     }
 
     fn symbolic_scan_program(reverse: bool, length: u32) -> Jaxpr {

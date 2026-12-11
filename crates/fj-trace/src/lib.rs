@@ -2120,14 +2120,44 @@ impl SimpleTraceContext {
                 Ok(vec![inputs[0].clone()])
             }
             Primitive::Sort => {
-                // Sort output shape = input shape
-                if inputs.len() != 1 {
+                // Key/value sorting returns one output per operand. Values
+                // retain their own dtype and all operands share one shape.
+                let Some(first) = inputs.first() else {
                     return Err(TraceError::ShapeInferenceFailed {
                         primitive,
-                        detail: format!("expected 1 input, got {}", inputs.len()),
+                        detail: "sort requires at least one operand".to_owned(),
+                    });
+                };
+                if inputs.iter().any(|input| input.shape != first.shape) {
+                    return Err(TraceError::ShapeInferenceFailed {
+                        primitive,
+                        detail: "sort operands must have matching shapes".to_owned(),
                     });
                 }
-                Ok(vec![inputs[0].clone()])
+                let num_keys = match params.get("num_keys") {
+                    Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
+                        TraceError::InvalidPrimitiveParam {
+                            primitive,
+                            key: "num_keys",
+                            value: raw.clone(),
+                        }
+                    })?,
+                    None => 1,
+                };
+                if num_keys == 0 || num_keys > inputs.len() {
+                    return Err(TraceError::ShapeInferenceFailed {
+                        primitive,
+                        detail: format!(
+                            "sort num_keys={num_keys} must be in 1..={}",
+                            inputs.len()
+                        ),
+                    });
+                }
+                let rank = first.shape.rank();
+                if rank > 0 {
+                    parse_axis_insert_param(primitive, "axis", params, rank, rank - 1)?;
+                }
+                Ok(inputs.to_vec())
             }
             // associative_scan output shape/dtype = input (prefix scan in place)
             Primitive::AssociativeScan => {
@@ -8342,6 +8372,81 @@ mod tests {
 
     const PACKET_ID: &str = "FJ-P2C-001";
     const SUITE_ID: &str = "fj-trace";
+
+    #[test]
+    fn sort_inference_preserves_key_value_shapes_dtypes_and_result_arity() {
+        let aval = |dtype, dims: &[u32]| ShapedArray {
+            dtype,
+            shape: Shape { dims: dims.to_vec() },
+        };
+        for dims in [&[][..], &[2, 3][..], &[0, 3][..], &[2, 0][..]] {
+            let inputs = vec![
+                aval(DType::I64, dims),
+                aval(DType::F32, dims),
+                aval(DType::Complex64, dims),
+            ];
+            let params = BTreeMap::from([("num_keys".to_owned(), "2".to_owned())]);
+            assert_eq!(
+                SimpleTraceContext::infer_primitive_output_avals_with_arity(
+                    Primitive::Sort,
+                    &inputs,
+                    &params,
+                    3,
+                )
+                .unwrap(),
+                inputs,
+            );
+            assert!(
+                SimpleTraceContext::infer_primitive_output_avals_with_arity(
+                    Primitive::Sort,
+                    &inputs,
+                    &params,
+                    1,
+                )
+                .is_err(),
+            );
+        }
+        let inputs = [aval(DType::I64, &[2, 3]), aval(DType::F32, &[2, 3])];
+        for axis in ["0", "1", "-1", "-2"] {
+            let params = BTreeMap::from([("axis".to_owned(), axis.to_owned())]);
+            assert_eq!(
+                SimpleTraceContext::infer_primitive_output_avals(Primitive::Sort, &inputs, &params)
+                    .unwrap(),
+                inputs,
+            );
+        }
+        for (key, value) in [
+            ("axis", "2"),
+            ("axis", "-3"),
+            ("axis", "bad"),
+            ("num_keys", "0"),
+            ("num_keys", "3"),
+            ("num_keys", "bad"),
+        ] {
+            let params = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+            assert!(
+                SimpleTraceContext::infer_primitive_output_avals(Primitive::Sort, &inputs, &params)
+                    .is_err(),
+                "accepted invalid {key}={value}",
+            );
+        }
+        assert!(
+            SimpleTraceContext::infer_primitive_output_avals(
+                Primitive::Sort,
+                &[],
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            SimpleTraceContext::infer_primitive_output_avals(
+                Primitive::Sort,
+                &[inputs[0].clone(), aval(DType::F32, &[3, 2])],
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn tracer_tokens_preserve_active_ancestors_and_reject_expired_scopes() {

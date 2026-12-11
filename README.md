@@ -298,6 +298,24 @@ supported through both loops; reverse-mode `grad` through `while_loop` or a
 traced-bound `fori_loop` is unavailable. Neither Python loop API exposes
 `unroll`.
 
+Callable `vmap` also supports cumulative operations (`cumsum`, `cumprod`,
+`cummax`, `cummin`) and ranking operations (`sort`, `argsort`, `top_k`,
+`argmin`, `argmax`) inside `jit`. Operation axes refer to each individual
+example, including when the mapped dimension is nonleading or maps are nested:
+
+```python
+rank_rows = fj.jit(fj.vmap(lambda row: row.top_k(2)))
+rows = fj.Array.vector_f64([3, 1, 2, 4, 6, 5]).reshape(2, 3)
+values, indices = rank_rows(rows)
+assert values.tolist() == [[3, 2], [6, 5]]
+assert indices.tolist() == [[0, 2], [1, 2]]
+```
+
+Ranking retains the input value dtype and returns I64 indices. Empty mapped
+dimensions and zero-size top-k results preserve their inferred shapes. At the
+IR level, multioperand sorting also supports shared or mapped keys and values,
+preserving the dtype of every sorted operand.
+
 `fj.jvp(fun, primals, tangents)` accepts matching tuples or lists of argument
 trees and returns the primal and tangent results with the callable's output
 tree. Numerical input and output leaves must be floating-point or complex;

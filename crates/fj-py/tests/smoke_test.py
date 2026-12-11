@@ -2006,6 +2006,58 @@ def test_callable_associative_scan():
     print("✓ lax.associative_scan preserves arbitrary associative pytrees, axes, and jit/grad/vmap")
 
 
+def test_batched_cumulative_and_ranking_operations():
+    """Compare mapped cumulative/ranking programs and selected gradients with NumPy."""
+    data = np.array([[3.0, 1.0, 2.0, 1.0], [4.0, 6.0, 5.0, 6.0]])
+    array = fj.asarray(data)
+
+    def summarize(row):
+        top_values, top_indices = row.top_k(2)
+        return {"sum": row.cumsum(axis=-1), "product": row.cumprod(axis=-1),
+                "high": row.cummax(axis=-1), "low": row.cummin(axis=-1),
+                "reverse_sum": row.cumsum(axis=-1, reverse=True),
+                "sorted": row.sort(axis=-1), "order": row.argsort(axis=-1),
+                "argmax": row.argmax(axis=-1), "argmin": row.argmin(axis=-1),
+                "top_values": top_values, "top_indices": top_indices}
+
+    result = fj.jit(fj.vmap(summarize))(array)
+    order = np.argsort(data, axis=-1, kind="stable")
+    top = np.argsort(-data, axis=-1, kind="stable")[:, :2]
+    expected = {"sum": np.cumsum(data, axis=-1),
+                "product": np.cumprod(data, axis=-1),
+                "high": np.maximum.accumulate(data, axis=-1),
+                "low": np.minimum.accumulate(data, axis=-1),
+                "reverse_sum": np.cumsum(data[:, ::-1], axis=-1)[:, ::-1],
+                "sorted": np.take_along_axis(data, order, axis=-1), "order": order,
+                "argmax": np.argmax(data, axis=-1), "argmin": np.argmin(data, axis=-1),
+                "top_values": np.take_along_axis(data, top, axis=-1), "top_indices": top}
+    for name, reference in expected.items():
+        np.testing.assert_array_equal(np.asarray(result[name]), reference)
+    assert result["top_values"].dtype == "F64"
+    assert result["top_indices"].dtype == "I64"
+
+    nonleading = fj.jit(fj.vmap(lambda column: column.cumsum(axis=0), in_axes=1, out_axes=1))
+    np.testing.assert_array_equal(np.asarray(nonleading(array)), np.cumsum(data, axis=0))
+    nested = fj.jit(fj.vmap(fj.vmap(lambda row: row.top_k(2))))
+    values, indices = nested(array.reshape(1, 2, 4))
+    np.testing.assert_array_equal(np.asarray(values), expected["top_values"][None])
+    np.testing.assert_array_equal(np.asarray(indices), top[None])
+
+    prefix_gradient = fj.jit(fj.vmap(fj.grad(lambda row: row.cumsum().sum())))(array)
+    np.testing.assert_array_equal(np.asarray(prefix_gradient), [[4, 3, 2, 1]] * 2)
+
+    empty = fj.asarray(np.empty((0, 4), dtype=np.float64))
+    empty_result = fj.jit(fj.vmap(summarize))(empty)
+    assert empty_result["sum"].shape == (0, 4)
+    assert empty_result["argmax"].shape == (0,)
+    assert empty_result["top_indices"].shape == (0, 2)
+    zero_values, zero_indices = fj.jit(fj.vmap(lambda row: row.top_k(0)))(
+        fj.asarray(np.empty((3, 0), dtype=np.float32)))
+    assert zero_values.shape == zero_indices.shape == (3, 0)
+    assert zero_values.dtype == "F32" and zero_indices.dtype == "I64"
+    print("✓ cumulative and ranking operations compose with mapped axes, JIT, and gradients")
+
+
 def test_callable_loops():
     """Native loops preserve carries, dynamic bounds, and differentiable static counts."""
     @fj.jit
@@ -2144,6 +2196,7 @@ if __name__ == "__main__":
     test_vmap_axes_and_empty_batches()
     test_callable_scan()
     test_callable_associative_scan()
+    test_batched_cumulative_and_ranking_operations()
     test_callable_loops()
     test_pmap_fails_closed()
     test_jacobian_and_hessian()
