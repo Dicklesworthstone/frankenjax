@@ -358,6 +358,30 @@ containers. Numerical leaves must be floating-point or complex, and every
 cotangent or tangent must match its primal's shape, dtype, and tree structure.
 The `PyJaxpr` and program-name forms continue to use flat lists of values.
 
+`fj.linear_transpose(fun, primals)` transposes a linear callable using only
+the shapes and dtypes of its positional argument trees. Pass example arrays
+or `ShapeDtypeStruct` metadata in a tuple or list; constructing the transpose
+does not run the numerical primal computation or retain its input data:
+
+```python
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+transpose = fj.linear_transpose(
+    lambda weights: matrix @ weights,
+    (fj.ShapeDtypeStruct((3,), "F64"),),
+)
+(weights_cotangent,) = fj.jit(transpose)(fj.Array.vector_f64([2, 3]))
+assert weights_cotangent.tolist() == [14, 19, 24]
+```
+
+The returned callable accepts the output cotangent tree and returns a tuple
+of input cotangent trees, with the exact input shapes and dtypes. Floating
+and complex spaces, captured coefficients, empty trees, and unused arguments
+are supported, including composition with `jit`, `grad`, `jvp`, and `vmap`.
+The caller promises that `fun` is linear in its explicit arguments. Adjoint
+programs that still require numerical primal values are rejected; this check
+is conservative and does not prove linearity. The graph/name form retains
+its existing flat pullback behavior.
+
 `fj.jacfwd(fun)`, `fj.jacrev(fun)`, and `fj.jacobian(fun)` return reusable
 Jacobian callables. Results preserve the output tree, replacing each output
 leaf with the selected input tree. Each numerical block has shape

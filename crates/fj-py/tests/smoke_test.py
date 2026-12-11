@@ -969,6 +969,62 @@ def test_linear_transpose_square():
     print("✓ linear_transpose(square)(3.0)(1.0) = 6.0")
 
 
+def test_callable_linear_transpose():
+    """Check structured shape-only adjoints and captured coefficients against NumPy."""
+    reference = np.arange(1.0, 7.0).reshape(2, 3)
+    matrix = fj.asarray(reference)
+
+    class ShapeOnly:
+        shape = (3,)
+        dtype = "F64"
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError("linear_transpose requested numerical primal data")
+
+    def operator(parameters, bias):
+        return {"prediction": matrix @ parameters["weights"] + bias,
+                "summary": parameters["weights"].sum(), "aux": None}
+
+    specification = ({"weights": ShapeOnly(),
+                      "unused": [fj.ShapeDtypeStruct((2, 1), "F32"), None]},
+                     fj.ShapeDtypeStruct((), "F64"))
+    with fj.no_execution(True):
+        transpose = fj.linear_transpose(operator, specification)
+    cotangent = {"prediction": fj.asarray(np.array([2.0, 3.0])),
+                 "summary": 5.0, "aux": None}
+    for evaluate in (transpose, fj.jit(transpose)):
+        parameters, bias = evaluate(cotangent)
+        np.testing.assert_array_equal(np.asarray(parameters["weights"]),
+                                      reference.T @ np.array([2.0, 3.0]) + 5.0)
+        np.testing.assert_array_equal(np.asarray(parameters["unused"][0]),
+                                      np.zeros((2, 1), dtype=np.float32))
+        assert parameters["unused"][0].dtype == "F32"
+        assert parameters["unused"][1] is None
+        assert bias.shape == () and bias.item() == 5.0
+
+    def apply(scale, cotangent):
+        transpose = fj.linear_transpose(
+            lambda x: (x * scale).sum(), (fj.ShapeDtypeStruct((2,), "F64"),))
+        return transpose(cotangent)[0]
+
+    scales = np.array([2.0, 3.0])
+    cotangents = np.array([4.0, 5.0])
+    mapped = fj.jit(fj.vmap(apply))(fj.asarray(scales), fj.asarray(cotangents))
+    np.testing.assert_array_equal(np.asarray(mapped),
+                                  np.repeat((scales * cotangents)[:, None], 2, axis=1))
+    objective = lambda scale: apply(scale, 3.0).square().sum()
+    assert fj.jit(fj.grad(objective))(2.0).item() == 72.0
+    assert fj.jit(fj.grad(fj.grad(objective)))(2.0).item() == 36.0
+
+    try:
+        fj.linear_transpose(lambda x: x * x, (fj.ShapeDtypeStruct((), "F64"),))
+    except TypeError as error:
+        assert "primal values" in str(error)
+    else:
+        raise AssertionError("nonlinear primal-dependent transpose was accepted")
+    print("✓ callable linear_transpose uses metadata and composes structured adjoints with JIT/AD/vmap")
+
+
 def test_linearize_square():
     """Test reusable linearized JVP of x^2."""
     jaxpr = fj.make_jaxpr_square()
@@ -2176,6 +2232,7 @@ if __name__ == "__main__":
     test_vjp_square()
     test_multi_output_pullbacks()
     test_linear_transpose_square()
+    test_callable_linear_transpose()
     test_linearize_square()
     test_fwd_and_bwd_square()
     test_eval_shape()

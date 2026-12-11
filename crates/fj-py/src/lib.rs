@@ -423,6 +423,17 @@ struct PyTreeLinearizedJvp {
     tape: Option<fj_ad::LinearizedTape>,
 }
 
+/// A symbolic transpose retains only coefficients captured by the linear map.
+/// Explicit primal arguments contribute their shapes and dtypes, never data.
+#[pyclass]
+struct PyTreeLinearTranspose {
+    program: Jaxpr,
+    inputs: PythonTree,
+    output: PythonTree,
+    output_avals: Vec<fj_trace::ShapedArray>,
+    captures: Vec<PythonSavedPrimal>,
+}
+
 #[pyclass]
 #[derive(Clone)]
 struct PyLinearizedJvp {
@@ -3686,6 +3697,70 @@ impl PyTreeLinearizedJvp {
         format!(
             "PyTreeLinearizedJvp(num_primal_leaves={})",
             self.derivative.explicit_inputs
+        )
+    }
+}
+
+#[pymethods]
+impl PyTreeLinearTranspose {
+    /// Apply an output cotangent tree and return one tree per primal argument.
+    fn call(&self, py: Python<'_>, cotangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        check_callable_derivative_scope()?;
+        let directions = python_derivative_directions(
+            py,
+            cotangents,
+            &self.output,
+            &self.output_avals,
+            "linear_transpose cotangent",
+        )?;
+        let outputs = if fj_trace::is_tracing() {
+            let operands = self
+                .captures
+                .iter()
+                .cloned()
+                .map(PythonSavedPrimal::into_tracer)
+                .chain(directions.into_iter().map(PythonTraceInput::into_tracer))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(trace_error_to_py_err)?;
+            fj_trace::inline_jaxpr(&self.program, &operands)
+                .map_err(trace_error_to_py_err)?
+                .into_iter()
+                .map(|tracer| Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any))
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            let mut operands = self
+                .captures
+                .iter()
+                .cloned()
+                .map(PythonSavedPrimal::into_value)
+                .collect::<PyResult<Vec<_>>>()?;
+            operands.extend(
+                directions
+                    .into_iter()
+                    .map(PythonTraceInput::into_value)
+                    .collect::<PyResult<Vec<_>>>()?,
+            );
+            python_value_leaves(
+                py,
+                py_values_from_rust(execute_jaxpr_with_scopes(self.program.clone(), operands)?),
+            )?
+        };
+        self.inputs.rebuild(py, &mut outputs.into_iter())
+    }
+
+    fn __call__(&self, py: Python<'_>, cotangents: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.call(py, cotangents)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.inputs.visit_keys(&visit)?;
+        self.output.visit_keys(&visit)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyTreeLinearTranspose(num_primal_leaves={})",
+            self.inputs.num_leaves()
         )
     }
 }
@@ -7114,6 +7189,35 @@ fn validate_callable_derivative_dtype(dtype: DType, operation: &str, leaf: &str)
     }
 }
 
+fn python_derivative_directions(
+    py: Python<'_>,
+    arguments: &Bound<'_, PyAny>,
+    expected_tree: &PythonTree,
+    expected_avals: &[fj_trace::ShapedArray],
+    operation: &str,
+) -> PyResult<Vec<PythonTraceInput>> {
+    let mut directions = Vec::new();
+    let tree = flatten_python_tree(arguments, &mut Vec::new(), &mut |leaf| {
+        directions.push(PythonTraceInput::from_python(leaf)?);
+        Ok(())
+    })?;
+    if !tree.same_structure(expected_tree, py)? || directions.len() != expected_avals.len() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{operation} tree structure must match its primal tree",
+        )));
+    }
+    for (index, (direction, expected)) in directions.iter().zip(expected_avals).enumerate() {
+        let actual = direction.aval();
+        if &actual != expected {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{operation} leaf {index} must have primal shape {:?} and dtype {:?}, got shape {:?} and dtype {:?}",
+                expected.shape.dims, expected.dtype, actual.shape.dims, actual.dtype,
+            )));
+        }
+    }
+    Ok(directions)
+}
+
 impl PythonCallableDerivative {
     fn capture(
         py: Python<'_>,
@@ -7187,26 +7291,7 @@ impl PythonCallableDerivative {
         expected_avals: &[fj_trace::ShapedArray],
         operation: &str,
     ) -> PyResult<Vec<PythonTraceInput>> {
-        let mut directions = Vec::new();
-        let tree = flatten_python_tree(arguments, &mut Vec::new(), &mut |leaf| {
-            directions.push(PythonTraceInput::from_python(leaf)?);
-            Ok(())
-        })?;
-        if !tree.same_structure(expected_tree, py)? {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "{operation} tree structure must match its primal tree",
-            )));
-        }
-        for (index, (direction, expected)) in directions.iter().zip(expected_avals).enumerate() {
-            let actual = direction.aval();
-            if &actual != expected {
-                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                    "{operation} leaf {index} must have primal shape {:?} and dtype {:?}, got shape {:?} and dtype {:?}",
-                    expected.shape.dims, expected.dtype, actual.shape.dims, actual.dtype,
-                )));
-            }
-        }
-        Ok(directions)
+        python_derivative_directions(py, arguments, expected_tree, expected_avals, operation)
     }
 
     fn primal_values(&self) -> PyResult<Vec<Value>> {
@@ -7283,14 +7368,277 @@ fn linear_transpose(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyVjpPullba
     Ok(PyVjpPullback { tape })
 }
 
+/// Read metadata without converting, allocating, or retaining primal data.
+fn python_linear_transpose_aval(
+    py: Python<'_>,
+    leaf: &Bound<'_, PyAny>,
+) -> PyResult<fj_trace::ShapedArray> {
+    if let Ok(tracer) = leaf.extract::<PyRef<'_, PyTracer>>() {
+        return Ok(tracer.inner.aval().clone());
+    }
+    if let Ok(value) = leaf.extract::<PyRef<'_, PyValue>>() {
+        value.ensure_not_deleted()?;
+        return Ok(fj_trace::ShapedArray::from_value(&value.inner));
+    }
+    if let Ok(metadata) = leaf.extract::<PyRef<'_, PyShapeDtypeStruct>>() {
+        if metadata.is_ref {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "linear_transpose does not support reference inputs",
+            ));
+        }
+        return Ok(fj_trace::ShapedArray {
+            dtype: dtype_from_name(&metadata.dtype)?,
+            shape: Shape {
+                dims: metadata.shape.clone(),
+            },
+        });
+    }
+    if leaf.is_instance_of::<PyBool>()
+        || leaf.is_instance_of::<PyInt>()
+        || leaf.is_instance_of::<PyFloat>()
+        || leaf.is_instance_of::<PyComplex>()
+    {
+        return Ok(fj_trace::ShapedArray::from_value(
+            &python_argument_value(leaf)?.inner,
+        ));
+    }
+    let metadata_error = |error: PyErr| {
+        if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) {
+            pyo3::exceptions::PyTypeError::new_err(
+                "linear_transpose primal leaves must be arrays, scalars, or objects with shape and dtype attributes",
+            )
+        } else {
+            error
+        }
+    };
+    let dims = leaf
+        .getattr("shape")
+        .map_err(metadata_error)?
+        .extract::<Vec<u32>>()?;
+    let dtype = leaf.getattr("dtype").map_err(metadata_error)?;
+    if dtype.is_none() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "linear_transpose primal metadata must specify a dtype",
+        ));
+    }
+    Ok(fj_trace::ShapedArray {
+        dtype: dtype_from_py_arg(py, Some(dtype.unbind()))?,
+        shape: Shape { dims },
+    })
+}
+
+/// Remove shape-only uses of primal values from a shape-aware symbolic VJP.
+/// The AD builder represents zeros_like/ones_like with constant Select and
+/// some inverse reshapes with a second, shape-providing operand. Their known
+/// output avals let us replace those uses without executing any primal data.
+fn simplify_linear_transpose_shapes(
+    program: &Jaxpr,
+    input_avals: &[fj_trace::ShapedArray],
+) -> PyResult<Jaxpr> {
+    use fj_core::{Atom, Primitive};
+
+    let avals = fj_trace::infer_jaxpr_var_avals(program, input_avals)
+        .map_err(trace_error_to_py_err)?;
+    let mut equations = program.equations.to_vec();
+    for equation in &mut equations {
+        let fill = if equation.primitive == Primitive::Select {
+            match equation.inputs.as_slice() {
+                [Atom::Lit(Literal::Bool(predicate)), on_true, on_false] => {
+                    match if *predicate { on_true } else { on_false } {
+                        Atom::Lit(Literal::Bool(value)) => Some(*value),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let reshape_like = equation.primitive == Primitive::Reshape
+            && equation.inputs.len() == 2
+            && equation.params.get("like").is_some_and(|value| value == "true");
+        if fill.is_none() && !reshape_like {
+            continue;
+        }
+        let [output] = equation.outputs.as_slice() else {
+            return Err(value_error("invalid shape-only transpose equation"));
+        };
+        let aval = avals
+            .get(output)
+            .ok_or_else(|| value_error("missing transpose output shape"))?;
+        let shape = aval
+            .shape
+            .dims
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Some(fill) = fill {
+            equation.primitive = Primitive::BroadcastInDim;
+            equation.inputs = vec![Atom::Lit(cast_literal_to_dtype(
+                Literal::Bool(fill),
+                aval.dtype,
+            )?)]
+            .into();
+            equation.params = std::collections::BTreeMap::from([
+                ("shape".to_owned(), shape),
+                ("broadcast_dimensions".to_owned(), String::new()),
+            ]);
+        } else {
+            equation.inputs.truncate(1);
+            equation.params.remove("like");
+            equation.params.insert("new_shape".to_owned(), shape);
+        }
+    }
+    let mut simplified = program.clone();
+    simplified.equations = equations.into();
+    Ok(simplified)
+}
+
+/// Build an adjoint whose only inputs are retained captures and cotangents.
+/// Residual numerical dependencies are rejected: this is a conservative
+/// transposition boundary, not a general proof that a Python function is linear.
+fn build_python_linear_transpose(
+    jaxpr: &Jaxpr,
+    input_avals: &[fj_trace::ShapedArray],
+    output_avals: &[fj_trace::ShapedArray],
+    explicit_inputs: usize,
+) -> PyResult<(Jaxpr, Vec<bool>)> {
+    if explicit_inputs == 0 {
+        let invars = (0..output_avals.len())
+            .map(|index| u32::try_from(index).map(fj_core::VarId).map_err(value_error))
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok((
+            Jaxpr::new(invars, Vec::new(), Vec::new(), Vec::new()),
+            vec![false; input_avals.len()],
+        ));
+    }
+    let abstracts = input_avals
+        .iter()
+        .map(|aval| fj_core::AbstractValue {
+            dtype: aval.dtype,
+            shape: aval.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    let argnums = (0..explicit_inputs).collect::<Vec<_>>();
+    let program = fj_api::build_vjp_jaxpr_with_avals(jaxpr, &argnums, &abstracts)
+        .map_err(runtime_error)?;
+    let mut transpose_avals = input_avals.to_vec();
+    transpose_avals.extend_from_slice(output_avals);
+    let program = simplify_linear_transpose_shapes(&program, &transpose_avals)?;
+    let (mut program, used_inputs) =
+        fj_interpreters::partial_eval::dce_jaxpr(&program, &vec![true; explicit_inputs]);
+    if used_inputs.len() != transpose_avals.len() {
+        return Err(value_error("invalid linear_transpose input signature"));
+    }
+    if used_inputs[..explicit_inputs].iter().any(|used| *used) {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "linear_transpose requires an adjoint independent of primal values; numerical primal dependencies remain (a nonlinear function or an unsupported transpose rule)",
+        ));
+    }
+    let primal_count = input_avals.len();
+    let retained_captures = used_inputs[explicit_inputs..primal_count].to_vec();
+    let retain = |index: usize| {
+        index >= primal_count || (index >= explicit_inputs && used_inputs[index])
+    };
+    program.invars = program
+        .invars
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &var)| retain(index).then_some(var))
+        .collect();
+    let remaining_avals = transpose_avals
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, aval)| retain(index).then_some(aval))
+        .collect::<Vec<_>>();
+    let result_avals = fj_trace::infer_jaxpr_var_avals(&program, &remaining_avals)
+        .map_err(trace_error_to_py_err)?;
+    if program.outvars.len() != explicit_inputs
+        || program
+            .outvars
+            .iter()
+            .zip(input_avals)
+            .any(|(var, expected)| result_avals.get(var) != Some(expected))
+    {
+        return Err(value_error(
+            "linear_transpose result must preserve each primal leaf's shape and dtype",
+        ));
+    }
+    Ok((program, retained_captures))
+}
+
+/// Transpose a promised-linear callable using only primal shapes and dtypes.
+/// `args` is a tuple/list of positional argument trees. The returned callable
+/// accepts the output cotangent tree and composes with jit, grad, jvp and vmap.
+/// The existing graph-target form continues to return its flat tape pullback.
 #[pyfunction(name = "linear_transpose")]
 fn py_linear_transpose(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
-    args: Vec<PyValue>,
-) -> PyResult<PyVjpPullback> {
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    linear_transpose(&PyJaxpr::from_jaxpr(jaxpr), args)
+    args: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    if !target.is_callable() {
+        let args = args.extract::<Vec<PyValue>>()?;
+        let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
+        return Ok(Py::new(py, linear_transpose(&PyJaxpr::from_jaxpr(jaxpr), args)?)?.into_any());
+    }
+    if active_scope_bool("no_tracing", false) {
+        return Err(runtime_error(
+            "tracing is disabled by active no_tracing(True) scope",
+        ));
+    }
+    let mut input_avals = Vec::new();
+    let inputs = flatten_python_tree(args, &mut Vec::new(), &mut |leaf| {
+        let aval = python_linear_transpose_aval(py, leaf)?;
+        validate_callable_derivative_dtype(aval.dtype, "linear_transpose", "input")?;
+        input_avals.push(aval);
+        Ok(())
+    })?;
+    let (PythonTree::List(trees) | PythonTree::Tuple(trees)) = inputs else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "linear_transpose primals must be a tuple or list of positional arguments",
+        ));
+    };
+    let explicit_inputs = input_avals.len();
+    let (jaxpr, output, captures) =
+        trace_python_callable(py, target, &trees, input_avals.clone())?;
+    if callable_jacobian_has_effects(&jaxpr) {
+        return Err(value_error("linear_transpose requires an effect-free callable"));
+    }
+    input_avals.extend(captures.iter().map(|capture| capture.aval().clone()));
+    let var_avals = fj_trace::infer_jaxpr_var_avals(&jaxpr, &input_avals)
+        .map_err(trace_error_to_py_err)?;
+    let output_avals = jaxpr
+        .outvars
+        .iter()
+        .map(|var| {
+            let aval = var_avals
+                .get(var)
+                .ok_or_else(|| value_error("missing linear_transpose output shape"))?;
+            validate_callable_derivative_dtype(aval.dtype, "linear_transpose", "output")?;
+            Ok(aval.clone())
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let (program, retained_captures) =
+        build_python_linear_transpose(&jaxpr, &input_avals, &output_avals, explicit_inputs)?;
+    let captures = captures
+        .into_iter()
+        .zip(retained_captures)
+        .filter(|(_, retained)| *retained)
+        .map(|(capture, _)| PythonSavedPrimal::Tracer(capture.token()))
+        .collect();
+    Ok(Py::new(
+        py,
+        PyTreeLinearTranspose {
+            program,
+            inputs: PythonTree::Tuple(trees),
+            output,
+            output_avals,
+            captures,
+        },
+    )?
+    .into_any())
 }
 
 fn linearize(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyLinearizedJvp)> {
@@ -11239,6 +11587,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVjpPullback>()?;
     m.add_class::<PyTreeVjpPullback>()?;
     m.add_class::<PyTreeLinearizedJvp>()?;
+    m.add_class::<PyTreeLinearTranspose>()?;
     m.add_class::<PyLinearizedJvp>()?;
     m.add_class::<PyForwardPass>()?;
     m.add_class::<PyBackwardPass>()?;
@@ -13140,6 +13489,243 @@ assert fj.jit(lambda x: fj.vjp(lambda y: y*y, (x,))[1](1.0)[0])(3.0).item() == 6
         let grads = pullback.call(vec![PyValue::scalar_f64(1.0)]).unwrap();
         assert_eq!(grads.len(), 1);
         assert!((grads[0].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn linear_transpose_reduction_program_has_no_primal_inputs() {
+        let input = fj_trace::ShapedArray {
+            dtype: DType::F64,
+            shape: Shape { dims: vec![2, 3] },
+        };
+        let output = fj_trace::ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let original = fj_trace::make_jaxpr_fallible(
+            |xs| Ok(vec![xs[0].reduce_sum(None)?]),
+            vec![input.clone()],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let (transpose, captures) =
+            build_python_linear_transpose(&original, &[input], &[output], 1).unwrap();
+        assert_eq!(transpose.invars.len(), 1, "only the cotangent is an input");
+        assert!(captures.is_empty());
+        let values = fj_interpreters::eval_jaxpr(&transpose, &[Value::scalar_f64(2.0)]).unwrap();
+        let result = PyValue::from_value(values[0].clone());
+        assert_eq!(result.shape_dims(), vec![2, 3]);
+        assert_eq!(result.as_f64_list().unwrap(), vec![2.0; 6]);
+    }
+
+    fn run_linear_transpose_python(source: &std::ffi::CStr) {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(source, Some(&globals), None)
+                .unwrap_or_else(|error| {
+                    error.print(py);
+                    panic!("callable linear_transpose regression failed: {error}");
+                });
+        });
+    }
+
+    #[test]
+    fn python_callable_linear_transpose_uses_metadata_and_preserves_trees() {
+        run_linear_transpose_python(pyo3::ffi::c_str!(
+            r#"
+import gc
+import weakref
+
+calls = []
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+def operator(parameters, bias):
+    calls.append(1)
+    return {"prediction": matrix @ parameters["w"] + bias,
+            "summary": parameters["w"].sum(), "aux": None}
+specifications = (
+    {"w": fj.ShapeDtypeStruct((3,), "F64"),
+     "unused": [fj.ShapeDtypeStruct((2, 1), "F32"), None]},
+    fj.ShapeDtypeStruct((), "F64"),
+)
+# Construction must trace shapes without executing a primal computation.
+with fj.no_execution(True):
+    transpose = fj.linear_transpose(operator, specifications)
+cotangent = {"prediction": fj.Array.vector_f64([2, 3]), "summary": 5.0, "aux": None}
+for evaluate in (transpose, transpose.call, fj.jit(transpose)):
+    parameters, bias = evaluate(cotangent)
+    assert parameters["w"].tolist() == [19, 24, 29]
+    assert parameters["unused"][0].shape == (2, 1)
+    assert parameters["unused"][0].dtype == "F32"
+    assert parameters["unused"][0].ravel().tolist() == [0, 0]
+    assert parameters["unused"][1] is None
+    assert bias.shape == () and bias.item() == 5
+assert calls == [1], "the returned transpose must reuse its traced graph"
+
+class ShapeOnly:
+    shape = (3,)
+    dtype = "F64"
+    def __array__(self, *args, **kwargs):
+        raise AssertionError("primal data was requested")
+
+metadata = ShapeOnly()
+reference = weakref.ref(metadata)
+transpose = fj.linear_transpose(lambda x: x.reshape(1, 3).sum(axis=0), [metadata])
+del metadata
+gc.collect()
+assert reference() is None, "primal metadata objects must not be retained"
+assert transpose(fj.Array.vector_f64([2, 3, 5]))[0].tolist() == [2, 3, 5]
+
+poison = fj.Array.vector_f64([float("nan"), float("nan")])
+with fj.debug_nans(True):
+    transpose = fj.linear_transpose(lambda x: x * 2, (poison,))
+    assert transpose(fj.Array.vector_f64([3, 4]))[0].tolist() == [6, 8]
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_linear_transpose_preserves_dtypes_and_empty_spaces() {
+        run_linear_transpose_python(pyo3::ffi::c_str!(
+            r#"
+for dtype in ("BF16", "F16", "F32", "F64"):
+    transpose = fj.linear_transpose(lambda x: x * 2, (fj.ShapeDtypeStruct((2,), dtype),))
+    cotangent = fj.Array.vector_f64([3, 5]).astype(dtype)
+    for evaluate in (transpose, fj.jit(transpose)):
+        result, = evaluate(cotangent)
+        assert result.dtype == dtype and result.tolist() == [6, 10]
+
+transpose = fj.linear_transpose(
+    lambda x, y: x + y,
+    (fj.ShapeDtypeStruct((), "F32"), fj.ShapeDtypeStruct((), "F64")),
+)
+single, double = transpose(3.25)
+assert single.dtype == "F32" and single.item() == 3.25
+assert double.dtype == "F64" and double.item() == 3.25
+
+complex_cotangent = fj.Array.vector_f64([1, 3]) + fj.Array.vector_f64([2, -4]) * 1j
+for dtype in ("Complex64", "Complex128"):
+    transpose = fj.linear_transpose(
+        lambda z: z * (2 + 3j), (fj.ShapeDtypeStruct((2,), dtype),))
+    cotangent = complex_cotangent.astype(dtype)
+    for evaluate in (transpose, fj.jit(transpose)):
+        result, = evaluate(cotangent)
+        assert result.dtype == dtype and result.tolist() == [-4 + 7j, 18 + 1j]
+transpose = fj.linear_transpose(lambda x: x * (1 + 2j), (fj.ShapeDtypeStruct((), "F64"),))
+result, = transpose(3 + 4j)
+assert result.dtype == "F64" and result.item() == -5
+
+empty_outputs = ({"none": None}, [])
+transpose = fj.linear_transpose(
+    lambda p: empty_outputs,
+    ({"empty": fj.ShapeDtypeStruct((0, 2), "F32"), "scalar": 1.0},),
+)
+for evaluate in (transpose, fj.jit(transpose)):
+    result, = evaluate(empty_outputs)
+    assert result["empty"].shape == (0, 2) and result["empty"].dtype == "F32"
+    assert result["scalar"].shape == () and result["scalar"].item() == 0
+assert fj.linear_transpose(lambda: {"value": 3.0}, ())({"value": 1.0}) == ()
+assert fj.linear_transpose(lambda nothing: None, (None,))(None) == (None,)
+zero = fj.linear_transpose(lambda x: 0.0, (fj.ShapeDtypeStruct((2,), "F64"),))
+assert zero(2.0)[0].tolist() == [0, 0]
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_linear_transpose_composes_with_captured_coefficients() {
+        run_linear_transpose_python(pyo3::ffi::c_str!(
+            r#"
+specification = fj.ShapeDtypeStruct((2,), "F64")
+def apply(scale, cotangent):
+    transpose = fj.linear_transpose(lambda x: (x * scale).sum(), (specification,))
+    return transpose(cotangent)[0]
+def objective(scale):
+    return apply(scale, 3.0).square().sum()
+assert fj.jit(objective)(2.0).item() == 72
+assert fj.jit(fj.grad(objective))(2.0).item() == 72
+assert fj.jit(fj.grad(fj.grad(objective)))(2.0).item() == 36
+value, tangent = fj.jvp(objective, (2.0,), (1.0,))
+assert value.item() == 72 and tangent.item() == 72
+scales = fj.Array.vector_f64([2, 3])
+cotangents = fj.Array.vector_f64([4, 5])
+assert fj.jit(fj.vmap(apply))(scales, cotangents).tolist() == [[8, 8], [15, 15]]
+gradient = fj.jit(fj.grad(lambda s: fj.vmap(apply)(s, cotangents).sum()))(scales)
+assert gradient.tolist() == [8, 10]
+
+matrix = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+transpose = fj.linear_transpose(lambda x: matrix @ x, (fj.ShapeDtypeStruct((3,), "F64"),))
+def loss(cotangent):
+    return transpose(cotangent)[0].square().sum()
+cotangent = fj.Array.vector_f64([2, 3])
+assert fj.jit(fj.grad(loss))(cotangent).tolist() == [248, 590]
+assert fj.jit(fj.hessian(loss))(cotangent).tolist() == [[28, 64], [64, 154]]
+assert fj.jit(fj.jacfwd(lambda c: transpose(c)[0]))(cotangent).tolist() == [[1, 4], [2, 5], [3, 6]]
+
+# An enclosing tracer used as metadata contributes no numerical primal data.
+def from_tracer(weight):
+    return fj.linear_transpose(lambda x: x * weight, (weight,))(2.0)[0]
+assert fj.jit(from_tracer)(3.0).item() == 6
+assert fj.jit(fj.grad(from_tracer))(3.0).item() == 2
+"#
+        ));
+    }
+
+    #[test]
+    fn python_callable_linear_transpose_rejects_invalid_contracts_and_escaped_captures() {
+        run_linear_transpose_python(pyo3::ffi::c_str!(
+            r#"
+def rejects(kind, text, operation):
+    try:
+        operation()
+    except kind as error:
+        assert text in str(error), str(error)
+    else:
+        raise AssertionError("invalid transpose contract was accepted")
+
+scalar = fj.ShapeDtypeStruct((), "F64")
+for nonlinear in (lambda x: x*x, lambda x: x.sin()):
+    rejects(TypeError, "primal values", lambda: fj.linear_transpose(nonlinear, (scalar,)))
+for dtype in ("I32", "I64", "U32", "U64", "Bool"):
+    rejects(TypeError, "floating-point or complex", lambda: fj.linear_transpose(
+        lambda x: x, (fj.ShapeDtypeStruct((), dtype),)))
+rejects(TypeError, "output", lambda: fj.linear_transpose(lambda x: x > 0, (scalar,)))
+rejects(TypeError, "reference", lambda: fj.linear_transpose(
+    lambda x: x, (fj.ShapeDtypeStruct((), "F64", is_ref=True),)))
+rejects(TypeError, "tuple or list", lambda: fj.linear_transpose(lambda x: x, scalar))
+rejects(TypeError, "shape and dtype", lambda: fj.linear_transpose(lambda x: x, (object(),)))
+
+specification = fj.ShapeDtypeStruct((2,), "F64")
+transpose = fj.linear_transpose(lambda x: {"value": (x * 2, None)}, (specification,))
+vector = fj.Array.vector_f64([3, 4])
+for cotangent in (vector, {"wrong": (vector, None)}, {"value": [vector, None]},
+                  {"value": (fj.Array.vector_f64([1]), None)},
+                  {"value": (vector.astype("F32"), None)}):
+    for evaluate in (transpose, fj.jit(transpose)):
+        rejects(TypeError, "cotangent", lambda: evaluate(cotangent))
+valid = {"value": (vector, None)}
+with fj.no_execution(True):
+    rejects(RuntimeError, "execution is disabled", lambda: transpose(valid))
+with fj.no_tracing(True):
+    rejects(RuntimeError, "tracing is disabled", lambda: fj.linear_transpose(lambda x: x, (scalar,)))
+    assert transpose(valid)[0].tolist() == [6, 8]
+
+def broken(x):
+    raise LookupError("original transpose error")
+rejects(LookupError, "original transpose error", lambda: fj.linear_transpose(broken, (scalar,)))
+
+saved = []
+def save(weight):
+    transpose = fj.linear_transpose(lambda x: weight*x, (scalar,))
+    saved.append(transpose)
+    return transpose(2.0)[0]
+assert fj.jit(save)(3.0).item() == 6
+rejects(RuntimeError, "escaped", lambda: saved[0](2.0))
+assert fj.jit(lambda w: fj.linear_transpose(lambda x: w*x, (scalar,))(2.0)[0])(4.0).item() == 8
+"#
+        ));
     }
 
     #[test]
