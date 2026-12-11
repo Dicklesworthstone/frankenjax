@@ -1030,6 +1030,26 @@ pub(crate) fn eval_transpose(
         });
     }
 
+    let rank = match &inputs[0] {
+        Value::Scalar(_) => 0,
+        Value::Tensor(tensor) => tensor.shape.rank(),
+    };
+    if rank == 0 {
+        // Tracing encodes a rank-zero identity as an empty permutation.
+        // Preserve both scalar representations and their exact stored bits,
+        // while applying the same axis validation to Scalar and Tensor.
+        if params
+            .get("permutation")
+            .is_some_and(|raw| !raw.trim().is_empty())
+        {
+            return Err(EvalError::Unsupported {
+                primitive,
+                detail: "rank-zero transpose requires an empty permutation".to_owned(),
+            });
+        }
+        return Ok(inputs[0].clone());
+    }
+
     match &inputs[0] {
         Value::Scalar(_) => Ok(inputs[0].clone()), // scalar transpose is identity
         Value::Tensor(tensor) => {
@@ -24966,6 +24986,79 @@ mod tests {
     }
 
     // ── Transpose ──
+
+    #[test]
+    fn transpose_rank_zero_preserves_all_dtypes_and_requires_empty_permutations() {
+        for literal in [
+            Literal::Bool(true),
+            Literal::I32(i32::MIN),
+            Literal::I64(i64::MIN),
+            Literal::U32(u32::MAX),
+            Literal::U64(u64::MAX),
+            Literal::BF16Bits(0x8000),
+            Literal::F16Bits(0x7e51),
+            Literal::F32Bits(0x7fc0_1234),
+            Literal::F64Bits((-0.0_f64).to_bits()),
+            Literal::from_complex64(-0.0, f32::from_bits(0x7fc0_0042)),
+            Literal::from_complex128(-0.0, f64::from_bits(0x7ff8_0000_0000_0042)),
+        ] {
+            let scalar = Value::Scalar(literal);
+            let dtype = scalar.dtype();
+            let inputs = [
+                scalar,
+                Value::Tensor(
+                    TensorValue::new(dtype, Shape::scalar(), vec![literal]).unwrap(),
+                ),
+            ];
+            for input in &inputs {
+                for permutation in [None, Some(""), Some(" \t\n ")] {
+                    let parameters = permutation
+                        .map(|raw| params(&[("permutation", raw)]))
+                        .unwrap_or_default();
+                    let actual = eval_transpose(std::slice::from_ref(input), &parameters).unwrap();
+                    assert_eq!(&actual, input, "{literal:?}, permutation {permutation:?}");
+                }
+                for raw in ["0", "1", "-1", "0,1", ",", "0,", "[]", "invalid"] {
+                    assert!(
+                        eval_transpose(
+                            std::slice::from_ref(input),
+                            &params(&[("permutation", raw)]),
+                        )
+                        .is_err(),
+                        "rank-zero {literal:?} accepted permutation {raw:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_nonzero_rank_keeps_strict_permutation_validation() {
+        let inputs = [
+            Value::vector_f64(&[]).unwrap(),
+            Value::vector_f64(&[1.0]).unwrap(),
+            mat_f64(2, 3, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ];
+        for input in &inputs {
+            assert!(eval_transpose(std::slice::from_ref(input), &BTreeMap::new()).is_ok());
+            for raw in ["", " \t\n ", "[]", ",", "0,"] {
+                assert!(
+                    eval_transpose(
+                        std::slice::from_ref(input),
+                        &params(&[("permutation", raw)]),
+                    )
+                    .is_err(),
+                    "non-scalar input accepted permutation {raw:?}",
+                );
+            }
+        }
+        for raw in ["0,0", "0,2", "1", "-1,0", "1,0,2", "bad,0"] {
+            assert!(
+                eval_transpose(&inputs[2..], &params(&[("permutation", raw)])).is_err(),
+                "matrix accepted invalid permutation {raw:?}",
+            );
+        }
+    }
 
     #[test]
     fn transpose_2x3() {
