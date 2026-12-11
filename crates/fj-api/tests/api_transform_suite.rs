@@ -589,6 +589,198 @@ fn api_symbolic_vmap_sum_pooling_jvp_compiles_in_both_transform_orders() {
 }
 
 #[test]
+fn api_symbolic_vmap_one_hot_classification_loss_compiles_both_gradient_orders() {
+    let example = vec![
+        Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap(),
+        Value::scalar_i64(2),
+    ];
+    let loss = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let target = fj_api::nn::one_hot(&inputs[1], 3, DType::F64)?;
+            Ok(vec![inputs[0].sub_op(&target)?.square()?.reduce_sum(None)?])
+        },
+        &example,
+    )
+    .unwrap();
+    let derivative =
+        fj_api::build_grad_jaxpr_with_avals(&loss, &[0], &input_abstract_values(&example)).unwrap();
+    for shared_scores in [false, true] {
+        let args = vec![
+            if shared_scores {
+                example[0].clone()
+            } else {
+                shaped_f64(&[3, 2], &[1.0, 2.0, 2.0, 0.0, 3.0, -1.0])
+            },
+            Value::vector_i64(&[2, 0]).unwrap(),
+        ];
+        let axes = [if shared_scores { None } else { Some(1) }, Some(0)];
+        let avals = input_abstract_values(&args);
+        let batched = fj_api::batch_jaxpr_with_avals(&loss, &avals, &axes, &[Some(0)], 2).unwrap();
+        let expected_loss = if shared_scores {
+            [9.0, 13.0]
+        } else {
+            [9.0, 2.0]
+        };
+        assert_eq!(
+            jit(batched.clone()).call(args.clone()).unwrap(),
+            vec![Value::vector_f64(&expected_loss).unwrap()]
+        );
+
+        let per_example =
+            fj_api::batch_jaxpr_with_avals(&derivative, &avals, &axes, &[Some(1)], 2).unwrap();
+        let expected_lanes = if shared_scores {
+            [2.0, 0.0, 4.0, 4.0, 4.0, 6.0]
+        } else {
+            [2.0, 2.0, 4.0, 0.0, 4.0, -2.0]
+        };
+        assert_eq!(
+            jit(per_example).call(args.clone()).unwrap(),
+            vec![shaped_f64(&[3, 2], &expected_lanes)]
+        );
+
+        let total = fj_api::trace_jaxpr_for_values(
+            |inputs| {
+                Ok(vec![
+                    fj_trace::inline_jaxpr(&batched, inputs)?[0].reduce_sum(None)?,
+                ])
+            },
+            &args,
+        )
+        .unwrap();
+        let total_gradient = fj_api::build_grad_jaxpr_with_avals(&total, &[0], &avals).unwrap();
+        let expected_total = if shared_scores {
+            Value::vector_f64(&[2.0, 8.0, 10.0]).unwrap()
+        } else {
+            shaped_f64(&[3, 2], &expected_lanes)
+        };
+        assert_eq!(
+            jit(total_gradient).call(args).unwrap(),
+            vec![expected_total]
+        );
+    }
+}
+
+#[test]
+fn api_symbolic_vmap_ranking_compiles_values_and_stable_lane_local_indices() {
+    let example = vec![Value::vector_f64(&[3.0, -1.0, 3.0, 2.0]).unwrap()];
+    let ranking = fj_api::trace_jaxpr_for_values(
+        |inputs| {
+            let (values, indices) = inputs[0].top_k(2)?;
+            Ok(vec![
+                inputs[0].sort(None, false)?,
+                inputs[0].argsort(None, false)?,
+                values,
+                indices,
+                inputs[0].argmin(None)?,
+                inputs[0].argmax(None)?,
+            ])
+        },
+        &example,
+    )
+    .unwrap();
+    let args = vec![shaped_f64(
+        &[4, 2],
+        &[3.0, -3.0, -1.0, 1.0, 3.0, 5.0, 2.0, 1.0],
+    )];
+    let batched = fj_api::batch_jaxpr_with_avals(
+        &ranking,
+        &input_abstract_values(&args),
+        &[Some(1)],
+        &[Some(0); 6],
+        2,
+    )
+    .unwrap();
+    let indices = |dims: &[u32], values: &[i64]| {
+        Value::Tensor(
+            TensorValue::new_i64_values(
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                values.to_vec(),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(
+        jit(batched).call(args).unwrap(),
+        vec![
+            shaped_f64(&[2, 4], &[-1.0, 2.0, 3.0, 3.0, -3.0, 1.0, 1.0, 5.0]),
+            indices(&[2, 4], &[1, 3, 0, 2, 0, 1, 3, 2]),
+            shaped_f64(&[2, 2], &[3.0, 3.0, 5.0, 1.0]),
+            indices(&[2, 2], &[0, 2, 2, 1]),
+            indices(&[2], &[1, 0]),
+            indices(&[2], &[0, 2]),
+        ]
+    );
+
+    let empty_args = vec![shaped_f64(&[4, 0], &[])];
+    let empty = fj_api::batch_jaxpr_with_avals(
+        &ranking,
+        &input_abstract_values(&empty_args),
+        &[Some(1)],
+        &[Some(0); 6],
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        jit(empty).call(empty_args).unwrap(),
+        vec![
+            shaped_f64(&[0, 4], &[]),
+            indices(&[0, 4], &[]),
+            shaped_f64(&[0, 2], &[]),
+            indices(&[0, 2], &[]),
+            indices(&[0], &[]),
+            indices(&[0], &[]),
+        ]
+    );
+}
+
+#[test]
+fn api_symbolic_vmap_prefix_scans_and_promoted_tile_compile_both_jvp_orders() {
+    let example = vec![Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap()];
+    let args = vec![shaped_f64(&[3, 2], &[1.0, -1.0, 2.0, 2.0, 3.0, 1.0])];
+    let mut jvp_args = args.clone();
+    jvp_args.push(shaped_f64(&[3, 2], &[1.0, 0.0, 0.0, 1.0, -1.0, 2.0]));
+    // Prefixes are [1,3,6] and [-1,1,2], each tiled into two rows.
+    // Their tangents are [1,1,0] and [0,1,3], so d(2*sum(prefix²))
+    // is respectively 16 and 28.
+    let expected = vec![
+        Value::vector_f64(&[92.0, 12.0]).unwrap(),
+        Value::vector_f64(&[16.0, 28.0]).unwrap(),
+    ];
+    for associative in [false, true] {
+        let loss = fj_api::trace_jaxpr_for_values(
+            |inputs| {
+                let prefix = if associative {
+                    inputs[0].associative_scan("sum", Some(-1), false)?
+                } else {
+                    inputs[0].cumsum(None, false)?
+                };
+                Ok(vec![prefix.tile(&[2, 1])?.square()?.reduce_sum(None)?])
+            },
+            &example,
+        )
+        .unwrap();
+        let per_example =
+            fj_api::build_jvp_jaxpr_with_avals(&loss, &input_abstract_values(&example)).unwrap();
+        let before_batch = fj_api::batch_jaxpr_with_avals(
+            &per_example,
+            &input_abstract_values(&jvp_args),
+            &[Some(1); 2],
+            &[Some(0); 2],
+            2,
+        )
+        .unwrap();
+        assert_eq!(jit(before_batch).call(jvp_args.clone()).unwrap(), expected);
+        let avals = input_abstract_values(&args);
+        let batched =
+            fj_api::batch_jaxpr_with_avals(&loss, &avals, &[Some(1)], &[Some(0)], 2).unwrap();
+        let after_batch = fj_api::build_jvp_jaxpr_with_avals(&batched, &avals).unwrap();
+        assert_eq!(jit(after_batch).call(jvp_args.clone()).unwrap(), expected);
+    }
+}
+
+#[test]
 fn api_symbolic_vmap_nests_and_keeps_graph_size_independent_of_batch_length() {
     let scalar = fj_api::trace_jaxpr_for_values(
         |inputs| Ok(vec![&inputs[0] * &inputs[1]]),

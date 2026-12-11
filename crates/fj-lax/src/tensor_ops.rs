@@ -8866,7 +8866,9 @@ pub(crate) fn eval_top_k(
             output_dims[rank - 1] = k as u32;
 
             let stride = axis_size;
-            let n_slices = tensor.elements.len() / stride;
+            // An empty trailing axis admits only k=0 (validated above), so
+            // both outputs are empty regardless of the leading dimensions.
+            let n_slices = tensor.elements.len().checked_div(stride).unwrap_or(0);
 
             // Dense i64/f64 radix fast path (O(n) vs the comparison sort's
             // O(n log n)); returns None for non-dense / short axes -> generic.
@@ -35198,6 +35200,76 @@ mod tests {
             dense_t * 1e3,
             generic / dense_t
         );
+    }
+
+    #[test]
+    fn top_k_empty_axes_and_batches_preserve_typed_outputs() {
+        for dtype in [DType::F32, DType::F64, DType::I64, DType::Complex64] {
+            for dims in [
+                vec![0],
+                vec![2, 0],
+                vec![0, 4],
+                vec![0, 2, 0],
+                vec![u32::MAX, u32::MAX, 2, 0],
+            ] {
+                let input = Value::Tensor(
+                    TensorValue::new(dtype, Shape { dims: dims.clone() }, vec![]).unwrap(),
+                );
+                for k in [0, 1] {
+                    let result = super::eval_top_k(
+                        std::slice::from_ref(&input),
+                        &params(&[("k", &k.to_string())]),
+                    );
+                    if k > *dims.last().unwrap() {
+                        assert!(matches!(
+                            result,
+                            Err(crate::EvalError::Unsupported {
+                                primitive: Primitive::TopK,
+                                ..
+                            })
+                        ));
+                        continue;
+                    }
+                    let mut output_dims = dims.clone();
+                    *output_dims.last_mut().unwrap() = k;
+                    assert_eq!(
+                        result.unwrap(),
+                        vec![
+                            Value::Tensor(
+                                TensorValue::new(
+                                    dtype,
+                                    Shape {
+                                        dims: output_dims.clone()
+                                    },
+                                    vec![]
+                                )
+                                .unwrap()
+                            ),
+                            Value::Tensor(
+                                TensorValue::new(DType::I64, Shape { dims: output_dims }, vec![])
+                                    .unwrap()
+                            ),
+                        ]
+                    );
+                }
+            }
+        }
+        let input = Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape { dims: vec![2, 3] },
+                vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            )
+            .unwrap(),
+        );
+        let outputs = super::eval_top_k(&[input], &params(&[("k", "0")])).unwrap();
+        for (output, dtype) in outputs.iter().zip([DType::F64, DType::I64]) {
+            let Value::Tensor(tensor) = output else {
+                panic!("expected a tensor")
+            };
+            assert_eq!(tensor.dtype, dtype);
+            assert_eq!(tensor.shape.dims, vec![2, 0]);
+            assert!(tensor.elements.is_empty());
+        }
     }
 
     #[test]

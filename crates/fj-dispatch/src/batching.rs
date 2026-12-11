@@ -9251,6 +9251,116 @@ impl SymbolicBatchBuilder {
             Primitive::Fft | Primitive::Ifft | Primitive::Rfft | Primitive::Irfft => {
                 self.emit_equation(equation, inputs, true)
             }
+            // TopK also acts only on the trailing axis and returns both the
+            // selected values and their lane-local indices.
+            Primitive::TopK => self.emit_equation(equation, inputs, true),
+            Primitive::OneHot => {
+                adjusted.params = one_hot_params_for_leading_batch(
+                    &equation.params,
+                    input.logical_shape()?.rank(),
+                )?;
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            Primitive::Cumsum
+            | Primitive::Cumprod
+            | Primitive::Cummax
+            | Primitive::Cummin
+            | Primitive::Sort
+            | Primitive::Argsort
+            | Primitive::Argmin
+            | Primitive::Argmax => {
+                let shape = input.logical_shape()?;
+                let rank = shape.rank();
+                let indices = matches!(
+                    equation.primitive,
+                    Primitive::Argsort | Primitive::Argmin | Primitive::Argmax
+                );
+                if rank == 0 {
+                    // Scalar scans/sort are identities; scalar ordering
+                    // indices are zero. Never scan or sort the mapped axis.
+                    return if indices {
+                        Ok(vec![self.broadcast(
+                            &SymbolicBatchValue::literal(Literal::I64(0)),
+                            &[self.axis_size],
+                            &[],
+                            true,
+                        )?])
+                    } else {
+                        Ok(vec![input.clone()])
+                    };
+                }
+                let cumulative = matches!(
+                    equation.primitive,
+                    Primitive::Cumsum | Primitive::Cumprod | Primitive::Cummax | Primitive::Cummin
+                );
+                let axis = match equation.params.get("axis") {
+                    Some(raw) => symbolic_batch_axis(
+                        raw.trim().parse::<i64>().map_err(symbolic_batch_error)?,
+                        rank,
+                    )?,
+                    None if cumulative => 0,
+                    None => rank - 1,
+                };
+                if matches!(equation.primitive, Primitive::Argmin | Primitive::Argmax)
+                    && shape.dims[axis] == 0
+                {
+                    return Err(symbolic_batch_error(
+                        "argmin/argmax requires a nonempty reduction axis",
+                    ));
+                }
+                adjusted
+                    .params
+                    .insert("axis".to_owned(), (axis + 1).to_string());
+                self.emit_equation(&adjusted, inputs, true)
+            }
+            // Keep the existing scan kernel and its combine order for every
+            // supported mode. Mapping a single body also preserves its axis
+            // semantics without ever scanning across separate lanes.
+            Primitive::AssociativeScan => {
+                let mode = equation
+                    .params
+                    .get("body_op")
+                    .or_else(|| equation.params.get("mode"))
+                    .map_or("add", String::as_str);
+                if !matches!(
+                    mode,
+                    "add" | "sum" | "mul" | "prod" | "max" | "min" | "and" | "or" | "xor"
+                ) {
+                    return Err(symbolic_batch_error(format!(
+                        "unsupported associative_scan body_op: {mode}",
+                    )));
+                }
+                let rank = input.logical_shape()?.rank();
+                if rank == 0 {
+                    return Ok(vec![input.clone()]);
+                }
+                if let Some(raw) = equation.params.get("axis") {
+                    symbolic_batch_axis(
+                        raw.trim().parse::<i64>().map_err(symbolic_batch_error)?,
+                        rank,
+                    )?;
+                }
+                self.mapped_kernel(equation, inputs, outputs)
+            }
+            Primitive::Tile => {
+                let shape = input.logical_shape()?;
+                let reps = parse_param_usize_list(&equation.params, "reps")?;
+                let rank = shape.rank().max(reps.len());
+                // NumPy-style rank promotion belongs after the mapped axis.
+                // Pad both the logical shape and repetitions independently;
+                // otherwise short repetitions could accidentally tile lanes.
+                let mut promoted_shape = vec![self.axis_size];
+                promoted_shape.extend(std::iter::repeat_n(1, rank - shape.rank()));
+                promoted_shape.extend_from_slice(&shape.dims);
+                let mut promoted_reps = vec![1];
+                promoted_reps.extend(std::iter::repeat_n(1, rank - reps.len()));
+                promoted_reps.extend(reps);
+                let promoted = self.reshape(input, &promoted_shape)?;
+                adjusted
+                    .params
+                    .insert("reps".to_owned(), format_csv(&promoted_reps));
+                self.emit_equation(&adjusted, &[promoted], true)
+            }
             Primitive::ReduceSum
             | Primitive::ReduceMax
             | Primitive::ReduceMin
@@ -12306,6 +12416,373 @@ mod tests {
                 compiled(&gradient_after_batch, &args),
                 vec![expected_matrix, make_f64_tensor(&[2, 2, 1], &expected_rhs),]
             );
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_one_hot_preserves_class_axes_dtypes_and_empty_classes() {
+        let logical = [make_i64_vector(&[0, 2, -1, 3])];
+        let rows = Value::Tensor(
+            TensorValue::new_i64_values(Shape { dims: vec![2, 4] }, vec![0, 2, -1, 3, 1, 0, 2, -2])
+                .unwrap(),
+        );
+        let args = [move_batch_dim_from_front(&rows, 1).unwrap()];
+        for dtype in [
+            DType::Bool,
+            DType::I32,
+            DType::I64,
+            DType::U32,
+            DType::U64,
+            DType::BF16,
+            DType::F16,
+            DType::F32,
+            DType::F64,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            for axis in [None, Some("0"), Some("1"), Some("-1"), Some("-2")] {
+                let mut params = BTreeMap::from([
+                    ("num_classes".to_owned(), "3".to_owned()),
+                    ("dtype".to_owned(), format!("{dtype:?}")),
+                ]);
+                if let Some(axis) = axis {
+                    params.insert("axis".to_owned(), axis.to_owned());
+                }
+                let graph = symbolic_primitive_program(Primitive::OneHot, &logical, params);
+                let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+                assert_symbolic_empty_outputs(
+                    &graph,
+                    &logical,
+                    &[Value::Tensor(
+                        TensorValue::new_i64_values(Shape { dims: vec![4, 0] }, vec![]).unwrap(),
+                    )],
+                    &[Some(1)],
+                );
+                if dtype == DType::F64 && axis.is_none() {
+                    assert_eq!(
+                        fj_interpreters::eval_jaxpr(&lowered, &args).unwrap(),
+                        vec![make_f64_tensor(
+                            &[2, 4, 3],
+                            &[
+                                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                            ],
+                        )],
+                    );
+                    let nested = [Value::Tensor(
+                        TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap(),
+                    )];
+                    assert_symbolic_index_lanes(&lowered, &nested, &[Some(0)], 2);
+                }
+            }
+        }
+        let graph = symbolic_primitive_program(
+            Primitive::OneHot,
+            &logical,
+            BTreeMap::from([("num_classes".to_owned(), "0".to_owned())]),
+        );
+        assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+    }
+
+    #[test]
+    fn symbolic_batch_ordering_preserves_lane_axes_and_all_top_k_outputs() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64] {
+            let first = symbolic_numeric_tensor(
+                dtype,
+                &[2, 4],
+                &[
+                    (3.0, 0.0),
+                    (-1.0, 0.0),
+                    (3.0, 0.0),
+                    (2.0, 0.0),
+                    (0.0, 0.0),
+                    (4.0, 0.0),
+                    (0.0, 0.0),
+                    (-2.0, 0.0),
+                ],
+            );
+            let second = symbolic_numeric_tensor(
+                dtype,
+                &[2, 4],
+                &[
+                    (-3.0, 0.0),
+                    (1.0, 0.0),
+                    (5.0, 0.0),
+                    (1.0, 0.0),
+                    (2.0, 0.0),
+                    (-4.0, 0.0),
+                    (2.0, 0.0),
+                    (0.0, 0.0),
+                ],
+            );
+            let rows = Value::Tensor(TensorValue::stack_axis0(&[first.clone(), second]).unwrap());
+            let args = [move_batch_dim_from_front(&rows, 2).unwrap()];
+            for primitive in [
+                Primitive::Sort,
+                Primitive::Argsort,
+                Primitive::Argmin,
+                Primitive::Argmax,
+                Primitive::TopK,
+            ] {
+                let parameters = if primitive == Primitive::TopK {
+                    [0, 2, 4]
+                        .into_iter()
+                        .map(|k| BTreeMap::from([("k".to_owned(), k.to_string())]))
+                        .collect::<Vec<_>>()
+                } else {
+                    [None, Some("0"), Some("-2"), Some("-1")]
+                        .into_iter()
+                        .flat_map(|axis| {
+                            [false, true].into_iter().map(move |descending| {
+                                let mut params = BTreeMap::from([(
+                                    "descending".to_owned(),
+                                    descending.to_string(),
+                                )]);
+                                if let Some(axis) = axis {
+                                    params.insert("axis".to_owned(), axis.to_owned());
+                                }
+                                params
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for params in parameters {
+                    let graph =
+                        symbolic_primitive_program(primitive, std::slice::from_ref(&first), params);
+                    let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(2)], 2);
+                    assert_symbolic_empty_outputs(
+                        &graph,
+                        std::slice::from_ref(&first),
+                        &[symbolic_numeric_tensor(dtype, &[2, 4, 0], &[])],
+                        &[Some(2)],
+                    );
+                    let nested = [Value::Tensor(
+                        TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap(),
+                    )];
+                    assert_symbolic_index_lanes(&lowered, &nested, &[Some(0)], 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_prefix_scans_preserve_axes_reverse_and_combine_modes() {
+        let logical = [make_f64_tensor(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])];
+        let rows = make_f64_tensor(
+            &[2, 2, 3],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 0.0, 1.0, 3.0, -1.0, 2.0],
+        );
+        let args = [move_batch_dim_from_front(&rows, 1).unwrap()];
+        for (primitive, mode) in [
+            (Primitive::Cumsum, "sum"),
+            (Primitive::Cumprod, "prod"),
+            (Primitive::Cummax, "max"),
+            (Primitive::Cummin, "min"),
+            (Primitive::AssociativeScan, "sum"),
+            (Primitive::AssociativeScan, "prod"),
+            (Primitive::AssociativeScan, "max"),
+            (Primitive::AssociativeScan, "min"),
+        ] {
+            for axis in [None, Some("0"), Some("-2"), Some("1"), Some("-1")] {
+                for reverse in [false, true] {
+                    let mut params = BTreeMap::from([
+                        ("mode".to_owned(), mode.to_owned()),
+                        ("reverse".to_owned(), reverse.to_string()),
+                    ]);
+                    if let Some(axis) = axis {
+                        params.insert("axis".to_owned(), axis.to_owned());
+                    }
+                    let graph = symbolic_primitive_program(primitive, &logical, params);
+                    let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+                    assert_symbolic_empty_outputs(
+                        &graph,
+                        &logical,
+                        &[make_f64_tensor(&[2, 0, 3], &[])],
+                        &[Some(1)],
+                    );
+                    let nested = [Value::Tensor(
+                        TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap(),
+                    )];
+                    assert_symbolic_index_lanes(&lowered, &nested, &[Some(0)], 2);
+                }
+            }
+        }
+        let logical = [make_i64_vector(&[1, 3, 2])];
+        let args = [Value::Tensor(
+            TensorValue::new_i64_values(Shape { dims: vec![2, 3] }, vec![1, 3, 2, 4, 6, 1])
+                .unwrap(),
+        )];
+        for mode in ["and", "or", "xor"] {
+            for reverse in [false, true] {
+                let graph = symbolic_primitive_program(
+                    Primitive::AssociativeScan,
+                    &logical,
+                    BTreeMap::from([
+                        ("body_op".to_owned(), mode.to_owned()),
+                        ("reverse".to_owned(), reverse.to_string()),
+                    ]),
+                );
+                assert_symbolic_index_lanes(&graph, &args, &[Some(0)], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_tile_promotes_logical_rank_without_repeating_lanes() {
+        for (dims, reps) in [
+            (vec![], "2,3"),
+            (vec![2], "3,2"),
+            (vec![2, 2], "3"),
+            (vec![2, 2], "2,1"),
+            (vec![2], "0,2"),
+            (vec![0, 2], "3"),
+        ] {
+            let count = dims.iter().product::<u32>() as usize;
+            let data = (1..=count).map(|value| value as f64).collect::<Vec<_>>();
+            let first = make_f64_tensor(&dims, &data);
+            let second =
+                make_f64_tensor(&dims, &data.iter().map(|value| -value).collect::<Vec<_>>());
+            let rows = Value::Tensor(TensorValue::stack_axis0(&[first.clone(), second]).unwrap());
+            let axis = usize::from(!dims.is_empty());
+            let args = [move_batch_dim_from_front(&rows, axis).unwrap()];
+            let graph = symbolic_primitive_program(
+                Primitive::Tile,
+                std::slice::from_ref(&first),
+                BTreeMap::from([("reps".to_owned(), reps.to_owned())]),
+            );
+            let lowered = assert_symbolic_index_lanes(&graph, &args, &[Some(axis)], 2);
+            let mut empty_shape = dims;
+            empty_shape.insert(axis, 0);
+            assert_symbolic_empty_outputs(
+                &graph,
+                &[first],
+                &[make_f64_tensor(&empty_shape, &[])],
+                &[Some(axis)],
+            );
+            let nested = [Value::Tensor(
+                TensorValue::stack_axis0(&[args[0].clone(), args[0].clone()]).unwrap(),
+            )];
+            assert_symbolic_index_lanes(&lowered, &nested, &[Some(0)], 2);
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_scalar_scans_and_ordering_do_not_mix_lanes() {
+        let logical = [Value::scalar_f64(3.0)];
+        let args = [make_f64_tensor(&[3], &[3.0, -1.0, 2.0])];
+        for primitive in [
+            Primitive::Cumsum,
+            Primitive::Cumprod,
+            Primitive::Cummax,
+            Primitive::Cummin,
+            Primitive::Sort,
+            Primitive::Argsort,
+            Primitive::Argmin,
+            Primitive::Argmax,
+            Primitive::AssociativeScan,
+        ] {
+            let graph = symbolic_primitive_program(primitive, &logical, BTreeMap::new());
+            assert_symbolic_index_lanes(&graph, &args, &[Some(0)], 3);
+            assert_symbolic_empty_outputs(
+                &graph,
+                &logical,
+                &[make_f64_tensor(&[0], &[])],
+                &[Some(0)],
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_batch_scans_and_ordering_accept_empty_logical_axes() {
+        let logical = [make_f64_tensor(&[0, 3], &[])];
+        let args = [make_f64_tensor(&[0, 2, 3], &[])];
+        for primitive in [
+            Primitive::Cumsum,
+            Primitive::Cumprod,
+            Primitive::Cummax,
+            Primitive::Cummin,
+            Primitive::Sort,
+            Primitive::Argsort,
+            Primitive::AssociativeScan,
+            Primitive::TopK,
+        ] {
+            for axis in ["0", "1"] {
+                let params = BTreeMap::from([
+                    ("axis".to_owned(), axis.to_owned()),
+                    ("k".to_owned(), "0".to_owned()),
+                ]);
+                let graph = symbolic_primitive_program(primitive, &logical, params);
+                assert_symbolic_index_lanes(&graph, &args, &[Some(1)], 2);
+            }
+        }
+        let graph = symbolic_primitive_program(
+            Primitive::TopK,
+            &[make_f64_tensor(&[0], &[])],
+            BTreeMap::from([("k".to_owned(), "0".to_owned())]),
+        );
+        assert_symbolic_index_lanes(&graph, &[make_f64_tensor(&[2, 0], &[])], &[Some(0)], 2);
+    }
+
+    #[test]
+    fn symbolic_batch_axis_rules_reject_invalid_logical_axes_even_for_empty_batches() {
+        let logical = [make_f64_tensor(&[2, 3], &[1.0; 6])];
+        for primitive in [
+            Primitive::Cumsum,
+            Primitive::Cumprod,
+            Primitive::Cummax,
+            Primitive::Cummin,
+            Primitive::Sort,
+            Primitive::Argsort,
+            Primitive::Argmin,
+            Primitive::Argmax,
+            Primitive::AssociativeScan,
+            Primitive::OneHot,
+        ] {
+            let params = BTreeMap::from([("num_classes".to_owned(), "3".to_owned())]);
+            let mut graph = symbolic_primitive_program(primitive, &logical, params);
+            for axis in ["-4", "3", "invalid"] {
+                graph.equations[0]
+                    .params
+                    .insert("axis".to_owned(), axis.to_owned());
+                for batch in [0, 2] {
+                    let avals = [fj_core::AbstractValue {
+                        dtype: DType::F64,
+                        shape: Shape {
+                            dims: vec![batch, 2, 3],
+                        },
+                    }];
+                    assert!(
+                        batch_jaxpr_with_avals(
+                            &graph,
+                            &avals,
+                            &[Some(0)],
+                            &[Some(0)],
+                            batch as usize
+                        )
+                        .is_err(),
+                        "{primitive:?}, axis={axis}, batch={batch}"
+                    );
+                }
+            }
+        }
+        for primitive in [Primitive::Argmin, Primitive::Argmax] {
+            let graph = symbolic_primitive_program(
+                primitive,
+                &[make_f64_tensor(&[0], &[])],
+                BTreeMap::new(),
+            );
+            for batch in [0, 2] {
+                let avals = [fj_core::AbstractValue {
+                    dtype: DType::F64,
+                    shape: Shape {
+                        dims: vec![batch, 0],
+                    },
+                }];
+                assert!(
+                    batch_jaxpr_with_avals(&graph, &avals, &[Some(0)], &[Some(0)], batch as usize)
+                        .is_err()
+                );
+            }
         }
     }
 
