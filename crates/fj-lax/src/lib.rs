@@ -98,7 +98,7 @@ use arithmetic::{
     eval_cbrt, eval_clamp, eval_complex, eval_conj, eval_cos, eval_cosh, eval_digamma, eval_dot,
     eval_dot_general, eval_erf, eval_erf_inv, eval_erfc, eval_exp, eval_expm1,
     eval_float_complex_unary, eval_fma, eval_igamma, eval_igammac, eval_imag, eval_integer_pow,
-    eval_is_finite, eval_is_inf, eval_is_nan, eval_lgamma, eval_log2, eval_log_with_params,
+    eval_is_finite, eval_is_inf, eval_is_nan, eval_lgamma, eval_log_with_params, eval_log2,
     eval_logistic, eval_neg, eval_nextafter, eval_polygamma, eval_real, eval_round, eval_rsqrt,
     eval_select, eval_select_n, eval_signbit, eval_sin, eval_sinh, eval_tan, eval_tanh,
     eval_unary_elementwise_parallel, eval_unary_int_or_float, eval_zeta,
@@ -15485,12 +15485,9 @@ mod tests {
                 let input = Value::Tensor(
                     TensorValue::new_f64_values(Shape::vector(length), values.clone()).unwrap(),
                 );
-                let output = eval_primitive(
-                    primitive,
-                    std::slice::from_ref(&input),
-                    &scalar_params,
-                )
-                .unwrap();
+                let output =
+                    eval_primitive(primitive, std::slice::from_ref(&input), &scalar_params)
+                        .unwrap();
                 let tensor = output.as_tensor().unwrap();
                 assert_eq!(tensor.dtype, fj_core::DType::F64);
                 assert_eq!(tensor.shape, Shape::vector(length));
@@ -15510,12 +15507,8 @@ mod tests {
                 );
             }
             for value in [-0.0, 0.0, f64::MIN_POSITIVE, 0.125, f64::INFINITY] {
-                let output = eval_primitive(
-                    primitive,
-                    &[Value::scalar_f64(value)],
-                    &scalar_params,
-                )
-                .unwrap();
+                let output =
+                    eval_primitive(primitive, &[Value::scalar_f64(value)], &scalar_params).unwrap();
                 assert_eq!(
                     output.as_f64_scalar().unwrap().to_bits(),
                     scalar(value).to_bits()

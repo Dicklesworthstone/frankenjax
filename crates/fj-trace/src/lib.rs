@@ -6712,6 +6712,35 @@ impl TracerRef {
             .reshape(shape)
     }
 
+    /// Draw one I64 category from a nonempty vector of real logits.
+    ///
+    /// Logits may be runtime values. Scalar-libm Gumbel scores and first-index
+    /// tie handling match the native sampler, which ignores NaN scores.
+    pub fn random_categorical(&self, logits: &TracerRef) -> Result<TracerRef, TraceError> {
+        if logits.aval.shape.rank() != 1
+            || logits.aval.shape.dims[0] == 0
+            || matches!(logits.aval.dtype, DType::Complex64 | DType::Complex128)
+        {
+            return Err(TraceError::ShapeInferenceFailed {
+                primitive: Primitive::Argmax,
+                detail: "random.categorical logits must be a nonempty rank-1 real array".to_owned(),
+            });
+        }
+        let gumbel = self
+            .random_uniform(&logits.aval.shape.dims, f64::from(f32::MIN_POSITIVE), 1.0)?
+            .random_logarithm(Primitive::Log)?
+            .neg_op()?
+            .random_logarithm(Primitive::Log)?
+            .neg_op()?;
+        let scores = logits.convert_element_type(DType::F64)?.add_op(&gumbel)?;
+        let negative_infinity =
+            scores.bind_literal(fj_core::Literal::from_f64(f64::NEG_INFINITY))?;
+        scores
+            .eq(&scores)?
+            .select(&scores, &negative_infinity)?
+            .argmax(Some(0))
+    }
+
     /// Draw a permutation of `0..n` using the native stable random-key sorts.
     /// The static sort-round count grows logarithmically with `n`; sample
     /// elements are never individually unrolled into the graph.
@@ -6733,10 +6762,12 @@ impl TracerRef {
             let keys = draw_key.random_bits(&[length])?;
             let mut sorted =
                 keys.primitive_with_params(Primitive::Sort, &[&values], BTreeMap::new())?;
-            values = sorted.pop().ok_or_else(|| TraceError::ShapeInferenceFailed {
-                primitive: Primitive::Sort,
-                detail: "key-value sort did not return a permutation".to_owned(),
-            })?;
+            values = sorted
+                .pop()
+                .ok_or_else(|| TraceError::ShapeInferenceFailed {
+                    primitive: Primitive::Sort,
+                    detail: "key-value sort did not return a permutation".to_owned(),
+                })?;
         }
         Ok(values)
     }
@@ -6758,7 +6789,10 @@ impl TracerRef {
         let sign = uniform
             .binary_op_from_literal(Primitive::CopySign, fj_core::Literal::from_f64(1.0))?
             .binary_op_from_literal(Primitive::Mul, fj_core::Literal::from_f64(1.0))?;
-        let logarithm = uniform.abs()?.neg_op()?.random_logarithm(Primitive::Log1p)?;
+        let logarithm = uniform
+            .abs()?
+            .neg_op()?
+            .random_logarithm(Primitive::Log1p)?;
         sign.mul_op(&logarithm)?
             .binary_op_from_literal(Primitive::Add, fj_core::Literal::from_f64(0.0))
     }
@@ -8547,11 +8581,8 @@ mod tests {
 
     fn random_sampler_key(seed: u64) -> Value {
         Value::Tensor(
-            TensorValue::new_u32_values(
-                Shape::vector(2),
-                vec![(seed >> 32) as u32, seed as u32],
-            )
-            .unwrap(),
+            TensorValue::new_u32_values(Shape::vector(2), vec![(seed >> 32) as u32, seed as u32])
+                .unwrap(),
         )
     }
 
@@ -8607,9 +8638,7 @@ mod tests {
         for (actual, expected) in actual.iter().zip(expected) {
             assert_eq!(
                 actual,
-                &Value::Tensor(
-                    TensorValue::new_i64_values(Shape::vector(8), expected).unwrap(),
-                ),
+                &Value::Tensor(TensorValue::new_i64_values(Shape::vector(8), expected).unwrap(),),
             );
         }
         for shape in [vec![], vec![2, 3], vec![0], vec![2, 0, 3]] {
@@ -8647,13 +8676,24 @@ mod tests {
                     .map(|value| i64::MAX - 17 + value)
                     .collect::<Vec<_>>(),
             );
-            assert!(integers(&actual[2]).into_iter().all(|value| value == i64::MIN));
+            assert!(
+                integers(&actual[2])
+                    .into_iter()
+                    .all(|value| value == i64::MIN)
+            );
         }
     }
 
     #[test]
     fn traced_random_inverse_cdf_matches_scalar_arithmetic_and_empty_shapes() {
-        for shape in [vec![], vec![2, 3], vec![17], vec![2, 17], vec![0], vec![3, 0, 2]] {
+        for shape in [
+            vec![],
+            vec![2, 3],
+            vec![17],
+            vec![2, 17],
+            vec![0],
+            vec![3, 0, 2],
+        ] {
             let graph = random_sampler_program(|key| {
                 Ok(vec![
                     key.random_gumbel(&shape)?,

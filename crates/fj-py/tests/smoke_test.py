@@ -181,6 +181,45 @@ def test_extended_random_samplers():
     print("✓ integer, permutation, and inverse-CDF sampling preserve eager streams under JIT/vmap/scan")
 
 
+def test_categorical_random_sampling():
+    """Sample runtime logits through compiled batches and keyed scans."""
+    seeds = (0, 1, 42)
+    keys = fj.asarray(np.array([fj.random.key(seed) for seed in seeds], dtype=np.uint32))
+    logits_data = np.array([[0.0, 1.0, -1.0], [2.0, -1.0, 0.0], [-2.0, 0.0, 1.0]], dtype=np.float32)
+    logits = fj.asarray(logits_data)
+    sample = lambda key, scores: fj.random.categorical(key, scores)
+    compiled = fj.jit(fj.vmap(sample))
+    categories = compiled(keys, logits)
+    expected = [sample(fj.random.key(seed), row.tolist())
+                for seed, row in zip(seeds, logits_data)]
+    np.testing.assert_array_equal(np.asarray(categories), expected)
+    assert np.asarray(categories).dtype == np.dtype("int64")
+    assert fj.random.categorical(fj.random.PRNGKey(42), np.array([0.0])) == 0
+
+    changed_logits = np.roll(logits_data, 1, axis=1)
+    changed = compiled(keys, fj.asarray(changed_logits))
+    expected = [sample(fj.random.key(seed), row.tolist())
+                for seed, row in zip(seeds, changed_logits)]
+    np.testing.assert_array_equal(np.asarray(changed), expected)
+
+    def step(key, scores):
+        next_key, draw_key = fj.random.split(key)
+        return next_key, sample(draw_key, scores)
+
+    final_key, draws = fj.jit(lambda key, scores: fj.lax.scan(step, key, scores))(
+        fj.random.PRNGKey(42), logits)
+    reference_key, expected = fj.random.key(42), []
+    for row in logits_data:
+        reference_key, draw_key = fj.random.split(reference_key)
+        expected.append(sample(draw_key, row.tolist()))
+    np.testing.assert_array_equal(np.asarray(final_key), reference_key)
+    np.testing.assert_array_equal(np.asarray(draws), expected)
+    empty = compiled(fj.asarray(np.empty((0, 2), dtype=np.uint32)),
+                     fj.asarray(np.empty((0, 3), dtype=np.float32)))
+    assert empty.shape == (0,)
+    print("✓ runtime categorical logits preserve eager samples through JIT, vmap, and scan")
+
+
 def test_callable_jacobians_and_hessian():
     """Differentiate structured model parameters without flattening the API."""
     parameters = {"w": fj.asarray([1.0, 2.0]), "b": fj.asarray(3.0)}
@@ -2270,6 +2309,7 @@ if __name__ == "__main__":
     test_statistical_reductions_and_normalization()
     test_functional_random_keys()
     test_extended_random_samplers()
+    test_categorical_random_sampling()
     test_callable_jacobians_and_hessian()
     test_batched_matrix_and_fft_transforms()
     test_complex_cholesky_derivatives()

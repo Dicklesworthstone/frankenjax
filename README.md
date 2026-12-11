@@ -238,7 +238,7 @@ follows the reversed sequence, which matters for noncommutative operations.
 
 Use `fj.random.PRNGKey(seed)` for random keys that travel through transforms.
 It returns a `uint32` array with shape `(2,)`. `split`, `fold_in`, `uniform`,
-`normal`, `bernoulli`, `randint`, `permutation`, `gumbel`, `laplace`,
+`normal`, `bernoulli`, `randint`, `categorical`, `permutation`, `gumbel`, `laplace`,
 `exponential`, and `logistic` accept these keys inside `jit`, `vmap`, and `scan`:
 
 ```python
@@ -283,10 +283,16 @@ assert sorted(draws["order"].tolist()) == list(range(8))
 assert draws["indices"].shape == draws["noise"].shape == (4,)
 ```
 
+`categorical(key, logits)` accepts a nonempty one-dimensional real logits
+array. Both keys and logits can change at runtime without retracing, including
+inside `vmap` and keyed `scan` loops. It preserves the eager Gumbel-max stream
+and first-index tie handling, returning a scalar I64 array while tracing and
+a Python integer in eager calls.
+
 Dynamic `fold_in` data must be a scalar `uint32` array. The existing
 `random.key(seed)` integer tuple remains available for eager calls; use
-`PRNGKey` when passing keys as dynamic arguments. `gamma` and `categorical`
-still accept typed keys eagerly and explicitly reject traced keys.
+`PRNGKey` when passing keys as dynamic arguments. `gamma` still accepts typed
+keys eagerly and explicitly rejects traced keys.
 
 `fj.lax.while_loop(cond, body, init)` repeats while `cond(carry)` is true.
 `fj.lax.fori_loop(lower, upper, body, init)` calls `body(i, carry)` over

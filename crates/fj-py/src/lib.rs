@@ -9860,12 +9860,65 @@ fn random_randint(
 }
 
 #[pyfunction]
-fn random_categorical(key: &Bound<'_, PyAny>, logits: Vec<f64>) -> PyResult<usize> {
-    fj_api::random::categorical(
-        PythonRandomKey::from_python(key)?.concrete("categorical")?,
-        &logits,
-    )
-    .map_err(runtime_error)
+fn random_categorical(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    logits: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let key = PythonRandomKey::from_python(key)?;
+    if let Ok(logits) = logits.extract::<PyRef<'_, PyTracer>>() {
+        let key = match key {
+            PythonRandomKey::Tracer(key) => key,
+            PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => logits
+                .inner
+                .bind_constant(random_key_array(key)?.inner)
+                .map_err(trace_error_to_py_err)?,
+        };
+        let output = key
+            .random_categorical(&logits.inner)
+            .map_err(trace_error_to_py_err)?;
+        return Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any());
+    }
+    let logits = if let Ok(value) = logits.extract::<PyRef<'_, PyValue>>() {
+        value.ensure_not_deleted()?;
+        value.inner.clone()
+    } else {
+        // Keep one-element Python/NumPy sequences as vectors even when
+        // Python also permits converting them to a scalar float.
+        Value::vector_f64(&logits.extract::<Vec<f64>>()?).map_err(value_error)?
+    };
+    if fj_trace::ShapedArray::from_value(&logits).shape.rank() != 1
+        || matches!(logits.dtype(), DType::Complex64 | DType::Complex128)
+    {
+        return Err(value_error(
+            "random.categorical logits must be a rank-1 real array",
+        ));
+    }
+    match key {
+        PythonRandomKey::Tracer(key) => {
+            let logits = key.bind_constant(logits).map_err(trace_error_to_py_err)?;
+            let output = key
+                .random_categorical(&logits)
+                .map_err(trace_error_to_py_err)?;
+            Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
+        }
+        PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
+            let Value::Tensor(logits) = logits else {
+                return Err(value_error("random.categorical logits must be rank 1"));
+            };
+            let logits = logits
+                .elements
+                .iter()
+                .map(|literal| match literal {
+                    Literal::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+                    _ => literal.as_f64(),
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| value_error("random.categorical logits must be real"))?;
+            let output = fj_api::random::categorical(key, &logits).map_err(runtime_error)?;
+            Ok(output.into_pyobject(py)?.into_any().unbind())
+        }
+    }
 }
 
 #[pyfunction]
@@ -9890,7 +9943,8 @@ fn random_gumbel(py: Python<'_>, key: &Bound<'_, PyAny>, shape: Vec<u32>) -> PyR
             Ok(Py::new(py, PyTracer::from_tracer(output))?.into_any())
         }
         PythonRandomKey::Tuple(key) | PythonRandomKey::Array(key) => {
-            let output = fj_api::random::gumbel(key, Shape { dims: shape }).map_err(runtime_error)?;
+            let output =
+                fj_api::random::gumbel(key, Shape { dims: shape }).map_err(runtime_error)?;
             Ok(Py::new(py, PyValue::from_value(output))?.into_any())
         }
     }
@@ -18291,6 +18345,151 @@ for name in native[0]:
     }
 
     #[test]
+    fn python_random_categorical_accepts_dynamic_logits_and_batches() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+def draw(key, logits):
+    traces.append(1)
+    return fj.random.categorical(key, logits)
+compiled = fj.jit(draw)
+rows = (
+    [0.0, -1.0, 2.0, 0.5], [1000.0, -1000.0, -1000.0, -1000.0],
+    [float("nan"), 0.0, 1.0, -float("inf")], [float("nan")] * 4,
+    [-float("inf")] * 4, [float("inf"), 0.0, float("inf"), -float("inf")],
+    [float("nan"), float("inf"), float("inf"), -float("inf")],
+)
+for seed in (0, 42, (1 << 64) - 1):
+    key, legacy = fj.random.PRNGKey(seed), fj.random.key(seed)
+    for row in rows:
+        logits = fj.Array.vector_f64(row)
+        expected = fj.random.categorical(legacy, row)
+        assert isinstance(expected, int)
+        assert fj.random.categorical(key, logits) == expected
+        actual = compiled(key, logits)
+        assert actual.dtype == "I64" and actual.shape == () and actual.item() == expected
+assert traces == [1], "both logits and keys must remain runtime values"
+
+# Cancel the native Gumbel stream exactly. A different logarithm kernel
+# can change a score's last bits and select a different category here.
+for seed in (0, 42, (1 << 64) - 1):
+    key = fj.random.PRNGKey(seed)
+    gumbel = fj.random.gumbel(key, (17,)).tolist()
+    tied = fj.Array.vector_f64([-value for value in gumbel])
+    assert fj.random.categorical(key, tied) == 0
+    assert compiled(key, tied).item() == 0
+
+key = fj.random.PRNGKey(42)
+logits = fj.Array.vector_f64([0.0, 2.0, -1.0, 0.5]).astype("float32")
+assert compiled(key, logits).item() == fj.random.categorical(key, logits)
+for dtype in ("int64", "bool"):
+    typed = logits.astype(dtype)
+    expected = fj.random.categorical(key, typed.tolist())
+    assert compiled(key, typed).item() == fj.random.categorical(key, typed) == expected
+for captured in (key, fj.random.key(42)):
+    assert fj.jit(lambda x: fj.random.categorical(captured, x))(logits).item() == fj.random.categorical(key, logits)
+assert fj.jit(lambda k: fj.random.categorical(k, [0.0, 2.0, -1.0, 0.5]))(key).item() == fj.random.categorical(key, logits)
+
+keys = fj.Array.vector_i64([0, 0, 0, 1, 0, 42]).astype("uint32").reshape(3, 2)
+batch = fj.Array.vector_f64([0.0, 1.0, 2.0, 3.0, 2.0, 0.0, -1.0, 0.5, -1.0, 0.0, 0.0, 1.0]).reshape(3, 4)
+sample = lambda k, x: fj.random.categorical(k, x)
+expected = [fj.random.categorical(fj.random.key(seed), row) for seed, row in zip((0, 1, 42), batch.tolist())]
+assert fj.jit(fj.vmap(sample))(keys, batch).tolist() == expected
+assert fj.jit(fj.vmap(sample, in_axes=(1, 1)))(keys.T, batch.T).tolist() == expected
+assert fj.jit(fj.vmap(fj.vmap(sample)))(keys.reshape(1, 3, 2), batch.reshape(1, 3, 4)).tolist() == [expected]
+same_key = fj.jit(fj.vmap(lambda x: fj.random.categorical(key, x)))(batch)
+assert same_key.tolist() == [fj.random.categorical(key, row) for row in batch.tolist()]
+empty_keys = fj.Array.vector_i64([]).astype("uint32").reshape(0, 2)
+empty_logits = fj.Array.vector_f64([]).reshape(0, 4)
+assert fj.jit(fj.vmap(sample))(empty_keys, empty_logits).shape == (0,)
+
+for bad_logits in (
+    [], fj.Array.scalar_f64(1.0), fj.Array.vector_f64([1.0, 2.0]).reshape(1, 2),
+    fj.Array.vector_f64([1.0, 2.0]).astype("complex128"),
+):
+    for execute in (lambda x: fj.random.categorical(key, x), fj.jit(lambda x: fj.random.categorical(key, x))):
+        try:
+            execute(bad_logits)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            assert "logit" in str(exc)
+        else:
+            raise AssertionError("categorical requires a nonempty vector of real logits")
+deleted = fj.Array.vector_f64([0.0, 1.0])
+deleted.delete()
+try:
+    fj.random.categorical(key, deleted)
+except RuntimeError as exc:
+    assert "deleted" in str(exc)
+else:
+    raise AssertionError("deleted logits must not be sampled")
+assert compiled(key, logits).item() == fj.random.categorical(key, logits)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("categorical dynamic logits and batching failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_random_categorical_keyed_scans_compose() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+step_traces = []
+def step(key, logits):
+    step_traces.append(1)
+    next_key, draw_key = fj.random.split(key)
+    return next_key, fj.random.categorical(draw_key, logits)
+run = fj.jit(lambda key, logits: fj.lax.scan(step, key, logits))
+rows = [[0.0, 1.0, -1.0], [2.0, -1.0, 0.0], [-1.0, -2.0, 0.0], [0.0, 0.0, 0.0]]
+logits = fj.Array.vector_f64([x for row in rows for x in row]).reshape(4, 3)
+for seed in (0, 42):
+    native_key, expected = fj.random.key(seed), []
+    for row in rows:
+        native_key, draw_key = fj.random.split(native_key)
+        expected.append(fj.random.categorical(draw_key, row))
+    final_key, actual = run(fj.random.PRNGKey(seed), logits)
+    assert final_key.tolist() == list(native_key)
+    assert actual.dtype == "I64" and actual.tolist() == expected
+assert step_traces == [1]
+
+key = fj.random.PRNGKey(42)
+carry, empty = run(key, fj.Array.vector_f64([]).reshape(0, 3))
+assert carry.tolist() == key.tolist() and empty.shape == (0,)
+empty_keys = fj.Array.vector_i64([]).astype("uint32").reshape(0, 2)
+carry, empty = fj.jit(fj.vmap(lambda k: run(k, logits)))(empty_keys)
+assert carry.shape == (0, 2) and empty.shape == (0, 4)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("categorical keyed scan composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
     fn python_random_rejects_invalid_keys_and_unsupported_traced_distributions() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
@@ -18349,7 +18548,6 @@ for bad_key in ((-1, 0), (0, 1 << 32)):
 
 for unsupported in (
     lambda key: fj.random.gamma(key, 2.0, (2,)),
-    lambda key: fj.random.categorical(key, [0.0, 1.0]),
 ):
     try:
         fj.jit(unsupported)(key)

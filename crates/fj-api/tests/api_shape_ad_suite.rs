@@ -516,8 +516,7 @@ fn nonlinear_pooling_derivatives_preserve_empty_and_scalar_shapes() {
             let size: usize = case.shape.iter().map(|&dim| dim as usize).product();
             let values = vec![2.0; size];
             let direction = vec![-3.0; size];
-            let expected =
-                nonlinear_pooling_derivatives(&values, &direction, case.windows, "prod");
+            let expected = nonlinear_pooling_derivatives(&values, &direction, case.windows, "prod");
             let loss = nonlinear_pooling_loss(&case, dtype, "prod");
             let args = vec![tensor(dtype, case.shape, &values)];
             assert_values(
@@ -755,19 +754,11 @@ fn nonlinear_pooling_extrema_follow_jax_selector_boundaries() {
                 if values.iter().any(|value| value.is_nan()) {
                     assert!(numbers(&output[0]).iter().any(|value| value.is_nan()));
                 }
-                let direct = fj_api::jvp(
-                    &program,
-                    std::slice::from_ref(&input),
-                    &[direction],
-                )
-                .unwrap();
+                let direct =
+                    fj_api::jvp(&program, std::slice::from_ref(&input), &[direction]).unwrap();
                 assert_values(&direct.tangents[0], fixture.tangent);
 
-                let cotangent = tensor(
-                    dtype,
-                    &[fixture.cotangent.len() as u32],
-                    fixture.cotangent,
-                );
+                let cotangent = tensor(dtype, &[fixture.cotangent.len() as u32], fixture.cotangent);
                 let vjp = fj_api::build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
                 let output = jit(vjp)
                     .call(vec![input.clone(), cotangent.clone()])
@@ -822,20 +813,8 @@ fn nonlinear_pooling_preserves_half_precision_gradients_and_hvp() {
     };
     for dtype in [DType::BF16, DType::F16] {
         for (reducer, values, gradient, hvp, derivative) in [
-            (
-                "max",
-                [2.0, -1.0, 3.0],
-                [2.0, 0.0, 1.0],
-                [0.0; 3],
-                3.0,
-            ),
-            (
-                "min",
-                [2.0, -1.0, 3.0],
-                [1.0, 2.0, 0.0],
-                [0.0; 3],
-                -1.5,
-            ),
+            ("max", [2.0, -1.0, 3.0], [2.0, 0.0, 1.0], [0.0; 3], 3.0),
+            ("min", [2.0, -1.0, 3.0], [1.0, 2.0, 0.0], [0.0; 3], -1.5),
             (
                 "prod",
                 [2.0, 0.0, 3.0],
@@ -907,12 +886,7 @@ fn nonlinear_pooling_complex_product_has_bilinear_jvp_vjp_and_hvp() {
             DType::F64
         };
         let real_direction = tensor(real_dtype, &[3], &[0.5, 2.0, -0.5]);
-        let mixed = fj_api::jvp(
-            &program,
-            std::slice::from_ref(&input),
-            &[real_direction],
-        )
-        .unwrap();
+        let mixed = fj_api::jvp(&program, std::slice::from_ref(&input), &[real_direction]).unwrap();
         assert_eq!(mixed.tangents[0].dtype(), dtype);
         assert_fft_components(
             &mixed.tangents[0],
@@ -969,14 +943,9 @@ fn nonlinear_pooling_nested_vmap_commutes_with_gradient_and_hvp() {
                 dtype,
                 shape: Shape { dims: vec![3, 2] },
             }];
-            let inner_gradient = fj_api::batch_jaxpr_with_avals(
-                &gradient,
-                &inner_avals,
-                &[Some(1)],
-                &[Some(1)],
-                2,
-            )
-            .unwrap();
+            let inner_gradient =
+                fj_api::batch_jaxpr_with_avals(&gradient, &inner_avals, &[Some(1)], &[Some(1)], 2)
+                    .unwrap();
             let inner_hvp = fj_api::batch_jaxpr_with_avals(
                 &hvp,
                 &[inner_avals[0].clone(), inner_avals[0].clone()],
@@ -1000,11 +969,8 @@ fn nonlinear_pooling_nested_vmap_commutes_with_gradient_and_hvp() {
                 let mut expected_hvp = vec![0.0; values.len()];
                 for outer in 0..outer_size as usize {
                     for lane in 0..2 {
-                        let indices = [
-                            outer * 6 + lane,
-                            outer * 6 + 2 + lane,
-                            outer * 6 + 4 + lane,
-                        ];
+                        let indices =
+                            [outer * 6 + lane, outer * 6 + 2 + lane, outer * 6 + 4 + lane];
                         let expected = nonlinear_pooling_derivatives(
                             &indices.map(|index| values[index]),
                             &indices.map(|index| direction[index]),

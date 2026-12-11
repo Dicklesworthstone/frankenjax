@@ -7924,9 +7924,8 @@ fn jvp_reduce_window_select(
             let mut valid = true;
             let mut flat = 0usize;
             for axis in 0..rank {
-                let overflow = || {
-                    AdError::EvalFailed("reduce_window JVP coordinate overflow".to_owned())
-                };
+                let overflow =
+                    || AdError::EvalFailed("reduce_window JVP coordinate overflow".to_owned());
                 let coordinate = out_idx[axis]
                     .checked_mul(strides[axis])
                     .and_then(|start| {
@@ -14791,7 +14790,10 @@ impl SymbolicReduceWindowTaps {
                         ))
                     })
             };
-            input_extents.push(extent(input.shape.dims[axis] as usize, base_dilation[axis])?);
+            input_extents.push(extent(
+                input.shape.dims[axis] as usize,
+                base_dilation[axis],
+            )?);
             let window_extent = extent(window[axis], window_dilation[axis])?;
             out_dims[axis]
                 .saturating_sub(1)
@@ -15034,11 +15036,8 @@ fn emit_symbolic_reduce_window_nonlinear_jvp(
             let left = builder.emit_binary(Primitive::Mul, derivative, Atom::Var(field));
             let right =
                 builder.emit_binary(Primitive::Mul, primal.clone(), Atom::Var(tangent_field));
-            derivative = Atom::Var(builder.emit_binary(
-                Primitive::Add,
-                Atom::Var(left),
-                Atom::Var(right),
-            ));
+            derivative =
+                Atom::Var(builder.emit_binary(Primitive::Add, Atom::Var(left), Atom::Var(right)));
             primal = Atom::Var(builder.emit_binary(Primitive::Mul, primal, Atom::Var(field)));
         } else if let Some(validity) = validity {
             // JAX's select_and_gather_add retains the left key/tangent pair
@@ -15160,10 +15159,8 @@ fn emit_symbolic_reduce_window_nonlinear_pullback(
     for (tap, (field, residual)) in residuals.into_iter().enumerate().rev() {
         let field_cotangent = if product {
             // Prefix times reverse suffix excludes this tap, even at zero.
-            let contribution =
-                builder.emit_binary(Primitive::Mul, Atom::Var(remaining), residual);
-            remaining =
-                builder.emit_binary(Primitive::Mul, Atom::Var(remaining), Atom::Var(field));
+            let contribution = builder.emit_binary(Primitive::Mul, Atom::Var(remaining), residual);
+            remaining = builder.emit_binary(Primitive::Mul, Atom::Var(remaining), Atom::Var(field));
             contribution
         } else {
             let contribution = builder.emit_ternary(
@@ -15191,11 +15188,7 @@ fn emit_symbolic_reduce_window_nonlinear_pullback(
     let total = total.ok_or_else(|| {
         AdError::EvalFailed("nonlinear reduce_window transpose has no window taps".to_owned())
     })?;
-    Ok(builder.emit_unary_params(
-        Primitive::Slice,
-        Atom::Var(total),
-        taps.unpadding,
-    ))
+    Ok(builder.emit_unary_params(Primitive::Slice, Atom::Var(total), taps.unpadding))
 }
 
 /// Transpose a convolution into two compact convolutions. For one spatial axis,

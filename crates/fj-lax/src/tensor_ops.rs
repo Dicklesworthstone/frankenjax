@@ -25006,9 +25006,7 @@ mod tests {
             let dtype = scalar.dtype();
             let inputs = [
                 scalar,
-                Value::Tensor(
-                    TensorValue::new(dtype, Shape::scalar(), vec![literal]).unwrap(),
-                ),
+                Value::Tensor(TensorValue::new(dtype, Shape::scalar(), vec![literal]).unwrap()),
             ];
             for input in &inputs {
                 for permutation in [None, Some(""), Some(" \t\n ")] {
