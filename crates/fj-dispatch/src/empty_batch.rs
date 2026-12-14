@@ -25,6 +25,10 @@ enum ValueSource {
         computation: Rc<PrimitiveValues>,
         output_index: usize,
     },
+    While {
+        computation: Rc<WhileValues>,
+        output_index: usize,
+    },
     Branch {
         primitive: Primitive,
         selector: EmptyValue,
@@ -39,6 +43,16 @@ struct PrimitiveValues {
     sub_jaxprs: Vec<Jaxpr>,
     output_avals: Vec<ShapedArray>,
     values: RefCell<Option<Vec<Value>>>,
+}
+
+struct WhileValues {
+    condition: Jaxpr,
+    body: Jaxpr,
+    condition_captures: Vec<EmptyValue>,
+    body_captures: Vec<EmptyValue>,
+    carries: Vec<EmptyValue>,
+    max_iter: usize,
+    values: RefCell<Option<Vec<EmptyValue>>>,
 }
 
 fn error(detail: impl Into<String>) -> DispatchError {
@@ -66,6 +80,10 @@ impl EmptyValue {
             ValueSource::Known(value) => value.clone(),
             ValueSource::Unavailable(detail) => return Err(error(*detail)),
             ValueSource::Primitive {
+                computation,
+                output_index,
+            } => computation.output(*output_index)?,
+            ValueSource::While {
                 computation,
                 output_index,
             } => computation.output(*output_index)?,
@@ -147,6 +165,56 @@ impl PrimitiveValues {
             .ok_or_else(|| error("empty vmap unbatched output index is out of bounds"))?;
         *self.values.borrow_mut() = Some(values);
         Ok(value)
+    }
+}
+
+impl WhileValues {
+    fn output(&self, index: usize) -> Result<Value, DispatchError> {
+        if let Some(values) = self.values.borrow().as_ref() {
+            return values
+                .get(index)
+                .ok_or_else(|| error("empty vmap while output index is out of bounds"))?
+                .materialize();
+        }
+        let mut carries = self.carries.clone();
+        for _ in 0..self.max_iter {
+            let condition = infer_jaxpr(&self.condition, &self.condition_captures, &carries)?;
+            let predicate = scalar_literal(&condition[0].materialize()?)?;
+            let active = match predicate {
+                Literal::Bool(value) => value,
+                _ => {
+                    predicate.as_f64().ok_or_else(|| {
+                        error("empty vmap while condition must be boolean or numeric")
+                    })? != 0.0
+                }
+            };
+            if !active {
+                let output = carries
+                    .get(index)
+                    .ok_or_else(|| error("empty vmap while output index is out of bounds"))?
+                    .materialize()?;
+                *self.values.borrow_mut() = Some(carries);
+                return Ok(output);
+            }
+
+            let next = infer_jaxpr(&self.body, &self.body_captures, &carries)?;
+            for (carry, next) in carries.iter_mut().zip(next) {
+                if !carry.batched {
+                    // Only the shared state is real when there are no lanes.
+                    // Resolve it each iteration to avoid retaining an expanding
+                    // lazy expression graph. Mapped carries remain abstract,
+                    // so their kernels and captured values are never executed.
+                    *carry = EmptyValue::known(next.materialize()?);
+                }
+            }
+        }
+        Err(error(
+            fj_lax::EvalError::MaxIterationsExceeded {
+                primitive: Primitive::While,
+                max_iterations: self.max_iter,
+            }
+            .to_string(),
+        ))
     }
 }
 
@@ -363,6 +431,93 @@ fn infer_scan(
         .collect()
 }
 
+fn infer_while(
+    equation: &Equation,
+    inputs: &[EmptyValue],
+) -> Result<Vec<EmptyValue>, DispatchError> {
+    let input_avals: Vec<_> = inputs.iter().map(|input| input.aval.clone()).collect();
+    let output_avals = infer_equation_output_avals(equation, &input_avals)
+        .map_err(|err| error(format!("empty vmap while shape inference: {err}")))?;
+    let [condition, body] = equation.sub_jaxprs.as_slice() else {
+        return Err(error(
+            "empty vmap while requires condition and body programs",
+        ));
+    };
+    let max_iter = match equation.params.get("max_iter") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| error("empty vmap while max_iter must be a nonnegative integer"))?,
+        None => 1000,
+    };
+    let (condition_captures, state) = inputs.split_at(condition.constvars.len());
+    let (body_captures, original_carries) = state.split_at(body.constvars.len());
+    let mut carries = original_carries.to_vec();
+
+    // A mapped value can reach another carry only on a later iteration.
+    // Infer the stable layout without assuming the condition is true or
+    // executing a synthetic lane. At most one promotion per carry is needed.
+    for _ in 0..=carries.len() {
+        let outputs = infer_jaxpr(body, body_captures, &carries)?;
+        let mut changed = false;
+        for (carry, output) in carries.iter_mut().zip(outputs) {
+            if output.batched && !carry.batched {
+                carry.batched = true;
+                carry.source = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let predicates = infer_jaxpr(condition, condition_captures, &carries)?;
+    let predicate = &predicates[0];
+    if matches!(predicate.aval.dtype, DType::Complex64 | DType::Complex128) {
+        return Err(error(
+            "empty vmap while condition must be boolean or numeric",
+        ));
+    }
+    if predicate.batched {
+        // Lane-dependent termination makes even unchanged carries mapped:
+        // each lane needs to retain its value when that lane stops.
+        for carry in &mut carries {
+            carry.batched = true;
+            carry.source = None;
+        }
+    }
+
+    let computation = carries.iter().any(|carry| !carry.batched).then(|| {
+        Rc::new(WhileValues {
+            condition: condition.clone(),
+            body: body.clone(),
+            condition_captures: condition_captures.to_vec(),
+            body_captures: body_captures.to_vec(),
+            carries: carries.clone(),
+            max_iter,
+            values: RefCell::new(None),
+        })
+    });
+    Ok(output_avals
+        .into_iter()
+        .zip(carries)
+        .enumerate()
+        .map(|(output_index, (aval, carry))| EmptyValue {
+            aval,
+            batched: carry.batched,
+            source: if carry.batched {
+                None
+            } else {
+                computation.as_ref().map(|computation| {
+                    Rc::new(ValueSource::While {
+                        computation: Rc::clone(computation),
+                        output_index,
+                    })
+                })
+            },
+        })
+        .collect())
+}
+
 fn infer_conditional(
     equation: &Equation,
     inputs: &[EmptyValue],
@@ -519,6 +674,8 @@ fn infer_jaxpr(
             infer_conditional(equation, &inputs)?
         } else if equation.primitive == Primitive::Scan {
             infer_scan(equation, &inputs)?
+        } else if equation.primitive == Primitive::While {
+            infer_while(equation, &inputs)?
         } else {
             return Err(error(format!(
                 "empty vmap cannot infer {} with sub-Jaxprs without executing its body",
@@ -611,6 +768,298 @@ pub(super) fn execute_empty_vmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mixed_while_program() -> Jaxpr {
+        let condition = Jaxpr::new(
+            vec![VarId(10), VarId(11)],
+            vec![VarId(12)],
+            vec![VarId(13)],
+            vec![equation(
+                Primitive::Lt,
+                vec![Atom::Var(VarId(11)), Atom::Var(VarId(12))],
+                vec![VarId(13)],
+            )],
+        );
+        let mut mapped_kernel = equation(
+            Primitive::CustomCall,
+            vec![Atom::Var(VarId(16))],
+            vec![VarId(18)],
+        );
+        mapped_kernel.params.insert(
+            "target".to_owned(),
+            "empty_while_mapped_body_must_not_execute".to_owned(),
+        );
+        let body = Jaxpr::new(
+            vec![VarId(16), VarId(17)],
+            vec![VarId(15)],
+            vec![VarId(18), VarId(19)],
+            vec![
+                mapped_kernel,
+                equation(
+                    Primitive::Add,
+                    vec![Atom::Var(VarId(17)), Atom::Var(VarId(15))],
+                    vec![VarId(19)],
+                ),
+            ],
+        );
+        Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4), VarId(5)],
+            vec![control(
+                Primitive::While,
+                (0..4).map(|id| Atom::Var(VarId(id))).collect(),
+                vec![VarId(4), VarId(5)],
+                vec![condition, body],
+            )],
+        )
+    }
+
+    #[test]
+    fn empty_while_executes_shared_state_without_fabricating_a_mapped_lane() {
+        let program = mixed_while_program();
+        let args = vec![
+            Value::scalar_i64(3),
+            Value::scalar_i64(1),
+            empty(DType::F32, &[2, 0, 3]),
+            Value::scalar_i64(0),
+        ];
+        let axes = [
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::Batched(1),
+            AxisSpec::NotBatched,
+        ];
+        let out_axes = [AxisSpec::Batched(-1), AxisSpec::NotBatched];
+        let expected = vec![empty(DType::F32, &[2, 3, 0]), Value::scalar_i64(3)];
+        assert_eq!(
+            execute_empty_vmap(&program, &args, &axes, Some(&out_axes)).unwrap(),
+            expected,
+        );
+
+        // Exercise the public dispatch route too, including JIT markers on
+        // either side of vmap. The mapped CustomCall has no implementation;
+        // any attempt to execute even one fabricated lane would fail here.
+        for transforms in [
+            vec![fj_core::Transform::Vmap],
+            vec![fj_core::Transform::Jit, fj_core::Transform::Vmap],
+            vec![fj_core::Transform::Vmap, fj_core::Transform::Jit],
+        ] {
+            let mut ledger = fj_core::TraceTransformLedger::new(program.clone());
+            for (index, transform) in transforms.into_iter().enumerate() {
+                ledger.push_transform(transform, format!("empty-while-{index}"));
+            }
+            let response = crate::dispatch(crate::DispatchRequest {
+                mode: fj_core::CompatibilityMode::Strict,
+                ledger,
+                args: args.clone(),
+                backend: "cpu".to_owned(),
+                compile_options: BTreeMap::from([
+                    ("vmap_in_axes".to_owned(), "none,none,1,none".to_owned()),
+                    ("vmap_out_axes".to_owned(), "-1,none".to_owned()),
+                ]),
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            })
+            .unwrap();
+            assert_eq!(response.outputs, expected);
+            response.composition_proof.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_while_carry_dependencies_reach_a_fixed_point() {
+        // (a, b, c) -> (b, c, mapped_capture). The first carry becomes
+        // mapped only after three abstract iterations, even if the concrete
+        // loop condition would immediately be false.
+        let condition = Jaxpr::new(
+            vec![VarId(10), VarId(11), VarId(12)],
+            vec![],
+            vec![VarId(13)],
+            vec![equation(
+                Primitive::Copy,
+                vec![Atom::Lit(Literal::Bool(false))],
+                vec![VarId(13)],
+            )],
+        );
+        let body = Jaxpr::new(
+            vec![VarId(20), VarId(21), VarId(22)],
+            vec![VarId(23)],
+            vec![VarId(21), VarId(22), VarId(23)],
+            vec![],
+        );
+        let program = Jaxpr::new(
+            (0..4).map(VarId).collect(),
+            vec![],
+            vec![VarId(4), VarId(5), VarId(6)],
+            vec![control(
+                Primitive::While,
+                (0..4).map(|id| Atom::Var(VarId(id))).collect(),
+                vec![VarId(4), VarId(5), VarId(6)],
+                vec![condition, body],
+            )],
+        );
+        let args = [
+            empty(DType::I64, &[0]),
+            Value::scalar_i64(1),
+            Value::scalar_i64(2),
+            Value::scalar_i64(3),
+        ];
+        let axes = [
+            AxisSpec::Batched(0),
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+        ];
+        assert_eq!(
+            execute_empty_vmap(&program, &args, &axes, None).unwrap(),
+            vec![empty(DType::I64, &[0]); 3],
+        );
+        for index in 0..3 {
+            let mut out_axes = [AxisSpec::Batched(0); 3];
+            out_axes[index] = AxisSpec::NotBatched;
+            assert!(matches!(
+                execute_empty_vmap(&program, &args, &axes, Some(&out_axes)),
+                Err(DispatchError::TransformExecution(
+                    TransformExecutionError::VmapUnmappedOutputMismatch
+                )),
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_while_mapped_condition_promotes_all_carries() {
+        let mut program = mixed_while_program();
+        let condition = &mut program.equations[0].sub_jaxprs[0];
+        condition.equations[0].primitive = Primitive::Copy;
+        condition.equations[0].inputs = vec![Atom::Var(VarId(12))].into_iter().collect();
+        let args = [
+            empty(DType::Bool, &[0]),
+            Value::scalar_i64(1),
+            Value::vector_i64(&[4, 5]).unwrap(),
+            Value::scalar_i64(0),
+        ];
+        let axes = [
+            AxisSpec::Batched(0),
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+        ];
+        assert_eq!(
+            execute_empty_vmap(&program, &args, &axes, None).unwrap(),
+            vec![empty(DType::I64, &[0, 2]), empty(DType::I64, &[0])],
+        );
+        assert!(matches!(
+            execute_empty_vmap(
+                &program,
+                &args,
+                &axes,
+                Some(&[AxisSpec::Batched(0), AxisSpec::NotBatched]),
+            ),
+            Err(DispatchError::TransformExecution(
+                TransformExecutionError::VmapUnmappedOutputMismatch
+            )),
+        ));
+    }
+
+    #[test]
+    fn empty_while_is_lazy_and_enforces_iteration_limits_when_materialized() {
+        let mut program = mixed_while_program();
+        program.equations[0]
+            .params
+            .insert("max_iter".to_owned(), "2".to_owned());
+        let args = [
+            Value::scalar_i64(10),
+            Value::scalar_i64(1),
+            empty(DType::F64, &[0, 2]),
+            Value::scalar_i64(0),
+        ];
+        let axes = [
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::Batched(0),
+            AxisSpec::NotBatched,
+        ];
+        assert_eq!(
+            execute_empty_vmap(&program, &args, &axes, None).unwrap(),
+            vec![empty(DType::F64, &[0, 2]), empty(DType::I64, &[0])],
+        );
+        let failure = execute_empty_vmap(
+            &program,
+            &args,
+            &axes,
+            Some(&[AxisSpec::Batched(0), AxisSpec::NotBatched]),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("max iterations"), "{failure}");
+
+        // A false condition leaves the initial unmapped carry available and
+        // never reaches the body, including its unregistered mapped kernel.
+        let mut already_done = args;
+        already_done[3] = Value::scalar_i64(10);
+        assert_eq!(
+            execute_empty_vmap(
+                &program,
+                &already_done,
+                &axes,
+                Some(&[AxisSpec::Batched(0), AxisSpec::NotBatched]),
+            )
+            .unwrap()[1],
+            Value::scalar_i64(10),
+        );
+    }
+
+    #[test]
+    fn empty_while_checks_both_regions_and_iteration_parameters_abstractly() {
+        let args = [
+            Value::scalar_i64(3),
+            Value::scalar_i64(1),
+            empty(DType::F32, &[0, 2]),
+            Value::scalar_i64(0),
+        ];
+        let axes = [
+            AxisSpec::NotBatched,
+            AxisSpec::NotBatched,
+            AxisSpec::Batched(0),
+            AxisSpec::NotBatched,
+        ];
+        for mode in 0..6 {
+            let mut program = mixed_while_program();
+            let loop_equation = &mut program.equations[0];
+            let expected = match mode {
+                0 => {
+                    loop_equation.sub_jaxprs[1].outvars[1] = VarId(16);
+                    "preserve carry shapes and dtypes"
+                }
+                1 => {
+                    loop_equation.sub_jaxprs[0].outvars[0] = VarId(10);
+                    "condition must return one scalar"
+                }
+                2 | 3 => {
+                    loop_equation.sub_jaxprs[mode - 2]
+                        .effects
+                        .push("must_not_execute".to_owned());
+                    "effectful bodies"
+                }
+                4 => {
+                    loop_equation
+                        .params
+                        .insert("max_iter".to_owned(), "-1".to_owned());
+                    "max_iter"
+                }
+                _ => {
+                    let predicate = &mut loop_equation.sub_jaxprs[0].equations[0];
+                    predicate.primitive = Primitive::Copy;
+                    predicate.inputs = vec![Atom::Lit(Literal::from_complex64(1.0, 0.0))]
+                        .into_iter()
+                        .collect();
+                    "condition must be boolean or numeric"
+                }
+            };
+            let failure = execute_empty_vmap(&program, &args, &axes, None).unwrap_err();
+            assert!(failure.to_string().contains(expected), "{failure}");
+        }
+    }
 
     #[test]
     fn scan_mapping_propagates_through_carries_and_preserves_zero_length_carries() {
