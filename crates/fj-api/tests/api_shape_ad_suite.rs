@@ -340,6 +340,195 @@ fn traced_svd_derivatives_compose_with_jit_vmap_and_exact_hvp() {
 }
 
 #[test]
+fn complex_eigh_traced_gradients_hvp_and_vmap_match_jax_oracle() {
+    // Frozen with JAX/jaxlib 0.9.2, x64 enabled:
+    // w,v = jnp.linalg.eigh(A)
+    // L = sum([.7,-.2,1.3] * w**2) + sum(W * abs(v)**2).
+    // Both output slots contribute, while column phases cancel in the loss.
+    let data = [
+        (3.0, 0.0),
+        (0.4, 0.7),
+        (-0.2, 0.3),
+        (0.4, -0.7),
+        (1.5, 0.0),
+        (0.6, -0.4),
+        (-0.2, -0.3),
+        (0.6, 0.4),
+        (4.2, 0.0),
+    ];
+    // This direction is deliberately not Hermitian. Eigh differentiates its
+    // Hermitian projection, including zero sensitivity to imaginary diagonals.
+    let direction = [
+        (0.2, 0.4),
+        (-0.3, 0.2),
+        (0.1, -0.6),
+        (0.4, -0.5),
+        (0.7, -0.1),
+        (-0.2, 0.3),
+        (0.6, 0.2),
+        (-0.5, -0.4),
+        (-0.1, 0.9),
+    ];
+    let expected_gradient = [
+        (-0.07623327631896792, 0.0),
+        (-0.8366936776221017, -0.12580210427979277),
+        (-0.02109672336274214, -3.2116771652810554),
+        (-0.8366936776221017, 0.12580210427979277),
+        (1.7890475922083675, 0.0),
+        (2.5129784236169703, 0.6153082556656679),
+        (-0.02109672336274214, 3.2116771652810554),
+        (2.5129784236169703, -0.6153082556656679),
+        (10.07395872287579, 0.0),
+    ];
+    let expected_hvp = [
+        (-0.41617705186987064, 0.0),
+        (0.6937632449003076, 0.6882284636294819),
+        (2.704682149154621, 0.7877454537169867),
+        (0.6937632449003076, -0.6882284636294819),
+        (0.6312525475167707, 0.0),
+        (0.26052044383380357, -0.1636393612485863),
+        (2.704682149154621, -0.7877454537169867),
+        (0.26052044383380357, 0.1636393612485863),
+        (-0.6537998957309084, 0.0),
+    ];
+    for (dtype, real_dtype) in [
+        (DType::Complex64, DType::F32),
+        (DType::Complex128, DType::F64),
+    ] {
+        let loss = fj_api::make_jaxpr_fallible(
+            |inputs| {
+                let (values, vectors) = inputs[0].eigh()?;
+                let value_loss = values.square()?.mul_op(&inputs[1])?.reduce_sum(None)?;
+                let real_square = vectors.real()?.square()?;
+                let imaginary_square = vectors.imag()?.square()?;
+                let vector_loss = real_square
+                    .add_op(&imaginary_square)?
+                    .mul_op(&inputs[2])?
+                    .reduce_sum(None)?;
+                Ok(vec![value_loss.add_op(&vector_loss)?])
+            },
+            vec![
+                fj_api::ShapedArray {
+                    dtype,
+                    shape: Shape { dims: vec![3, 3] },
+                },
+                fj_api::ShapedArray {
+                    dtype: real_dtype,
+                    shape: Shape { dims: vec![3] },
+                },
+                fj_api::ShapedArray {
+                    dtype: real_dtype,
+                    shape: Shape { dims: vec![3, 3] },
+                },
+            ],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = vec![
+            fft_test_array(dtype, &[3, 3], &data),
+            tensor(real_dtype, &[3], &[0.7, -0.2, 1.3]),
+            tensor(
+                real_dtype,
+                &[3, 3],
+                &[0.0, 0.1, 0.4, 0.9, 1.6, 2.5, 3.6, 4.9, 6.4],
+            ),
+        ];
+        let avals = input_avals(&args);
+        let tolerance = if dtype == DType::Complex64 {
+            3e-5
+        } else {
+            2e-9
+        };
+        let check = |actual: &Value, expected: &[(f64, f64)]| {
+            assert_eq!(actual.dtype(), dtype);
+            actual
+                .as_tensor()
+                .unwrap()
+                .validate_dtype_consistency()
+                .unwrap();
+            assert_fft_components(actual, expected, tolerance);
+        };
+        let primal = jit(loss.clone()).call(args.clone()).unwrap();
+        assert_eq!(primal[0].dtype(), real_dtype);
+        assert!((numbers(&primal[0])[0] - 32.178992098967335).abs() < 40.0 * tolerance);
+        let gradient = grad(loss.clone()).to_grad_jaxpr_with_avals(&avals).unwrap();
+        check(
+            &jit(gradient).call(args.clone()).unwrap()[0],
+            &expected_gradient,
+        );
+        for transforms in [
+            vec![Transform::Jit, Transform::Grad],
+            vec![Transform::Grad, Transform::Jit],
+        ] {
+            let result = compose(loss.clone(), transforms)
+                .with_finite_diff_grad_fallback(false)
+                .call_with_evidence(args.clone())
+                .unwrap();
+            result.composition_proof.verify().unwrap();
+            check(&result.outputs[0], &expected_gradient);
+        }
+
+        let mut seeded = args.clone();
+        seeded.extend([
+            fft_test_array(dtype, &[3, 3], &direction),
+            tensor(real_dtype, &[3], &[0.0; 3]),
+            tensor(real_dtype, &[3, 3], &[0.0; 9]),
+        ]);
+        let forward = fj_api::build_jvp_jaxpr_with_avals(&loss, &avals).unwrap();
+        let pushed = jit(forward).call(seeded.clone()).unwrap();
+        assert_eq!(pushed[1].dtype(), real_dtype);
+        assert!((numbers(&pushed[1])[0] + 4.539827221848482).abs() < 8.0 * tolerance);
+        let hvp = hessian(loss.clone())
+            .to_hvp_jaxpr_with_avals(&avals)
+            .unwrap();
+        check(
+            &jit(hvp.clone()).call(seeded.clone()).unwrap()[0],
+            &expected_hvp,
+        );
+
+        // Conjugating A preserves this phase-invariant loss and conjugates
+        // its gradient/HVP. Two distinct complex slices share real weights.
+        let batch: Vec<_> = data
+            .into_iter()
+            .chain(data.map(|(re, im)| (re, -im)))
+            .collect();
+        let batch_direction: Vec<_> = direction
+            .into_iter()
+            .chain(direction.map(|(re, im)| (re, -im)))
+            .collect();
+        let expected_batch: Vec<_> = expected_gradient
+            .into_iter()
+            .chain(expected_gradient.map(|(re, im)| (re, -im)))
+            .collect();
+        let expected_batch_hvp: Vec<_> = expected_hvp
+            .into_iter()
+            .chain(expected_hvp.map(|(re, im)| (re, -im)))
+            .collect();
+        let mut batch_args = args;
+        batch_args[0] = fft_test_array(dtype, &[2, 3, 3], &batch);
+        let mapped = compose(loss, vec![Transform::Jit, Transform::Vmap, Transform::Grad])
+            .with_vmap_in_axes("0,none,none")
+            .with_vmap_out_axes("0")
+            .with_finite_diff_grad_fallback(false)
+            .call_with_evidence(batch_args)
+            .unwrap();
+        mapped.composition_proof.verify().unwrap();
+        assert_eq!(mapped.outputs[0].as_tensor().unwrap().shape.dims, [2, 3, 3]);
+        check(&mapped.outputs[0], &expected_batch);
+
+        seeded[0] = fft_test_array(dtype, &[2, 3, 3], &batch);
+        seeded[3] = fft_test_array(dtype, &[2, 3, 3], &batch_direction);
+        let mapped_hvp = compose(hvp, vec![Transform::Jit, Transform::Vmap])
+            .with_vmap_in_axes("0,none,none,0,none,none")
+            .with_vmap_out_axes("0")
+            .call_with_evidence(seeded)
+            .unwrap();
+        mapped_hvp.composition_proof.verify().unwrap();
+        check(&mapped_hvp.outputs[0], &expected_batch_hvp);
+    }
+}
+
+#[test]
 fn traced_pooling_reducers_match_eager_under_jit() {
     let input = Value::vector_f64(&[2.0, -3.0, 4.0, 5.0]).unwrap();
     for (reducer, expected) in [

@@ -6666,9 +6666,6 @@ fn primitive_pullback(
         // dA = V middle V^T, symmetrized
         Primitive::Eigh => {
             require_input_arity(inputs, 1)?;
-            if is_complex_dtype(inputs[0].dtype()) {
-                return Err(AdError::UnsupportedPrimitive(Primitive::Eigh));
-            }
             let recomputed;
             let outputs = if output_values.len() == 2 {
                 output_values
@@ -6681,7 +6678,7 @@ fn primitive_pullback(
                 .get(1)
                 .cloned()
                 .unwrap_or_else(|| zeros_like(&outputs[1]));
-            evaluate_real_eigh_derivative(inputs, outputs, &[g.clone(), vector_seed], true)
+            evaluate_eigh_derivative(inputs, outputs, &[g.clone(), vector_seed], true)
         }
     }
 }
@@ -12497,7 +12494,7 @@ fn jvp_rule_multi(
         // ── Eigh JVP ──
         // A = V diag(w) V^T.  dA → (dw, dV)
         // M = V^T dA V;  dw = diag(M);  dV = V (F ⊙ M)
-        Primitive::Eigh => evaluate_real_eigh_derivative(primals, primal_outputs, tangents, false),
+        Primitive::Eigh => evaluate_eigh_derivative(primals, primal_outputs, tangents, false),
         // QR uses the same dtype-preserving, composable rule as symbolic AD.
         Primitive::Qr => evaluate_qr_derivative(primals, primal_outputs, tangents, params, false),
         Primitive::Lu => evaluate_lu_derivative(primals, primal_outputs, tangents, params, false),
@@ -16545,24 +16542,65 @@ fn evaluate_svd_derivative(
     forward_with_tape(&program, &arguments).map(|(values, _, _)| values)
 }
 
-fn symbolic_real_eigh_matrix(
+fn symbolic_eigh_matrix(
     equation: &Equation,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
 ) -> Result<(u32, DType), AdError> {
-    let (n, dtype) = symbolic_square_matrix(equation, 2, var_avals)?;
-    if is_complex_dtype(dtype) {
-        return Err(AdError::UnsupportedPrimitive(Primitive::Eigh));
-    }
-    Ok((n, dtype))
+    symbolic_square_matrix(equation, 2, var_avals)
 }
 
-/// Average a real matrix with its transpose without overflowing finite equal
-/// entries or prematurely rounding subnormals to zero. Both branches have the
-/// same linear derivative; the magnitude comparisons only choose evaluation
-/// order and carry no derivative through higher-order transforms.
-fn emit_symbolic_eigh_symmetric_part(
+fn eigh_real_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Complex64 => DType::F32,
+        DType::Complex128 => DType::F64,
+        dtype => dtype,
+    }
+}
+
+/// Average a matrix with its adjoint without overflowing finite equal entries
+/// or prematurely rounding subnormals to zero. Both branches have the same
+/// real-linear derivative; magnitude comparisons only choose evaluation order
+/// and carry no derivative through higher-order transforms.
+fn emit_symbolic_eigh_hermitian_part(
     builder: &mut SymbolicJaxprBuilder,
     matrix: Atom,
+    dtype: DType,
+) -> Result<VarId, AdError> {
+    if is_complex_dtype(dtype) {
+        // Average components independently: scaling a large real part must
+        // not underflow a small imaginary part of the same complex entry.
+        let real_dtype = eigh_real_dtype(dtype);
+        let real = builder.emit_unary(Primitive::Real, matrix.clone());
+        let imaginary = builder.emit_unary(Primitive::Imag, matrix);
+        let real_transpose = builder.emit_unary(Primitive::Transpose, Atom::Var(real));
+        let imaginary_transpose = builder.emit_unary(Primitive::Transpose, Atom::Var(imaginary));
+        let negative_imaginary = builder.emit_unary(Primitive::Neg, Atom::Var(imaginary_transpose));
+        let real_average = emit_symbolic_eigh_average(
+            builder,
+            Atom::Var(real),
+            Atom::Var(real_transpose),
+            real_dtype,
+        )?;
+        let imaginary_average = emit_symbolic_eigh_average(
+            builder,
+            Atom::Var(imaginary),
+            Atom::Var(negative_imaginary),
+            real_dtype,
+        )?;
+        return Ok(builder.emit_binary(
+            Primitive::Complex,
+            Atom::Var(real_average),
+            Atom::Var(imaginary_average),
+        ));
+    }
+    let transpose = builder.emit_unary(Primitive::Transpose, matrix.clone());
+    emit_symbolic_eigh_average(builder, matrix, Atom::Var(transpose), dtype)
+}
+
+fn emit_symbolic_eigh_average(
+    builder: &mut SymbolicJaxprBuilder,
+    left: Atom,
+    right: Atom,
     dtype: DType,
 ) -> Result<VarId, AdError> {
     let maximum = match dtype {
@@ -16574,9 +16612,8 @@ fn emit_symbolic_eigh_symmetric_part(
     };
     let half = Atom::Lit(literal_from_f64_for_dtype(dtype, 0.5));
     let half_maximum = Atom::Lit(literal_from_f64_for_dtype(dtype, maximum * 0.5));
-    let transpose = builder.emit_unary(Primitive::Transpose, matrix.clone());
-    let magnitude = builder.emit_unary(Primitive::Abs, matrix.clone());
-    let transpose_magnitude = builder.emit_unary(Primitive::Abs, Atom::Var(transpose));
+    let magnitude = builder.emit_unary(Primitive::Abs, left.clone());
+    let transpose_magnitude = builder.emit_unary(Primitive::Abs, right.clone());
     let small = builder.emit_binary(Primitive::Le, Atom::Var(magnitude), half_maximum.clone());
     let transpose_small =
         builder.emit_binary(Primitive::Le, Atom::Var(transpose_magnitude), half_maximum);
@@ -16585,10 +16622,10 @@ fn emit_symbolic_eigh_symmetric_part(
         Atom::Var(small),
         Atom::Var(transpose_small),
     );
-    let sum = builder.emit_binary(Primitive::Add, matrix.clone(), Atom::Var(transpose));
+    let sum = builder.emit_binary(Primitive::Add, left.clone(), right.clone());
     let ordinary_average = builder.emit_binary(Primitive::Mul, Atom::Var(sum), half.clone());
-    let matrix_half = builder.emit_binary(Primitive::Mul, matrix, half.clone());
-    let transpose_half = builder.emit_binary(Primitive::Mul, Atom::Var(transpose), half);
+    let matrix_half = builder.emit_binary(Primitive::Mul, left, half.clone());
+    let transpose_half = builder.emit_binary(Primitive::Mul, right, half);
     let large_average = builder.emit_binary(
         Primitive::Add,
         Atom::Var(matrix_half),
@@ -16602,7 +16639,7 @@ fn emit_symbolic_eigh_symmetric_part(
     ))
 }
 
-/// Match the existing real Eigh cluster convention without dividing by zero
+/// Match the existing Eigh cluster convention without dividing by zero
 /// on the diagonal or in a repeated-eigenvalue cluster. Comparisons carry no
 /// derivative; away from the cluster boundary the reciprocal remains ordinary
 /// differentiable IR, so higher-order transforms retain the eigenvalue terms.
@@ -16650,9 +16687,10 @@ fn emit_symbolic_eigh_gap_reciprocals(
     )
 }
 
-/// Eigh acts on the symmetric real matrix space. Reuse its symbolic rules for
-/// eager JVP/VJP execution as well, preserving dtype and both result slots.
-fn evaluate_real_eigh_derivative(
+/// Eigh acts on the symmetric/Hermitian matrix space. Reuse its symbolic rules
+/// for eager JVP/VJP execution, preserving real eigenvalues, input precision,
+/// complex eigenvectors, and the bilinear cotangent convention.
+fn evaluate_eigh_derivative(
     inputs: &[Value],
     outputs: &[Value],
     seeds: &[Value],
@@ -17294,34 +17332,47 @@ fn emit_symbolic_jvp_equation(
     }
 
     if eqn.primitive == Primitive::Eigh {
-        let (n, dtype) = symbolic_real_eigh_matrix(eqn, var_avals)?;
+        let (n, dtype) = symbolic_eigh_matrix(eqn, var_avals)?;
+        // Eigh's first result is real even when its matrix and eigenvectors
+        // are complex. Matrix adjoints must follow the operand's dtype.
+        builder.const_dtype = Some(dtype);
         let vectors = Atom::Var(p_out[1]);
         if n <= 1 {
             // The only eigenvalue is the matrix entry itself. Avoid averaging
             // t with its transpose: that can overflow finite tangents or lose
             // their signed zero even though this derivative is an identity.
+            let tangent = if is_complex_dtype(dtype) {
+                Atom::Var(builder.emit_unary(Primitive::Real, t(0)))
+            } else {
+                t(0)
+            };
             let values_tangent = builder.emit_unary_params(
                 Primitive::Reshape,
-                t(0),
+                tangent,
                 BTreeMap::from([("new_shape".to_owned(), n.to_string())]),
             );
             let vectors_tangent = builder.emit_zeros_like(vectors);
             return Ok(vec![values_tangent, vectors_tangent]);
         }
-        let transpose = builder.emit_unary(Primitive::Transpose, vectors.clone());
-        let symmetric_tangent = emit_symbolic_eigh_symmetric_part(builder, t(0), dtype)?;
+        let transpose = builder.emit_matrix_adjoint(vectors.clone());
+        let symmetric_tangent = emit_symbolic_eigh_hermitian_part(builder, t(0), dtype)?;
         let left = builder.emit_binary(
             Primitive::Dot,
             Atom::Var(transpose),
             Atom::Var(symmetric_tangent),
         );
         let projected = builder.emit_binary(Primitive::Dot, Atom::Var(left), vectors.clone());
+        let real_projected = if is_complex_dtype(dtype) {
+            builder.emit_unary(Primitive::Real, Atom::Var(projected))
+        } else {
+            projected
+        };
         let diagonal = builder.emit_diagonal_mask(n);
         let diagonal_tangent = builder.emit_ternary(
             Primitive::Select,
             Atom::Var(diagonal),
-            Atom::Var(projected),
-            Atom::Lit(zero_literal_for_dtype(dtype)),
+            Atom::Var(real_projected),
+            Atom::Lit(zero_literal_for_dtype(eigh_real_dtype(dtype))),
         );
         let values_tangent = builder.emit_unary_params(
             Primitive::ReduceSum,
@@ -18505,7 +18556,8 @@ fn emit_symbolic_vjp_outputs(
     }
 
     if eqn.primitive == Primitive::Eigh {
-        let (n, dtype) = symbolic_real_eigh_matrix(eqn, var_avals)?;
+        let (n, dtype) = symbolic_eigh_matrix(eqn, var_avals)?;
+        builder.const_dtype = Some(dtype);
         if !need_input[0] || output_cotangents.iter().all(Option::is_none) {
             return Ok(vec![None]);
         }
@@ -18513,16 +18565,29 @@ fn emit_symbolic_vjp_outputs(
             // Empty/singleton eigenvectors are constant. The eigenvalue
             // pullback is a reshape, including for nonfinite vector seeds.
             let gradient = match output_cotangents[0] {
-                Some(cotangent) => builder.emit_unary_params(
-                    Primitive::Reshape,
-                    Atom::Var(cotangent),
-                    BTreeMap::from([("new_shape".to_owned(), format!("{n},{n}"))]),
-                ),
+                Some(cotangent) => {
+                    let reshaped = builder.emit_unary_params(
+                        Primitive::Reshape,
+                        Atom::Var(cotangent),
+                        BTreeMap::from([("new_shape".to_owned(), format!("{n},{n}"))]),
+                    );
+                    if is_complex_dtype(dtype) {
+                        builder.emit_unary_params(
+                            Primitive::ConvertElementType,
+                            Atom::Var(reshaped),
+                            BTreeMap::from([("new_dtype".to_owned(), format!("{dtype:?}"))]),
+                        )
+                    } else {
+                        reshaped
+                    }
+                }
                 None => builder.emit_zeros_like(p_in[0].clone()),
             };
             return Ok(vec![Some(gradient)]);
         }
         let vectors = Atom::Var(p_out[1]);
+        // The real bilinear pairing Re(sum(G * dV)) transposes V without
+        // conjugation here. Its final input cotangent has conj(V) on the left.
         let transpose = builder.emit_unary(Primitive::Transpose, vectors.clone());
         let diagonal = builder.emit_diagonal_mask(n);
         let eigenvalue_term = match output_cotangents[0] {
@@ -18548,8 +18613,7 @@ fn emit_symbolic_vjp_outputs(
             Some(cotangent) => {
                 let projected =
                     builder.emit_binary(Primitive::Dot, Atom::Var(transpose), Atom::Var(cotangent));
-                let projected_transpose =
-                    builder.emit_unary(Primitive::Transpose, Atom::Var(projected));
+                let projected_transpose = builder.emit_matrix_adjoint(Atom::Var(projected));
                 let difference = builder.emit_binary(
                     Primitive::Sub,
                     Atom::Var(projected),
@@ -18576,9 +18640,10 @@ fn emit_symbolic_vjp_outputs(
             }
             None => eigenvalue_term,
         };
-        let left = builder.emit_binary(Primitive::Dot, vectors, Atom::Var(middle));
+        let conjugate = builder.emit_matrix_conjugate(vectors);
+        let left = builder.emit_binary(Primitive::Dot, Atom::Var(conjugate), Atom::Var(middle));
         let gradient = builder.emit_binary(Primitive::Dot, Atom::Var(left), Atom::Var(transpose));
-        let symmetric = emit_symbolic_eigh_symmetric_part(builder, Atom::Var(gradient), dtype)?;
+        let symmetric = emit_symbolic_eigh_hermitian_part(builder, Atom::Var(gradient), dtype)?;
         return Ok(vec![Some(symmetric)]);
     }
 
@@ -43214,7 +43279,7 @@ mod tests {
             let mut builder = SymbolicJaxprBuilder::new(1);
             builder.const_dtype = Some(dtype);
             let output =
-                emit_symbolic_eigh_symmetric_part(&mut builder, Atom::Var(VarId(0)), dtype)
+                emit_symbolic_eigh_hermitian_part(&mut builder, Atom::Var(VarId(0)), dtype)
                     .unwrap();
             let program = Jaxpr::new(vec![VarId(0)], vec![], vec![output], builder.equations);
             let avals = symbolic_input_avals(&[matrix(&[0.0; 4])]);
@@ -43442,45 +43507,505 @@ mod tests {
                 assert_tensor_f64(&outputs[0], &[n, n], &expected);
             }
         }
-        for dtype in [DType::Complex64, DType::Complex128] {
-            let values = [(2.0, 0.0), (0.0, 1.0), (0.0, -1.0), (3.0, 0.0)];
-            let input = Value::Tensor(
-                TensorValue::new(
-                    dtype,
-                    Shape { dims: vec![2, 2] },
-                    values
-                        .into_iter()
-                        .map(|(real, imag)| match dtype {
-                            DType::Complex64 => Literal::from_complex64(real as f32, imag as f32),
-                            _ => Literal::from_complex128(real, imag),
-                        })
-                        .collect(),
-                )
-                .unwrap(),
+    }
+
+    fn eigh_complex_array(dtype: DType, shape: &[u32], values: &[(f64, f64)]) -> Value {
+        Value::Tensor(
+            TensorValue::new_complex_values(
+                dtype,
+                Shape {
+                    dims: shape.to_vec(),
+                },
+                values.to_vec(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn assert_eigh_pairs(actual: &[(f64, f64)], expected: &[(f64, f64)], tolerance: f64) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual.0 - expected.0).abs() <= tolerance * (1.0 + expected.0.abs())
+                    && (actual.1 - expected.1).abs() <= tolerance * (1.0 + expected.1.abs()),
+                "{actual:?} != {expected:?} (tolerance {tolerance})"
             );
-            let inputs = std::slice::from_ref(&input);
-            let avals = symbolic_input_avals(inputs);
-            assert!(matches!(
-                build_jvp_jaxpr_with_avals(&f, &avals),
-                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
-            ));
-            assert!(matches!(
-                build_vjp_jaxpr_with_avals(&f, &[0], &avals),
-                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
-            ));
-            assert!(matches!(
-                jvp(&f, inputs, &[ones_like(&input)]),
-                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
-            ));
-            let outputs = fj_interpreters::eval_jaxpr(&f, inputs).unwrap();
-            assert!(matches!(
-                vjp_jaxpr_multi(
-                    &f,
-                    inputs,
-                    &outputs.iter().map(ones_like).collect::<Vec<_>>()
+        }
+    }
+
+    #[test]
+    fn complex_eigh_derivatives_match_projector_finite_differences_and_bilinear_pairing() {
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1), VarId(2)],
+            vec![multi_ad_equation(Primitive::Eigh, &[0], &[1, 2])],
+        );
+        for (dtype, real_dtype) in [
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+        ] {
+            for (n, data, direction) in [
+                (
+                    2_u32,
+                    vec![(4.0, 0.0), (1.0, 0.7), (1.0, -0.7), (2.0, 0.0)],
+                    vec![(0.2, 0.0), (0.3, -0.25), (0.3, 0.25), (-0.4, 0.0)],
                 ),
-                Err(AdError::UnsupportedPrimitive(Primitive::Eigh))
+                (
+                    3,
+                    vec![
+                        (4.0, 0.0),
+                        (1.0, 0.5),
+                        (0.2, -0.4),
+                        (1.0, -0.5),
+                        (3.0, 0.0),
+                        (-0.3, 0.6),
+                        (0.2, 0.4),
+                        (-0.3, -0.6),
+                        (2.0, 0.0),
+                    ],
+                    vec![
+                        (0.4, 0.0),
+                        (-0.2, 0.3),
+                        (0.5, -0.1),
+                        (-0.2, -0.3),
+                        (-0.3, 0.0),
+                        (0.2, 0.4),
+                        (0.5, 0.1),
+                        (0.2, -0.4),
+                        (0.1, 0.0),
+                    ],
+                ),
+            ] {
+                let input = eigh_complex_array(dtype, &[n, n], &data);
+                let tangent = eigh_complex_array(dtype, &[n, n], &direction);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent.clone()])
+                        .unwrap();
+                let eager = jvp(
+                    &program,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&tangent),
+                )
+                .unwrap();
+                assert_eq!(outputs[2].dtype(), real_dtype);
+                assert_eq!(outputs[3].dtype(), dtype);
+                let tolerance = if dtype == DType::Complex64 {
+                    8e-4
+                } else {
+                    2e-7
+                };
+                for (symbolic, eager) in outputs[2..].iter().zip(&eager.tangents) {
+                    symbolic
+                        .as_tensor()
+                        .unwrap()
+                        .validate_dtype_consistency()
+                        .unwrap();
+                    assert_eigh_pairs(
+                        &extract_complex_vec(symbolic),
+                        &extract_complex_vec(eager),
+                        tolerance,
+                    );
+                }
+                let epsilon = if dtype == DType::Complex64 {
+                    5e-3
+                } else {
+                    2e-5
+                };
+                let at = |step: f64| {
+                    let shifted: Vec<_> = data
+                        .iter()
+                        .zip(&direction)
+                        .map(|(&(re, im), &(dr, di))| (re + step * dr, im + step * di))
+                        .collect();
+                    fj_interpreters::eval_jaxpr(
+                        &program,
+                        &[eigh_complex_array(dtype, &[n, n], &shifted)],
+                    )
+                    .unwrap()
+                };
+                let plus = at(epsilon);
+                let minus = at(-epsilon);
+                let expected_values: Vec<_> = tensor_f64_values(&plus[0])
+                    .iter()
+                    .zip(tensor_f64_values(&minus[0]))
+                    .map(|(plus, minus)| ((plus - minus) / (2.0 * epsilon), 0.0))
+                    .collect();
+                assert_eigh_pairs(
+                    &extract_complex_vec(&outputs[2]),
+                    &expected_values,
+                    tolerance,
+                );
+
+                // Column projectors v_i v_i^H remove the arbitrary eigenvector
+                // phase. Their derivatives still exercise every component of dV.
+                let n = n as usize;
+                let projectors = |vectors: &[(f64, f64)]| {
+                    let mut result = Vec::with_capacity(n * n * n);
+                    for column in 0..n {
+                        for row in 0..n {
+                            for other in 0..n {
+                                let rhs = vectors[other * n + column];
+                                result.push(cmul(vectors[row * n + column], (rhs.0, -rhs.1)));
+                            }
+                        }
+                    }
+                    result
+                };
+                let vectors = extract_complex_vec(&outputs[1]);
+                let vectors_dot = extract_complex_vec(&outputs[3]);
+                let mut projector_dot = Vec::with_capacity(n * n * n);
+                for column in 0..n {
+                    for row in 0..n {
+                        for other in 0..n {
+                            let rhs = vectors[other * n + column];
+                            let rhs_dot = vectors_dot[other * n + column];
+                            let first = cmul(vectors_dot[row * n + column], (rhs.0, -rhs.1));
+                            let second = cmul(vectors[row * n + column], (rhs_dot.0, -rhs_dot.1));
+                            projector_dot.push((first.0 + second.0, first.1 + second.1));
+                        }
+                    }
+                }
+                let expected_projectors: Vec<_> = projectors(&extract_complex_vec(&plus[1]))
+                    .iter()
+                    .zip(projectors(&extract_complex_vec(&minus[1])))
+                    .map(|(plus, minus)| {
+                        (
+                            (plus.0 - minus.0) / (2.0 * epsilon),
+                            (plus.1 - minus.1) / (2.0 * epsilon),
+                        )
+                    })
+                    .collect();
+                assert_eigh_pairs(&projector_dot, &expected_projectors, tolerance);
+
+                let value_weights: Vec<_> = (0..n).map(|i| 0.7 - 0.55 * i as f64).collect();
+                let vector_weights: Vec<_> = (0..n * n)
+                    .map(|i| (-0.4 + 0.13 * i as f64, 0.25 - 0.07 * i as f64))
+                    .collect();
+                let seeds = [
+                    shaped_ad_value(real_dtype, &[n as u32], &value_weights),
+                    eigh_complex_array(dtype, &[n as u32, n as u32], &vector_weights),
+                ];
+                let reverse = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                let symbolic = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[input.clone(), seeds[0].clone(), seeds[1].clone()],
+                )
+                .unwrap();
+                let eager = vjp(
+                    Primitive::Eigh,
+                    &[input],
+                    &seeds,
+                    &outputs[..2],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let expected_pairing: f64 = tensor_f64_values(&outputs[2])
+                    .iter()
+                    .zip(&value_weights)
+                    .map(|(value, seed)| value * seed)
+                    .sum::<f64>()
+                    + vectors_dot
+                        .iter()
+                        .zip(&vector_weights)
+                        .map(|(value, seed)| cmul(*value, *seed).0)
+                        .sum::<f64>();
+                for gradient in [&symbolic[0], &eager[0]] {
+                    assert_eq!(gradient.dtype(), dtype);
+                    gradient
+                        .as_tensor()
+                        .unwrap()
+                        .validate_dtype_consistency()
+                        .unwrap();
+                    let actual_pairing: f64 = extract_complex_vec(gradient)
+                        .iter()
+                        .zip(&direction)
+                        .map(|(value, tangent)| cmul(*value, *tangent).0)
+                        .sum();
+                    assert!((actual_pairing - expected_pairing).abs() < tolerance);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_eigh_spectral_projector_loss_has_exact_hvp_and_second_reverse_derivative() {
+        let mut cube = multi_ad_equation(Primitive::IntegerPow, &[1], &[3]);
+        cube.params.insert("exponent".to_owned(), "3".to_owned());
+        let mut first_component = multi_ad_equation(Primitive::Slice, &[2], &[5]);
+        first_component.params = BTreeMap::from([
+            ("start_indices".to_owned(), "0,0".to_owned()),
+            ("limit_indices".to_owned(), "1,1".to_owned()),
+        ]);
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(10)],
+            vec![
+                multi_ad_equation(Primitive::Eigh, &[0], &[1, 2]),
+                cube,
+                multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+                first_component,
+                multi_ad_equation(Primitive::Conj, &[5], &[6]),
+                multi_ad_equation(Primitive::Mul, &[5, 6], &[7]),
+                multi_ad_equation(Primitive::Real, &[7], &[8]),
+                multi_ad_equation(Primitive::ReduceSum, &[8], &[9]),
+                multi_ad_equation(Primitive::Add, &[4, 9], &[10]),
+            ],
+        );
+        // For A = [[a,b+ic],[b-ic,d]], the independent scalar expression is
+        // a^3+d^3+3(a+d)(b^2+c^2) + (1-x/r)/2, x=(a-d)/2,
+        // r=sqrt(x^2+b^2+c^2). The last term is the first entry of the
+        // lower-eigenvalue projector, so both Eigh output slots remain live.
+        let (a, d, b, c) = (4.0_f64, 2.0_f64, 1.0_f64, 0.7_f64);
+        let (da, dd, db, dc) = (0.2, -0.4, 0.3, -0.25);
+        let x = (a - d) * 0.5;
+        let dx = (da - dd) * 0.5;
+        let r = (x * x + b * b + c * c).sqrt();
+        let vector = [x, b, c];
+        let direction = [dx, db, dc];
+        let inner = x * dx + b * db + c * dc;
+        let projector_gradient = [
+            -0.5 / r + 0.5 * x * x / r.powi(3),
+            0.5 * x * b / r.powi(3),
+            0.5 * x * c / r.powi(3),
+        ];
+        let projector_hvp: [f64; 3] = std::array::from_fn(|index| {
+            (if index == 0 {
+                0.5 * inner / r.powi(3)
+            } else {
+                0.0
+            }) + 0.5 * (dx * vector[index] + x * direction[index]) / r.powi(3)
+                - 1.5 * x * inner * vector[index] / r.powi(5)
+        });
+        let g_a = 3.0 * (a * a + b * b + c * c) + 0.5 * projector_gradient[0];
+        let g_d = 3.0 * (d * d + b * b + c * c) - 0.5 * projector_gradient[0];
+        let g_b = 6.0 * (a + d) * b + projector_gradient[1];
+        let g_c = 6.0 * (a + d) * c + projector_gradient[2];
+        let h_a = 6.0 * (a * da + b * db + c * dc) + 0.5 * projector_hvp[0];
+        let h_d = 6.0 * (d * dd + b * db + c * dc) - 0.5 * projector_hvp[0];
+        let h_b = 6.0 * ((da + dd) * b + (a + d) * db) + projector_hvp[1];
+        let h_c = 6.0 * ((da + dd) * c + (a + d) * dc) + projector_hvp[2];
+        let expected_gradient = [
+            (g_a, 0.0),
+            (0.5 * g_b, -0.5 * g_c),
+            (0.5 * g_b, 0.5 * g_c),
+            (g_d, 0.0),
+        ];
+        let expected_hvp = [
+            (h_a, 0.0),
+            (0.5 * h_b, -0.5 * h_c),
+            (0.5 * h_b, 0.5 * h_c),
+            (h_d, 0.0),
+        ];
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let input = eigh_complex_array(dtype, &[2, 2], &[(a, 0.0), (b, c), (b, -c), (d, 0.0)]);
+            let tangent =
+                eigh_complex_array(dtype, &[2, 2], &[(da, 0.0), (db, dc), (db, -dc), (dd, 0.0)]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let mut gradient = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let gradient_value =
+                fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
+            let hvp = build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let hvp_value =
+                fj_interpreters::eval_jaxpr(&hvp, &[input.clone(), tangent.clone()]).unwrap();
+
+            // A second reverse pass differentiates Re(sum(grad(A) * D)).
+            let direction_var = VarId(max_var_id_in_jaxpr(&gradient) + 1);
+            let product = VarId(direction_var.0 + 1);
+            let real = VarId(direction_var.0 + 2);
+            let sum = VarId(direction_var.0 + 3);
+            gradient.invars.push(direction_var);
+            gradient.equations.push(multi_ad_equation(
+                Primitive::Mul,
+                &[gradient.outvars[0].0, direction_var.0],
+                &[product.0],
             ));
+            gradient
+                .equations
+                .push(multi_ad_equation(Primitive::Real, &[product.0], &[real.0]));
+            gradient
+                .equations
+                .push(multi_ad_equation(Primitive::ReduceSum, &[real.0], &[sum.0]));
+            gradient.outvars = vec![sum];
+            let second_inputs = [input, tangent];
+            let second =
+                build_grad_jaxpr_with_avals(&gradient, &[0], &symbolic_input_avals(&second_inputs))
+                    .unwrap();
+            let second_value = fj_interpreters::eval_jaxpr(&second, &second_inputs).unwrap();
+            let tolerance = if dtype == DType::Complex64 {
+                2e-5
+            } else {
+                2e-9
+            };
+            for (actual, expected) in [
+                (&gradient_value[0], &expected_gradient),
+                (&hvp_value[0], &expected_hvp),
+                (&second_value[0], &expected_hvp),
+            ] {
+                assert_eq!(actual.dtype(), dtype);
+                assert_eigh_pairs(&extract_complex_vec(actual), expected, tolerance);
+            }
+        }
+    }
+
+    #[test]
+    fn complex_eigh_empty_singleton_clusters_and_partial_seeds_preserve_dtypes() {
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1), VarId(2)],
+            vec![multi_ad_equation(Primitive::Eigh, &[0], &[1, 2])],
+        );
+        for (dtype, real_dtype) in [
+            (DType::Complex64, DType::F32),
+            (DType::Complex128, DType::F64),
+        ] {
+            for n in [0_u32, 1, 2] {
+                let mut data = vec![(0.0, 0.0); (n * n) as usize];
+                for row in 0..n as usize {
+                    data[row * n as usize + row] = (2.0, 0.0);
+                }
+                let input = eigh_complex_array(dtype, &[n, n], &data);
+                let tangent = eigh_complex_array(dtype, &[n, n], &vec![(3.0, 0.0); data.len()]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent]).unwrap();
+                assert_eq!(outputs[2].dtype(), real_dtype);
+                assert_eq!(outputs[3].dtype(), dtype);
+                assert_eigh_pairs(
+                    &extract_complex_vec(&outputs[2]),
+                    &vec![(3.0, 0.0); n as usize],
+                    0.0,
+                );
+                assert_eigh_pairs(
+                    &extract_complex_vec(&outputs[3]),
+                    &vec![(0.0, 0.0); data.len()],
+                    0.0,
+                );
+                let value_seed = shaped_ad_value(real_dtype, &[n], &vec![4.0; n as usize]);
+                let vector_seed = eigh_complex_array(
+                    dtype,
+                    &[n, n],
+                    &vec![(if n == 1 { f64::NAN } else { 1.0 }, 0.5); data.len()],
+                );
+                let reverse = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                let symbolic = fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[input.clone(), value_seed.clone(), vector_seed.clone()],
+                )
+                .unwrap();
+                let eager = vjp(
+                    Primitive::Eigh,
+                    std::slice::from_ref(&input),
+                    &[value_seed.clone(), vector_seed],
+                    &outputs[..2],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                // The primitive VJP also accepts a missing vector cotangent,
+                // with or without a supplied primal factorization.
+                let partial = vjp(
+                    Primitive::Eigh,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&value_seed),
+                    &[],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let expected: Vec<_> = data.iter().map(|&(re, im)| (2.0 * re, 2.0 * im)).collect();
+                for actual in [&symbolic[0], &eager[0], &partial[0]] {
+                    assert_eq!(actual.dtype(), dtype);
+                    assert_eigh_pairs(&extract_complex_vec(actual), &expected, 0.0);
+                }
+                if n == 1 {
+                    let extreme = if dtype == DType::Complex64 {
+                        3e38
+                    } else {
+                        1e308
+                    };
+                    for real in [extreme, -0.0] {
+                        let tangent = eigh_complex_array(dtype, &[1, 1], &[(real, 7.0)]);
+                        let value_seed = shaped_ad_value(real_dtype, &[1], &[real]);
+                        let vector_seed =
+                            eigh_complex_array(dtype, &[1, 1], &[(f64::NAN, f64::NAN)]);
+                        let pushed =
+                            fj_interpreters::eval_jaxpr(&forward, &[input.clone(), tangent])
+                                .unwrap();
+                        let pulled = fj_interpreters::eval_jaxpr(
+                            &reverse,
+                            &[input.clone(), value_seed.clone(), vector_seed],
+                        )
+                        .unwrap();
+                        let expected = tensor_f64_values(&value_seed)[0];
+                        assert_eq!(
+                            tensor_f64_values(&pushed[2])[0].to_bits(),
+                            expected.to_bits()
+                        );
+                        let actual = extract_complex_vec(&pulled[0])[0];
+                        assert_eq!(actual.0.to_bits(), expected.to_bits());
+                        assert_eq!(actual.1, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_eigh_hermitian_projection_preserves_component_extremes_and_derivatives() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let (maximum, minimum) = if dtype == DType::Complex64 {
+                (f64::from(f32::MAX), f64::from(f32::from_bits(1)))
+            } else {
+                (f64::MAX, f64::from_bits(1))
+            };
+            let mut builder = SymbolicJaxprBuilder::new(1);
+            builder.const_dtype = Some(dtype);
+            let output =
+                emit_symbolic_eigh_hermitian_part(&mut builder, Atom::Var(VarId(0)), dtype)
+                    .unwrap();
+            let program = Jaxpr::new(vec![VarId(0)], vec![], vec![output], builder.equations);
+            let avals =
+                symbolic_input_avals(&[eigh_complex_array(dtype, &[2, 2], &[(0.0, 0.0); 4])]);
+            let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let seed = eigh_complex_array(
+                dtype,
+                &[2, 2],
+                &[(1.0, 0.5), (2.0, 0.75), (4.0, -0.25), (3.0, -0.2)],
+            );
+            let projected_seed = [(1.0, 0.0), (3.0, 0.5), (3.0, -0.5), (3.0, 0.0)];
+            for values in [
+                [
+                    (maximum, 0.0),
+                    (maximum, minimum),
+                    (maximum, -minimum),
+                    (minimum, 0.0),
+                ],
+                [
+                    (minimum, 0.0),
+                    (minimum, maximum),
+                    (minimum, -maximum),
+                    (-0.0, 0.0),
+                ],
+            ] {
+                let input = eigh_complex_array(dtype, &[2, 2], &values);
+                let projected =
+                    fj_interpreters::eval_jaxpr(&program, std::slice::from_ref(&input)).unwrap();
+                assert_eq!(projected[0].dtype(), dtype);
+                for (actual, expected) in extract_complex_vec(&projected[0]).iter().zip(&values) {
+                    assert_eq!(actual.0.to_bits(), expected.0.to_bits());
+                    assert_eq!(actual.1.to_bits(), expected.1.to_bits());
+                }
+                let pushed =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), seed.clone()]).unwrap();
+                let pulled = fj_interpreters::eval_jaxpr(&reverse, &[input, seed.clone()]).unwrap();
+                assert_eigh_pairs(&extract_complex_vec(&pushed[1]), &projected_seed, 1e-7);
+                assert_eigh_pairs(&extract_complex_vec(&pulled[0]), &projected_seed, 1e-7);
+            }
         }
     }
 
