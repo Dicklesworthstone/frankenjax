@@ -5706,6 +5706,361 @@ fn py_asarray(
     Py::new(py, PyValue::from_value(Value::Tensor(value))).map(Py::into_any)
 }
 
+fn array_operand_input(
+    obj: &Bound<'_, PyAny>,
+    requested: Option<DType>,
+) -> PyResult<PythonTraceInput> {
+    if let Some(input) = native_array_input(obj, requested)? {
+        return Ok(input);
+    }
+    let dtype = requested.map(|dtype| {
+        pyo3::types::PyString::new(obj.py(), numpy_dtype_name(dtype))
+            .into_any()
+            .unbind()
+    });
+    let array = py_asarray(obj.py(), obj, dtype, None)?;
+    PythonTraceInput::from_python(array.bind(obj.py()))
+}
+
+/// Only builtin numbers are weak scalars. NumPy scalars and rank-zero arrays
+/// carry a strong dtype even when they inherit from Python's numeric classes.
+fn array_weak_scalar_dtype(obj: &Bound<'_, PyAny>, array_dtype: Option<DType>) -> Option<DType> {
+    let py = obj.py();
+    let object_type = obj.get_type();
+    if object_type.is(&py.get_type::<PyBool>()) {
+        Some(DType::Bool)
+    } else if object_type.is(&py.get_type::<PyInt>()) {
+        Some(match array_dtype {
+            None | Some(DType::Bool) => DType::I64,
+            Some(dtype) => dtype,
+        })
+    } else if object_type.is(&py.get_type::<PyFloat>()) {
+        Some(Value::Scalar(python_float_literal(0.0, array_dtype)).dtype())
+    } else if object_type.is(&py.get_type::<PyComplex>()) {
+        Some(match array_dtype {
+            Some(DType::BF16 | DType::F16 | DType::F32 | DType::Complex64) => DType::Complex64,
+            _ => DType::Complex128,
+        })
+    } else {
+        None
+    }
+}
+
+/// Close the distinct strong dtypes under the existing pairwise promotion
+/// rules, then choose the type that absorbs the complete closure. The shared
+/// table is not associative (I64/F32/Complex64 is one example), so a left fold
+/// can lose precision depending on operand order. Preserve those pairwise
+/// contracts here without changing the global table to JAX's current lattice.
+/// There are only 11 dtypes: deduplication is linear in the operand count and
+/// closure considers at most 55 distinct pairs, including newly added types.
+fn common_array_dtype(dtypes: impl IntoIterator<Item = DType>) -> PyResult<Option<DType>> {
+    let mut closure = Vec::new();
+    for dtype in dtypes {
+        if !closure.contains(&dtype) {
+            closure.push(dtype);
+        }
+    }
+    if closure.is_empty() {
+        return Ok(None);
+    }
+    let mut next = 0;
+    while next < closure.len() {
+        for previous in 0..next {
+            let promoted = fj_lax::promote_dtype_public(closure[previous], closure[next]);
+            if !closure.contains(&promoted) {
+                closure.push(promoted);
+            }
+        }
+        next += 1;
+    }
+    closure
+        .iter()
+        .copied()
+        .find(|&candidate| {
+            closure
+                .iter()
+                .all(|&dtype| fj_lax::promote_dtype_public(candidate, dtype) == candidate)
+        })
+        .map(Some)
+        .ok_or_else(|| value_error("array operand dtypes have no common promotion result"))
+}
+
+/// Resolve a common dtype before converting any weak scalar. This keeps F32
+/// arrays beside Python floats in F32, while a later F64 operand prevents an
+/// earlier scalar from being rounded to half precision or narrowed to I32.
+fn promoted_array_operands(
+    objects: &[Bound<'_, PyAny>],
+    requested: Option<DType>,
+) -> PyResult<Vec<PythonTraceInput>> {
+    let parsed = objects
+        .iter()
+        .map(|obj| {
+            if array_weak_scalar_dtype(obj, None).is_some() {
+                Ok(None)
+            } else {
+                array_operand_input(obj, requested).map(Some)
+            }
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let mut dtype = if requested.is_some() {
+        requested
+    } else {
+        common_array_dtype(parsed.iter().flatten().map(|input| input.aval().dtype))?
+    };
+    if requested.is_none() {
+        for (obj, input) in objects.iter().zip(&parsed) {
+            if input.is_none()
+                && let Some(scalar_dtype) = array_weak_scalar_dtype(obj, dtype)
+            {
+                dtype = Some(dtype.map_or(scalar_dtype, |current| {
+                    fj_lax::promote_dtype_public(current, scalar_dtype)
+                }));
+            }
+        }
+    }
+    let dtype = dtype.unwrap_or(DType::F64);
+    objects
+        .iter()
+        .zip(parsed)
+        .map(|(obj, input)| match input {
+            Some(input) => native_array_cast(input, dtype),
+            None => array_operand_input(obj, Some(dtype)),
+        })
+        .collect()
+}
+
+fn array_operation_output(py: Python<'_>, input: PythonTraceInput) -> PyResult<Py<PyAny>> {
+    match input {
+        PythonTraceInput::Value(value) => {
+            check_debug_nans_infs(std::slice::from_ref(&value))?;
+            Py::new(py, PyValue::from_value(value)).map(Py::into_any)
+        }
+        PythonTraceInput::Tracer(tracer) => {
+            Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any)
+        }
+    }
+}
+
+fn array_flatten(input: PythonTraceInput) -> PyResult<PythonTraceInput> {
+    let count = input
+        .aval()
+        .shape
+        .element_count()
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or_else(|| value_error("flattened array exceeds the supported dimension range"))?;
+    update_reshape(input, &[count])
+}
+
+/// A single array denotes its leading-axis slices. Moving that axis and
+/// reshaping expresses the whole join without tracing one slice per row.
+fn join_single_array(
+    mut input: PythonTraceInput,
+    axis: Option<isize>,
+    stack: bool,
+) -> PyResult<PythonTraceInput> {
+    let dims = input.aval().shape.dims;
+    let Some(&count) = dims.first() else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "joining a single array requires a leading axis",
+        ));
+    };
+    if count == 0 {
+        return Err(value_error("need at least one array to join"));
+    }
+    if !stack && axis.is_none() {
+        return array_flatten(input);
+    }
+    if !stack && dims.len() == 1 {
+        return Err(value_error(
+            "zero-dimensional arrays cannot be concatenated",
+        ));
+    }
+    let rank = dims.len() - usize::from(!stack);
+    let axis = normalize_axis(axis.unwrap_or(0), rank)?;
+    if axis != 0 {
+        let mut permutation = (1..=axis).collect::<Vec<_>>();
+        permutation.push(0);
+        permutation.extend(axis + 1..dims.len());
+        input = index_primitive(
+            fj_core::Primitive::Transpose,
+            &[input],
+            [(
+                "permutation".to_owned(),
+                index_dimensions_param(&permutation),
+            )]
+            .into(),
+        )?;
+    }
+    if stack {
+        return Ok(input);
+    }
+    let mut shape = dims[1..].to_vec();
+    shape[axis] = shape[axis]
+        .checked_mul(count)
+        .ok_or_else(|| value_error("concatenated axis exceeds the supported dimension range"))?;
+    update_reshape(input, &shape)
+}
+
+fn join_python_arrays(
+    arrays: &Bound<'_, PyAny>,
+    axis: Option<isize>,
+    requested: Option<DType>,
+    stack: bool,
+) -> PyResult<PythonTraceInput> {
+    if arrays.is_instance_of::<PyDict>()
+        || arrays.is_instance_of::<PySet>()
+        || arrays.is_instance_of::<PyFrozenSet>()
+        || arrays.is_instance_of::<pyo3::types::PyString>()
+        || arrays.is_instance_of::<PyBytes>()
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "arrays must be an array or a sequence of numerical arrays",
+        ));
+    }
+    if arrays.extract::<PyRef<'_, PyTracer>>().is_ok()
+        || arrays.extract::<PyRef<'_, PyValue>>().is_ok()
+        || (arrays.hasattr("shape")? && arrays.hasattr("dtype")?)
+    {
+        return join_single_array(array_operand_input(arrays, requested)?, axis, stack);
+    }
+    let objects = arrays.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+    if objects.is_empty() {
+        return Err(value_error("need at least one array to join"));
+    }
+    let mut inputs = promoted_array_operands(&objects, requested)?;
+    let shape = inputs[0].aval().shape;
+    let axis = if stack {
+        let axis = normalize_axis(axis.unwrap_or(0), shape.rank() + 1)?;
+        if inputs.iter().any(|input| input.aval().shape != shape) {
+            return Err(value_error("all arrays must have the same shape for stack"));
+        }
+        let mut expanded_shape = shape.dims;
+        expanded_shape.insert(axis, 1);
+        inputs = inputs
+            .into_iter()
+            .map(|input| update_reshape(input, &expanded_shape))
+            .collect::<PyResult<Vec<_>>>()?;
+        axis
+    } else if let Some(axis) = axis {
+        if shape.rank() == 0 {
+            return Err(value_error(
+                "zero-dimensional arrays cannot be concatenated",
+            ));
+        }
+        let axis = normalize_axis(axis, shape.rank())?;
+        for input in &inputs {
+            let other = input.aval().shape;
+            if other.rank() != shape.rank()
+                || other
+                    .dims
+                    .iter()
+                    .zip(&shape.dims)
+                    .enumerate()
+                    .any(|(index, (left, right))| index != axis && left != right)
+            {
+                return Err(value_error(format!(
+                    "concatenate requires equal shapes except along axis {axis}; got {:?} and {:?}",
+                    shape.dims, other.dims,
+                )));
+            }
+        }
+        axis
+    } else {
+        inputs = inputs
+            .into_iter()
+            .map(array_flatten)
+            .collect::<PyResult<Vec<_>>>()?;
+        0
+    };
+    index_primitive(
+        fj_core::Primitive::Concatenate,
+        &inputs,
+        [("dimension".to_owned(), axis.to_string())].into(),
+    )
+}
+
+/// Join arrays along an existing axis, or flatten them first with axis=None.
+#[pyfunction(name = "concatenate", signature = (arrays, axis=Some(0), dtype=None))]
+fn py_concatenate(
+    py: Python<'_>,
+    arrays: &Bound<'_, PyAny>,
+    axis: Option<isize>,
+    dtype: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let requested = array_requested_dtype(py, dtype.as_ref().map(|dtype| dtype.bind(py)))?;
+    array_operation_output(py, join_python_arrays(arrays, axis, requested, false)?)
+}
+
+/// Join equally shaped arrays along a new axis.
+#[pyfunction(name = "stack", signature = (arrays, axis=0, out=None, dtype=None))]
+fn py_stack(
+    py: Python<'_>,
+    arrays: &Bound<'_, PyAny>,
+    axis: isize,
+    out: Option<Py<PyAny>>,
+    dtype: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if out.is_some_and(|out| !out.bind(py).is_none()) {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "the out argument to stack is not supported; arrays are immutable",
+        ));
+    }
+    let requested = array_requested_dtype(py, dtype.as_ref().map(|dtype| dtype.bind(py)))?;
+    array_operation_output(py, join_python_arrays(arrays, Some(axis), requested, true)?)
+}
+
+/// Select values after broadcasting the condition and both branches. Nonzero
+/// numerical conditions are true, including nonzero imaginary components.
+#[pyfunction(name = "where", signature = (condition, x, y))]
+fn py_where(
+    py: Python<'_>,
+    condition: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let condition = array_operand_input(condition, None)?;
+    let mut inputs = promoted_array_operands(&[x.clone(), y.clone()], None)?;
+    inputs.insert(0, native_array_cast(condition, DType::Bool)?);
+    let rank = inputs
+        .iter()
+        .map(|input| input.aval().shape.rank())
+        .max()
+        .unwrap_or(0);
+    let mut shape = vec![1; rank];
+    for input in &inputs {
+        let dims = input.aval().shape.dims;
+        for (target, &source) in shape.iter_mut().rev().zip(dims.iter().rev()) {
+            if *target == 1 {
+                *target = source;
+            } else if source != 1 && source != *target {
+                return Err(value_error(format!(
+                    "where operands cannot be broadcast together: {:?}",
+                    inputs
+                        .iter()
+                        .map(|input| input.aval().shape.dims)
+                        .collect::<Vec<_>>(),
+                )));
+            }
+        }
+    }
+    let inputs = inputs
+        .into_iter()
+        .map(|input| {
+            // Select already broadcasts scalars, avoiding expanded masks and
+            // full-size constant buffers for the common where(mask, x, 0).
+            if input.aval().shape.rank() == 0 {
+                Ok(input)
+            } else {
+                update_broadcast(input, &shape)
+            }
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    array_operation_output(
+        py,
+        index_primitive(fj_core::Primitive::Select, &inputs, Default::default())?,
+    )
+}
+
 fn literal_from_numpy_bytes(dtype: DType, bytes: &[u8]) -> PyResult<Literal> {
     fn fixed<const N: usize>(bytes: &[u8]) -> PyResult<[u8; N]> {
         bytes
@@ -13238,6 +13593,9 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(make_jaxpr_add_one, m)?)?;
     m.add_function(wrap_pyfunction!(py_jit_tree, m)?)?;
     m.add_function(wrap_pyfunction!(py_asarray, m)?)?;
+    m.add_function(wrap_pyfunction!(py_concatenate, m)?)?;
+    m.add_function(wrap_pyfunction!(py_stack, m)?)?;
+    m.add_function(wrap_pyfunction!(py_where, m)?)?;
     m.add_function(wrap_pyfunction!(py_einsum, m)?)?;
     m.add_function(wrap_pyfunction!(py_grad_entry, m)?)?;
     m.add_function(wrap_pyfunction!(py_jvp, m)?)?;
@@ -15367,6 +15725,394 @@ assert captured.tolist() == [3.0, 4.0] and not captured.is_deleted()
         });
     }
 
+    #[test]
+    fn python_array_join_selection_execute_without_numpy() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import builtins
+from _thread import get_ident
+original_import = builtins.__import__
+guard_thread = get_ident()
+def native_only(name, *args, **kwargs):
+    if get_ident() == guard_thread and (name == 'numpy' or name.startswith('numpy.')):
+        raise AssertionError('native array operations must not import NumPy')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = native_only
+try:
+    # Python imports can release the GIL. Other Rust test threads must retain
+    # their normal import behavior while this thread rejects every NumPy import.
+    try:
+        __import__('numpy')
+    except AssertionError as error:
+        assert 'must not import NumPy' in str(error)
+    else:
+        raise AssertionError('the native-only import guard was not active')
+    a = fj.asarray([[1., 2.], [3., 4.]], dtype='float32')
+    b = fj.asarray([[5.], [6.]], dtype='float32')
+    assert fj.concatenate((a, b), axis=-1).tolist() == [[1., 2., 5.], [3., 4., 6.]]
+    assert fj.concatenate(([1, 2], [3], []), dtype=int).tolist() == [1, 2, 3]
+    assert fj.concatenate((a, 9., b), axis=None).tolist() == [1., 2., 3., 4., 9., 5., 6.]
+    assert fj.concatenate((a, 9., b), axis=None).dtype == 'F32'
+    assert fj.stack((1, 2, 3)).tolist() == [1, 2, 3]
+    assert fj.stack((a, -a), axis=-1).tolist() == [[[1., -1.], [2., -2.]], [[3., -3.], [4., -4.]]]
+    assert fj.stack((a, a), axis=1, dtype='float64').shape == (2, 2, 2)
+    assert fj.stack((a, a), dtype='float64').dtype == 'F64'
+    assert fj.where([[True], [False]], a, [10., 20.]).tolist() == [[1., 2.], [10., 20.]]
+    assert fj.where([[0.], [2.]], a, 0.5).dtype == 'F32'
+    assert fj.where([[0.], [2.]], a, 0.5).tolist() == [[0.5, 0.5], [3., 4.]]
+
+    # Supplying an array directly means joining its leading-axis slices.
+    cube = fj.asarray([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+    assert fj.concatenate(cube).tolist() == [[1, 2], [3, 4], [5, 6], [7, 8]]
+    assert fj.concatenate(cube, axis=-1).tolist() == [[1, 2, 5, 6], [3, 4, 7, 8]]
+    assert fj.concatenate(cube, axis=None).tolist() == list(range(1, 9))
+    assert fj.stack(cube, axis=-1).tolist() == [[[1, 5], [2, 6]], [[3, 7], [4, 8]]]
+    assert fj.stack(fj.asarray([1, 2]), axis=-1).tolist() == [1, 2]
+    for operation, expected in (
+        (lambda x: fj.concatenate(x, axis=1), [[1, 2, 5, 6], [3, 4, 7, 8]]),
+        (lambda x: fj.stack(x, axis=2), [[[1, 5], [2, 6]], [[3, 7], [4, 8]]]),
+    ):
+        assert fj.jit(operation)(cube).tolist() == expected
+        program = fj.make_jaxpr(operation, [cube])
+        assert not any(name in program.primitives for name in ('slice', 'gather'))
+
+    empty = fj.asarray([], dtype='float32').reshape(2, 0, 3)
+    for operation, shape in (
+        (lambda x: fj.concatenate((x, x), axis=0), (4, 0, 3)),
+        (lambda x: fj.concatenate((x, x), axis=1), (2, 0, 3)),
+        (lambda x: fj.concatenate((x, x), axis=None), (0,)),
+        (lambda x: fj.stack((x, x), axis=-1), (2, 0, 3, 2)),
+        (lambda x: fj.stack(x, axis=1), (0, 2, 3)),
+        (lambda x: fj.concatenate(x, axis=1), (0, 6)),
+        (lambda x: fj.where(fj.asarray([True, False]).reshape(2, 1, 1), x, 0.), (2, 0, 3)),
+        (lambda x: fj.where(x, fj.asarray([1., 2., 3.], dtype='float32'), 0.), (2, 0, 3)),
+    ):
+        for result in (operation(empty), fj.jit(operation)(empty)):
+            assert result.shape == shape and result.dtype == 'F32'
+            assert result.size == 0 and result.tobytes() == b''
+finally:
+    builtins.__import__ = original_import
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("native array join and selection failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_array_join_selection_preserve_dtype_bits_and_weak_scalars() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+import struct
+from itertools import permutations
+for dtype, values in (
+    ('bool', [False, True]),
+    ('int32', [-(1 << 31), (1 << 31) - 1]),
+    ('int64', [-(1 << 63), (1 << 63) - 1]),
+    ('uint32', [0, (1 << 32) - 1]),
+    ('uint64', [(1 << 53) + 1, (1 << 64) - 1]),
+    ('bfloat16', [-0., 1.5]), ('float16', [-0., 1.5]),
+    ('float32', [-0., 1.5]), ('float64', [-0., 1.5]),
+    ('complex64', [1. + 2.j, -3. + 4.j]),
+    ('complex128', [1. + 2.j, -3. + 4.j]),
+):
+    a = fj.asarray(values, dtype=dtype)
+    for operation, shape in (
+        (lambda x: fj.concatenate((x, x)), (4,)),
+        (lambda x: fj.stack((x, x)), (2, 2)),
+    ):
+        for result in (operation(a), fj.jit(operation)(a)):
+            assert result.dtype == a.dtype and result.shape == shape
+            assert result.tobytes() == a.tobytes() * 2
+    for select in (lambda x: fj.where([True, False], x, x[::-1]),
+                   fj.jit(lambda x: fj.where([True, False], x, x[::-1]))):
+        result = select(a)
+        assert result.dtype == a.dtype and result.tolist() == [values[0], values[0]]
+
+# Preserve the existing pairwise dtype contracts for every operand ordering.
+# I64 + Complex64 requires Complex128 here, although the current JAX lattice
+# uses Complex64. A float operand must not hide that I64 requirement. The
+# I32/U32 case also checks a dtype introduced by promotion closure itself.
+stack_three = lambda a, b, c: fj.stack((a, b, c))
+concatenate_three = lambda a, b, c: fj.concatenate((a, b, c))
+compiled_stack = fj.jit(stack_three)
+compiled_concatenate = fj.jit(concatenate_three)
+for dtypes, values, expected_dtype in (
+    (('int64', 'float32', 'complex64'), (16777217, 0., 1j), 'Complex128'),
+    (('uint64', 'float32', 'complex64'), ((1 << 40) + 1, 0., 1j), 'Complex128'),
+    (('int32', 'uint32', 'complex64'), (16777217, (1 << 32) - 1, 1j), 'Complex128'),
+    (('float16', 'float32', 'complex64'), (1., 0., 1j), 'Complex64'),
+):
+    scalars = tuple(fj.asarray(value, dtype=dtype) for value, dtype in zip(values, dtypes))
+    vectors = tuple(value.reshape(1) for value in scalars)
+    for order in permutations(range(3)):
+        scalar_args = tuple(scalars[index] for index in order)
+        vector_args = tuple(vectors[index] for index in order)
+        expected = [complex(values[index]) for index in order]
+        for result in (stack_three(*scalar_args), compiled_stack(*scalar_args),
+                       concatenate_three(*vector_args), compiled_concatenate(*vector_args)):
+            assert result.dtype == expected_dtype, (dtypes, order, result.dtype)
+            assert result.tolist() == expected, (dtypes, order, result.tolist())
+
+f32 = fj.asarray([1., 2.], dtype='float32')
+for operation in (
+    lambda x: fj.where([True, False], x, 0.5),
+    lambda x: fj.where([False, True], 0.5, x),
+    lambda x: fj.concatenate((x, 0.5), axis=None),
+    lambda x: fj.stack((x[0], 0.5, True, 2)),
+):
+    assert operation(f32).dtype == 'F32'
+    assert fj.jit(operation)(f32).dtype == 'F32'
+for dtype in ('float16', 'bfloat16'):
+    scalar = fj.asarray(1., dtype=dtype)
+    assert fj.stack((scalar, 2.)).dtype == scalar.dtype
+    value = 1. + 2.**-25
+    result = fj.stack((scalar, value, fj.asarray(3., dtype='float64')))
+    assert result.dtype == 'F64' and result.tolist() == [1., value, 3.]
+    result = fj.jit(lambda x: fj.stack((scalar, value, x)))(fj.asarray(3.))
+    assert result.dtype == 'F64' and result.tolist() == [1., value, 3.]
+wide = (1 << 40) + 1
+result = fj.stack((fj.asarray(1, dtype='int32'), wide, 0.5))
+assert result.dtype == 'F64' and result.tolist() == [1., float(wide), 0.5]
+assert fj.where(True, fj.asarray(1 + 2j, dtype='complex64'), 3j).dtype == 'Complex64'
+assert fj.where(False, fj.asarray(1 + 2j, dtype='complex64'), 3j).item() == 3j
+assert fj.where(True, fj.asarray(True), 2).dtype == 'I64'
+assert fj.where(False, fj.asarray(2, dtype='int32'), 0.5).item() == 0.5
+
+for conditions, expected in (
+    ([-0., 0., 1.5, -2., float('nan'), float('inf')], [0, 0, 1, 1, 1, 1]),
+    ([0j, complex(-0., 0.), 2j, -3 + 0j, complex(0., float('nan'))], [0, 0, 1, 1, 1]),
+):
+    condition = fj.asarray(conditions)
+    for select in (lambda c: fj.where(c, 1, 0), fj.jit(lambda c: fj.where(c, 1, 0))):
+        assert select(condition).tolist() == expected
+assert fj.where(1j, 7., -2.).item() == 7.
+
+nan = struct.unpack('=d', struct.pack('=Q', 0x7ff8000000001234))[0]
+special = fj.asarray([-0., nan])
+assert fj.concatenate((special, special)).tobytes() == special.tobytes() * 2
+selected = fj.where([True, False], special, special[::-1])
+assert selected.tobytes() == struct.pack('=dd', -0., -0.)
+selected = fj.jit(lambda x: fj.where([False, True], x[::-1], x))(special)
+assert selected.tobytes() == struct.pack('=QQ', 0x8000000000000000, 0x8000000000000000)
+assert math.isnan(fj.where(True, special, 1.).tolist()[1])
+assert fj.where(True, special, 1.).tobytes() == special.tobytes()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("array join/selection precision contracts failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_array_join_selection_compose_with_transforms() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def features(x):
+    paired = fj.stack((x, x*x), axis=-1)
+    joined = fj.concatenate((paired, x.reshape(-1, 1)), axis=-1)
+    return fj.where(x.reshape(-1, 1) > 0., joined, 0.)
+
+traces = []
+@fj.jit
+def compiled(x):
+    traces.append(1)
+    return features(x)
+x = fj.asarray([-2., 0.5, 3.], dtype='float32')
+y = fj.asarray([1., -2., 4.], dtype='float32')
+expected_x = [[0., 0., 0.], [0.5, 0.25, 0.5], [3., 9., 3.]]
+expected_y = [[1., 1., 1.], [0., 0., 0.], [4., 16., 4.]]
+assert features(x).tolist() == compiled(x).tolist() == expected_x
+assert compiled(y).tolist() == expected_y and traces == [1]
+assert compiled(x).dtype == 'F32'
+primitives = fj.make_jaxpr(features, [x]).primitives
+assert all(name in primitives for name in ('concatenate', 'broadcast_in_dim', 'select'))
+loss = lambda x: features(x).sum()
+for derivative in (fj.grad(loss), fj.jit(fj.grad(loss))):
+    assert derivative(x).tolist() == [0., 3., 8.]
+    assert derivative(y).tolist() == [4., 0., 10.]
+    assert derivative(x).dtype == 'F32'
+assert fj.jit(fj.hessian(loss))(x).tolist() == [[0., 0., 0.], [0., 2., 0.], [0., 0., 2.]]
+direction = fj.asarray([2., 1., -0.5], dtype='float32')
+for push in (lambda a, v: fj.jvp(features, (a,), (v,)),
+             fj.jit(lambda a, v: fj.jvp(features, (a,), (v,)))):
+    primal, tangent = push(x, direction)
+    assert primal.tolist() == expected_x
+    assert tangent.tolist() == [[0., 0., 0.], [1., 1., 1.], [-0.5, -3., -0.5]]
+    assert primal.dtype == tangent.dtype == 'F32'
+seed = fj.asarray([[2., 3., 4.], [5., 6., 7.], [8., 9., 10.]], dtype='float32')
+def pull(a, cotangent):
+    primal, backward = fj.vjp(features, (a,))
+    return primal, backward(cotangent)[0]
+for backward in (pull, fj.jit(pull)):
+    primal, gradient = backward(x, seed)
+    assert primal.tolist() == expected_x and gradient.tolist() == [0., 18., 72.]
+
+batch = fj.stack((x, y))
+for mapped in (fj.vmap(features), fj.jit(fj.vmap(features))):
+    assert mapped(batch).tolist() == [expected_x, expected_y]
+    empty = mapped(fj.asarray([], dtype='float32').reshape(0, 3))
+    assert empty.shape == (0, 3, 3) and empty.dtype == 'F32'
+assert fj.jit(fj.vmap(fj.grad(loss)))(batch).tolist() == [[0., 3., 8.], [4., 0., 10.]]
+assert fj.jit(fj.grad(lambda a: fj.vmap(loss)(a).sum()))(batch).tolist() == [[0., 3., 8.], [4., 0., 10.]]
+transposed = fj.jit(fj.vmap(features, in_axes=1, out_axes=2))(batch.T)
+assert transposed.tolist() == [[[expected_x[i][j], expected_y[i][j]] for j in range(3)] for i in range(3)]
+
+# The adjoint must sum contributions along axes introduced by broadcasting,
+# including the scalar branch. Numerical predicates have zero derivatives.
+mask = fj.asarray([[True], [False]])
+select = lambda a, b: fj.where(mask, a, b)
+scalar = fj.asarray(10., dtype='float32')
+primal, backward = fj.vjp(select, (x, scalar))
+assert primal.tolist() == [[-2., 0.5, 3.], [10., 10., 10.]]
+dx, db = backward(fj.asarray([[1., 2., 3.], [4., 5., 6.]], dtype='float32'))
+assert dx.tolist() == [1., 2., 3.] and db.item() == 15.
+dc = fj.jit(fj.grad(lambda c: fj.where(c, x, scalar).sum()))(fj.asarray([[0.], [1.]]))
+assert dc.tolist() == [[0.], [0.]]
+def nested(scale):
+    return fj.grad(lambda value: fj.where(value > 0., fj.stack((scale*value, value)), 0.).sum())(2.)
+assert fj.jit(nested)(3.).item() == 4.
+assert fj.jit(fj.grad(nested))(3.).item() == 1.
+
+# A differentiable scan may assemble and mask its carry with the same ops.
+def scanned(initial, xs):
+    def step(carry, item):
+        next_carry = fj.where(item > 0., carry + item, carry)
+        return next_carry, fj.stack((next_carry, item))
+    return fj.lax.scan(step, initial, xs)
+carry, history = fj.jit(scanned)(0., fj.asarray([-2., 1., 3.]))
+assert carry.item() == 4. and history.tolist() == [[0., -2.], [1., 1.], [4., 3.]]
+assert fj.jit(fj.grad(lambda values: scanned(0., values)[0]))(fj.asarray([-2., 1., 3.])).tolist() == [0., 1., 1.]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("array join/selection transform composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_array_join_selection_reject_invalid_shapes_and_escaped_tracers() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def rejects(function, exception, text=None):
+    try:
+        function()
+    except exception as error:
+        if text is not None:
+            assert text in str(error), str(error)
+    else:
+        raise AssertionError('invalid array assembly or selection was accepted')
+
+for operation in (fj.concatenate, fj.stack):
+    rejects(lambda: operation([]), ValueError, 'at least one')
+    rejects(lambda: operation(fj.asarray([])), ValueError, 'at least one')
+    rejects(lambda: operation(fj.asarray(1.)), TypeError, 'leading axis')
+    for invalid in ({1: 2}, {1, 2}, frozenset((1, 2)), '12', b'12'):
+        rejects(lambda: operation(invalid), TypeError, 'sequence')
+rejects(lambda: fj.concatenate([1., 2.]), ValueError, 'zero-dimensional')
+rejects(lambda: fj.concatenate(fj.asarray([1., 2.])), ValueError, 'zero-dimensional')
+rejects(lambda: fj.stack(([1.], [1., 2.])), ValueError, 'same shape')
+rejects(lambda: fj.concatenate(([[1., 2.]], [[3.]])), ValueError, 'equal shapes')
+rejects(lambda: fj.concatenate(([1.], [[2.]])), ValueError, 'equal shapes')
+rejects(lambda: fj.stack(([1.],), out=fj.asarray([0.])), NotImplementedError, 'out')
+for axis in (-2, 1):
+    rejects(lambda: fj.concatenate(([1., 2.],), axis=axis), ValueError, 'axis')
+for axis in (-3, 2):
+    rejects(lambda: fj.stack(([1., 2.],), axis=axis), ValueError, 'axis')
+for operation in (
+    lambda x: fj.concatenate((x, [[1., 2.]])),
+    lambda x: fj.stack((x, [1.])),
+    lambda x: fj.where([True, False, True], x, 0.),
+    lambda x: fj.where(x, fj.asarray([]), 0.),
+):
+    for execute in (operation, fj.jit(operation)):
+        rejects(lambda: execute(fj.asarray([1., 2.])), ValueError)
+rejects(lambda: fj.where(True, None, 1.), TypeError)
+rejects(lambda: fj.where(None, 1., 0.), TypeError)
+rejects(lambda: fj.where(True), TypeError)
+rejects(lambda: fj.stack((fj.asarray(1, dtype='uint32'), -1)), OverflowError)
+
+deleted = fj.asarray([1., 2.])
+deleted.delete()
+for operation in (lambda: fj.concatenate((deleted,)), lambda: fj.stack(deleted),
+                  lambda: fj.where(False, deleted, [0., 0.])):
+    rejects(operation, RuntimeError, 'deleted')
+escaped = []
+def capture(x):
+    escaped.extend((x, x[:0]))
+    return x
+fj.jit(capture)(fj.asarray([1., 2.]))
+try:
+    for tracer in escaped:
+        for operation in (
+            lambda: fj.concatenate((tracer,)),
+            lambda: fj.stack((tracer,)),
+            lambda: fj.stack(tracer),
+            lambda: fj.where(True, tracer, 0.),
+            lambda: fj.where(tracer, 1., 0.),
+        ):
+            rejects(operation, RuntimeError, 'unbound')
+    rejects(lambda: fj.jit(lambda x: fj.concatenate((x, escaped[0])))(fj.asarray([3., 4.])), RuntimeError, 'escaped')
+    rejects(lambda: fj.jit(lambda x: fj.where(True, x, escaped[0]))(fj.asarray([3., 4.])), RuntimeError, 'escaped')
+finally:
+    escaped.clear()
+assert fj.jit(lambda x: fj.where(x > 0., fj.stack((x, x)), 0.))(2.).tolist() == [2., 2.]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("array join/selection validation failed: {error}");
+            });
+        });
+    }
+
     fn numpy_test_globals(py: Python<'_>) -> Option<Bound<'_, PyDict>> {
         let numpy = match py.import("numpy") {
             Ok(numpy) => numpy,
@@ -15381,6 +16127,77 @@ assert captured.tolist() == [3.0, 4.0] and not captured.is_deleted()
         globals.set_item("fj", module).unwrap();
         globals.set_item("np", numpy).unwrap();
         Some(globals)
+    }
+
+    #[test]
+    fn python_array_join_selection_match_numpy_shapes_and_foreign_inputs() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let Some(globals) = numpy_test_globals(py) else {
+                return;
+            };
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def check(actual, expected):
+    actual = np.asarray(actual)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+
+for left_shape, right_shape, axis in (
+    ((2, 2), (3, 2), 0), ((2, 3), (2, 1), -1),
+    ((1, 2, 3), (2, 2, 3), 0), ((2, 0, 3), (2, 0, 3), 2),
+    ((2, 3), (), None),
+):
+    left = np.arange(np.prod(left_shape), dtype=np.float32).reshape(left_shape)
+    right = (10 + np.arange(np.prod(right_shape), dtype=np.float32)).reshape(right_shape)
+    expected = np.concatenate((left, right), axis=axis)
+    check(fj.concatenate((left, right), axis=axis), expected)
+    check(fj.jit(lambda a, b: fj.concatenate((a, b), axis=axis))(fj.asarray(left), fj.asarray(right)), expected)
+    check(fj.jit(lambda a: fj.concatenate((a, right), axis=axis))(fj.asarray(left)), expected)
+
+source = np.arange(24, dtype=np.float32).reshape(2, 3, 4)[:, :, ::-1]
+for axis in (-3, -2, -1, 0, 1, 2):
+    expected = np.stack(source, axis=axis)
+    check(fj.stack(source, axis=axis), expected)
+    check(fj.jit(lambda a: fj.stack(a, axis=axis))(fj.asarray(source)), expected)
+for axis in (-2, -1, 0, 1, None):
+    expected = np.concatenate(source, axis=axis)
+    check(fj.concatenate(source, axis=axis), expected)
+    check(fj.jit(lambda a: fj.concatenate(a, axis=axis))(fj.asarray(source)), expected)
+for axis in range(-4, 4):
+    expected = np.stack((source, -source), axis=axis)
+    check(fj.stack((source, -source), axis=axis), expected)
+    check(fj.jit(lambda a: fj.stack((a, -a), axis=axis))(fj.asarray(source)), expected)
+
+for condition, x, y in (
+    (np.array([[True], [False]]), np.arange(3, dtype=np.float32).reshape(1, 3), np.float32(4)),
+    (np.array(True), np.arange(6, dtype=np.float32).reshape(2, 1, 3), np.ones((1, 4, 1), dtype=np.float32)),
+    (np.empty((1, 0, 1), dtype=bool), np.ones((2, 1, 3), dtype=np.float32), np.float32(0)),
+    (np.array([[0j], [2j]], dtype=np.complex64), np.array([[1+2j, 3+4j]], dtype=np.complex64), np.complex64(5j)),
+):
+    expected = np.where(condition, x, y)
+    check(fj.where(condition, x, y), expected)
+    check(fj.jit(lambda c, a, b: fj.where(c, a, b))(fj.asarray(condition), fj.asarray(x), fj.asarray(y)), expected)
+
+# NumPy scalar objects carry explicit dtypes; np.float64 is also a Python
+# float subclass, so isinstance(float) alone would incorrectly keep F32.
+typed = fj.asarray([1., 2.], dtype='float32')
+assert fj.where(True, typed, np.float64(0.5)).dtype == 'F64'
+assert fj.jit(lambda x: fj.where(True, x, np.float64(0.5)))(typed).dtype == 'F64'
+assert fj.stack((typed[0], np.float64(0.5))).dtype == 'F64'
+assert fj.concatenate((typed, np.float64(0.5)), axis=None).dtype == 'F64'
+assert fj.where(True, fj.asarray(1., dtype='float16'), np.float32(0.5)).dtype == 'F32'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("array join/selection NumPy parity failed: {error}");
+            });
+        });
     }
 
     #[test]

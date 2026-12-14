@@ -149,6 +149,34 @@ Other source dtypes, including int8/int16, object, and structured arrays, requir
 an explicit supported `dtype` where NumPy can perform the requested conversion.
 For example, use `fj.asarray(small_integer_data, dtype=np.int32)`.
 
+Use `fj.stack` to insert an axis and `fj.concatenate` to join existing axes.
+Both accept sequences of native values, NumPy arrays, arrays, or tracers;
+negative axes and an optional `dtype` are supported. `concatenate(...,
+axis=None)` flattens each operand first. Passing a single array treats its
+leading-axis slices as the operands, using reshape and transpose operations
+without tracing a separate slice for every row.
+
+`fj.where(condition, x, y)` broadcasts all three operands and selects values
+elementwise. Numeric conditions, including complex values, are true when
+nonzero. Python scalar branches follow the array branch's precision, so a
+float32 array with a `0.0` branch stays float32. These operations support empty
+dimensions and compose with `jit`, gradients, JVPs, VJPs, `vmap`, and scan:
+
+```python
+@fj.jit
+def positive_features(x):
+    paired = fj.stack((x, x * x), axis=-1)
+    joined = fj.concatenate((paired, x.reshape(-1, 1)), axis=-1)
+    return fj.where(x.reshape(-1, 1) > 0.0, joined, 0.0)
+
+x = fj.asarray([-2.0, 0.5, 3.0], dtype='float32')
+assert positive_features(x).tolist() == [
+    [0.0, 0.0, 0.0], [0.5, 0.25, 0.5], [3.0, 9.0, 3.0]
+]
+gradient = fj.jit(fj.grad(lambda x: positive_features(x).sum()))(x)
+assert gradient.dtype == 'F32' and gradient.tolist() == [0.0, 3.0, 8.0]
+```
+
 Use `.at[index]` for immutable indexed updates. Both arrays and tracers support
 `set`, `add`, `subtract`, `multiply`, `min`, and `max`, with slices, negative
 strides, ellipsis, and broadcast integer-array indices. Repeated addition
