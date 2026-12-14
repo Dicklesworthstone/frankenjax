@@ -2963,8 +2963,8 @@ fn apply_complex_binary(
             let rounded = (quotient.0.round(), quotient.1.round());
             Ok(complex_sub((ar, ai), complex_mul(rhs, rounded)))
         }
-        Primitive::Max => Ok(if complex_lex_ge(lhs, rhs) { lhs } else { rhs }),
-        Primitive::Min => Ok(if complex_lex_ge(lhs, rhs) { rhs } else { lhs }),
+        Primitive::Max => Ok(complex_extremum(lhs, rhs, true)),
+        Primitive::Min => Ok(complex_extremum(lhs, rhs, false)),
         Primitive::Pow => apply_complex_pow(lhs, rhs),
         Primitive::XLogY => {
             if ar == 0.0 && ai == 0.0 {
@@ -3577,6 +3577,19 @@ fn select_bool_condition(primitive: Primitive, value: Literal) -> Result<bool, E
 
 fn complex_lex_ge(lhs: (f64, f64), rhs: (f64, f64)) -> bool {
     lhs.0 > rhs.0 || (lhs.0 == rhs.0 && lhs.1 >= rhs.1)
+}
+
+/// JAX's mlir._minmax_hlo compares real parts with FLOAT GT/LT and, when
+/// they are equal, compares imaginary parts. Equal or unordered comparisons
+/// select the right operand; signed zeros are equal, unlike total_cmp.
+pub(crate) fn complex_extremum(lhs: (f64, f64), rhs: (f64, f64), maximum: bool) -> (f64, f64) {
+    let (left, right) = if lhs.0 == rhs.0 {
+        (lhs.1, rhs.1)
+    } else {
+        (lhs.0, rhs.0)
+    };
+    let take_left = if maximum { left > right } else { left < right };
+    if take_left { lhs } else { rhs }
 }
 
 fn complex_integer_pow(mut base: (f64, f64), mut exponent: u64) -> (f64, f64) {
@@ -18657,6 +18670,82 @@ mod tests {
     // deliberately tuple-array literals; the type-complexity lint is noise here.
     #![allow(clippy::type_complexity)]
     use super::*;
+
+    #[test]
+    fn complex_extrema_preserve_lexicographic_signed_zero_and_unordered_rhs_selection() {
+        // Each row is (left, right, maximum, minimum). Literal equality checks
+        // the selected operand's bits, including signed zeros and NaNs.
+        let cases = [
+            ((0., 1.), (-0., 2.), (-0., 2.), (0., 1.)),
+            ((-0., 3.), (0., 2.), (-0., 3.), (0., 2.)),
+            ((0., 0.), (-0., -0.), (-0., -0.), (-0., -0.)),
+            ((-0., -0.), (0., 0.), (0., 0.), (0., 0.)),
+            ((f64::NAN, 1.), (2., 3.), (2., 3.), (2., 3.)),
+            ((2., 3.), (f64::NAN, 1.), (f64::NAN, 1.), (f64::NAN, 1.)),
+            ((1., f64::NAN), (1., 2.), (1., 2.), (1., 2.)),
+            ((1., 2.), (1., f64::NAN), (1., f64::NAN), (1., f64::NAN)),
+            // An unordered imaginary component is irrelevant when the real
+            // components differ and already determine the ordering.
+            ((1., f64::NAN), (2., 0.), (2., 0.), (1., f64::NAN)),
+            ((2., f64::NAN), (1., 0.), (2., f64::NAN), (1., 0.)),
+        ];
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let literal = |(re, im): (f64, f64)| match dtype {
+                DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
+                _ => Literal::from_complex128(re, im),
+            };
+            let vector = |values: Vec<(f64, f64)>| {
+                Value::Tensor(
+                    TensorValue::new_complex_values(
+                        dtype,
+                        Shape::vector(values.len() as u32),
+                        values,
+                    )
+                    .unwrap(),
+                )
+            };
+            let left = vector(cases.iter().map(|case| case.0).collect());
+            let right = vector(cases.iter().map(|case| case.1).collect());
+            for primitive in [Primitive::Max, Primitive::Min] {
+                let expected: Vec<_> = cases
+                    .iter()
+                    .map(|case| {
+                        literal(if primitive == Primitive::Max {
+                            case.2
+                        } else {
+                            case.3
+                        })
+                    })
+                    .collect();
+                let actual = crate::eval_primitive(
+                    primitive,
+                    &[left.clone(), right.clone()],
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(actual.dtype(), dtype);
+                let tensor = actual.as_tensor().unwrap();
+                assert_eq!(tensor.shape, Shape::vector(cases.len() as u32));
+                assert_eq!(
+                    tensor.elements.to_vec(),
+                    expected,
+                    "{primitive:?}, {dtype:?}"
+                );
+                for (case, expected) in cases.iter().zip(expected) {
+                    let actual = crate::eval_primitive(
+                        primitive,
+                        &[
+                            Value::Scalar(literal(case.0)),
+                            Value::Scalar(literal(case.1)),
+                        ],
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    assert_eq!(actual, Value::Scalar(expected), "{primitive:?}, {dtype:?}");
+                }
+            }
+        }
+    }
 
     // complex asin (HFT) hypot-elision: the live eval path must match a hypot reference within
     // tolerance, and the in-process A/B shows the win on a large complex array.

@@ -10327,6 +10327,23 @@ fn cumulative_extremum_combiner(
     }
 }
 
+fn parse_cumulative_reverse(
+    primitive: Primitive,
+    params: &BTreeMap<String, String>,
+) -> Result<bool, AdError> {
+    let Some(raw) = params.get("reverse") else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(AdError::EvalFailed(format!(
+            "{}: invalid boolean parameter reverse={raw:?}",
+            primitive.as_str(),
+        ))),
+    }
+}
+
 fn emit_cumulative_axis_slice(
     builder: &mut SymbolicJaxprBuilder,
     input: VarId,
@@ -10451,12 +10468,12 @@ fn cumulative_extremum_program(
 ) -> Result<Jaxpr, AdError> {
     let combiner = cumulative_extremum_combiner(primitive, params)
         .ok_or(AdError::UnsupportedPrimitive(primitive))?;
+    let reverse = parse_cumulative_reverse(primitive, params)?;
     let mut builder = SymbolicJaxprBuilder::new(1);
     let mut output = VarId(0);
     if input.shape.rank() > 0 {
         let axis = parse_cumulative_axis(params, input.shape.rank(), primitive)?;
         if !input.shape.dims.contains(&0) {
-            let reverse = params.get("reverse").is_some_and(|value| value == "true");
             let rev_params = BTreeMap::from([("axes".to_owned(), axis.to_string())]);
             if reverse {
                 output = builder.emit_unary_params(
@@ -10503,14 +10520,20 @@ fn evaluate_cumulative_extremum_derivative(
     pullback: bool,
 ) -> Result<Value, AdError> {
     let avals = symbolic_input_avals(std::slice::from_ref(input));
-    if symbolic_input_avals(std::slice::from_ref(seed)) != avals {
+    let seed_avals = symbolic_input_avals(std::slice::from_ref(seed));
+    let discrete = is_non_differentiable_dtype(input.dtype());
+    // Discrete inputs use zero placeholders rather than differentiable
+    // tangents. Their established eager representation can have a different
+    // dtype (for example, an I32 tensor has an I64 zero placeholder).
+    if seed_avals[0].shape != avals[0].shape || (!discrete && seed_avals[0].dtype != avals[0].dtype)
+    {
         return Err(AdError::EvalFailed(format!(
             "{} derivative seed must match the input shape and dtype",
             primitive.as_str(),
         )));
     }
     let program = cumulative_extremum_program(primitive, &avals[0], params)?;
-    if is_non_differentiable_dtype(input.dtype()) {
+    if discrete {
         return Ok(zeros_like(input));
     }
     let derivative = if pullback {
@@ -23513,6 +23536,99 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_cumulative_extrema_reverse_aliases_match_primal_and_eager_rules() {
+        for (primitive, mode) in [
+            (Primitive::Cummax, "max"),
+            (Primitive::Cummin, "min"),
+            (Primitive::AssociativeScan, "max"),
+            (Primitive::AssociativeScan, "min"),
+        ] {
+            let polarity = if mode == "max" { 1. } else { -1. };
+            let input = Value::vector_f64(&[polarity, 3. * polarity, 2. * polarity]).unwrap();
+            let direction = Value::vector_f64(&[3., 5., 7.]).unwrap();
+            let seed = Value::vector_f64(&[1.; 3]).unwrap();
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            for (raw, reverse) in [
+                (None, false),
+                (Some("true"), true),
+                (Some("TRUE"), true),
+                (Some("  YeS\t"), true),
+                (Some(" 1 "), true),
+                (Some("false"), false),
+                (Some("FaLsE"), false),
+                (Some("  NO "), false),
+                (Some("0"), false),
+            ] {
+                let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                equation
+                    .params
+                    .insert("body_op".to_owned(), mode.to_owned());
+                if let Some(raw) = raw {
+                    equation.params.insert("reverse".to_owned(), raw.to_owned());
+                }
+                let program = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                let (expected_primal, expected_jvp, expected_vjp) = if reverse {
+                    ([3., 3., 2.], [5., 5., 7.], [0., 2., 1.])
+                } else {
+                    ([1., 3., 3.], [3., 5., 5.], [1., 2., 0.])
+                };
+                let expected_primal =
+                    Value::vector_f64(&expected_primal.map(|value| polarity * value)).unwrap();
+                let expected_jvp = Value::vector_f64(&expected_jvp).unwrap();
+                let expected_vjp = Value::vector_f64(&expected_vjp).unwrap();
+                let eager = jvp(
+                    &program,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&direction),
+                )
+                .unwrap();
+                assert_eq!(eager.primals, vec![expected_primal.clone()]);
+                assert_eq!(eager.tangents, vec![expected_jvp.clone()]);
+                let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), direction.clone()])
+                        .unwrap(),
+                    vec![expected_primal, expected_jvp],
+                    "{primitive:?}, reverse={raw:?}",
+                );
+                assert_eq!(
+                    vjp_jaxpr_multi(
+                        &program,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&seed)
+                    )
+                    .unwrap(),
+                    vec![expected_vjp.clone()],
+                );
+                let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&pullback, &[input.clone(), seed.clone()]).unwrap(),
+                    vec![expected_vjp],
+                    "{primitive:?}, reverse={raw:?}",
+                );
+            }
+            for invalid in ["", "sometimes", "2"] {
+                let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                equation.params = BTreeMap::from([
+                    ("body_op".to_owned(), mode.to_owned()),
+                    ("reverse".to_owned(), invalid.to_owned()),
+                ]);
+                let program = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                assert!(
+                    jvp(
+                        &program,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&direction)
+                    )
+                    .is_err()
+                );
+                assert!(build_jvp_jaxpr_with_avals(&program, &avals).is_err());
+                assert!(build_vjp_jaxpr_with_avals(&program, &[0], &avals).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn symbolic_cumulative_extrema_match_balanced_ties_on_strided_axes() {
         for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
             let value = |values: &[f64]| {
@@ -23609,6 +23725,297 @@ mod tests {
                         vec![value(&expected_vjp)],
                         "{primitive:?}, {dtype:?}, reverse={reverse}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_complex_zero_and_nan_selection_matches_derivatives() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            for (primitive, mode) in [
+                (Primitive::Cummax, "max"),
+                (Primitive::Cummin, "min"),
+                (Primitive::AssociativeScan, "max"),
+                (Primitive::AssociativeScan, "min"),
+            ] {
+                for reverse in [false, true] {
+                    let check = |data: &[(f64, f64)],
+                                 directions: &[f64],
+                                 routes: &[usize],
+                                 jvp_values: &[f64],
+                                 vjp_values: &[f64]| {
+                        let polarity = if mode == "max" { 1. } else { -1. };
+                        let data: Vec<_> = data
+                            .iter()
+                            .map(|&(re, im)| (polarity * re, polarity * im))
+                            .collect();
+                        for lanes in [1, 2] {
+                            let shape = if lanes == 1 {
+                                Shape::vector(data.len() as u32)
+                            } else {
+                                Shape {
+                                    dims: vec![2, data.len() as u32, 2],
+                                }
+                            };
+                            let value = |pairs: &[(f64, f64)]| {
+                                let mut expanded = Vec::new();
+                                for _ in 0..lanes {
+                                    for &pair in pairs {
+                                        expanded.extend(std::iter::repeat_n(pair, lanes));
+                                    }
+                                }
+                                Value::Tensor(
+                                    TensorValue::new_complex_values(dtype, shape.clone(), expanded)
+                                        .unwrap(),
+                                )
+                            };
+                            let real_value = |values: &[f64]| {
+                                value(&values.iter().map(|&re| (re, 0.)).collect::<Vec<_>>())
+                            };
+                            let expected_primal =
+                                value(&routes.iter().map(|&index| data[index]).collect::<Vec<_>>());
+                            let expected_jvp = real_value(jvp_values);
+                            let expected_vjp = real_value(vjp_values);
+                            let direction = real_value(directions);
+                            let seed = real_value(&vec![1.; data.len()]);
+                            for literal_storage in [false, true] {
+                                let input = value(&data);
+                                let input = if literal_storage {
+                                    Value::Tensor(
+                                        TensorValue::new_with_literal_buffer(
+                                            dtype,
+                                            shape.clone(),
+                                            input.as_tensor().unwrap().elements.to_vec().into(),
+                                        )
+                                        .unwrap(),
+                                    )
+                                } else {
+                                    input
+                                };
+                                let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                                equation.params = BTreeMap::from([
+                                    ("body_op".to_owned(), mode.to_owned()),
+                                    (
+                                        "axis".to_owned(),
+                                        if lanes == 1 { "0" } else { "1" }.to_owned(),
+                                    ),
+                                    ("reverse".to_owned(), reverse.to_string()),
+                                ]);
+                                let program = Jaxpr::new(
+                                    vec![VarId(0)],
+                                    vec![],
+                                    vec![VarId(1)],
+                                    vec![equation],
+                                );
+                                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                                let eager = jvp(
+                                    &program,
+                                    std::slice::from_ref(&input),
+                                    std::slice::from_ref(&direction),
+                                )
+                                .unwrap();
+                                assert_eq!(eager.primals, vec![expected_primal.clone()]);
+                                assert_eq!(eager.tangents, vec![expected_jvp.clone()]);
+                                let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                                assert_eq!(
+                                    fj_interpreters::eval_jaxpr(
+                                        &forward,
+                                        &[input.clone(), direction.clone()]
+                                    )
+                                    .unwrap(),
+                                    vec![expected_primal.clone(), expected_jvp.clone()],
+                                    "{primitive:?}, {dtype:?}, reverse={reverse}, lanes={lanes}, literals={literal_storage}",
+                                );
+                                assert_eq!(
+                                    vjp_jaxpr_multi(
+                                        &program,
+                                        std::slice::from_ref(&input),
+                                        std::slice::from_ref(&seed)
+                                    )
+                                    .unwrap(),
+                                    vec![expected_vjp.clone()],
+                                );
+                                let pullback =
+                                    build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                                assert_eq!(
+                                    fj_interpreters::eval_jaxpr(&pullback, &[input, seed.clone()])
+                                        .unwrap(),
+                                    vec![expected_vjp.clone()],
+                                );
+                            }
+                        }
+                    };
+                    // Signed real zeros compare equal, so the imaginary part
+                    // determines the winner. A total bit order chooses wrongly.
+                    if reverse {
+                        check(
+                            &[(0., 1.), (-0., 2.)],
+                            &[3., 5.],
+                            &[1, 1],
+                            &[5., 5.],
+                            &[0., 2.],
+                        );
+                        check(
+                            &[(0., 1.), (-0., 1.)],
+                            &[3., 5.],
+                            &[0, 1],
+                            &[4., 5.],
+                            &[0.5, 1.5],
+                        );
+                        check(
+                            &[(f64::NAN, 1.), (2., 0.)],
+                            &[3., 5.],
+                            &[0, 1],
+                            &[0., 5.],
+                            &[0., 1.],
+                        );
+                        check(
+                            &[(3., 0.), (2., 0.), (f64::NAN, 1.), (1., 0.)],
+                            &[3., 5., 7., 11.],
+                            &[0, 1, 2, 3],
+                            &[3., 5., 0., 11.],
+                            &[1., 1., 0., 1.],
+                        );
+                    } else {
+                        check(
+                            &[(0., 1.), (-0., 2.)],
+                            &[3., 5.],
+                            &[0, 1],
+                            &[3., 5.],
+                            &[1., 1.],
+                        );
+                        check(
+                            &[(0., 1.), (-0., 1.)],
+                            &[3., 5.],
+                            &[0, 1],
+                            &[3., 4.],
+                            &[1.5, 0.5],
+                        );
+                        check(
+                            &[(f64::NAN, 1.), (2., 0.)],
+                            &[3., 5.],
+                            &[0, 1],
+                            &[3., 5.],
+                            &[1., 1.],
+                        );
+                        // The last balanced prefix chooses x[0]. A sequential
+                        // fold would lose it at the NaN and choose x[3].
+                        check(
+                            &[(3., 0.), (2., 0.), (f64::NAN, 1.), (1., 0.)],
+                            &[3., 5., 7., 11.],
+                            &[0, 0, 2, 0],
+                            &[3., 3., 0., 3.],
+                            &[3., 0., 0., 0.],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_complex_scalar_empty_and_singleton_are_identities() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let literal = |re, im| {
+                if dtype == DType::Complex64 {
+                    Literal::from_complex64(re as f32, im as f32)
+                } else {
+                    Literal::from_complex128(re, im)
+                }
+            };
+            for (input, direction, axis) in [
+                (
+                    Value::Scalar(literal(-0., 2.)),
+                    Value::Scalar(literal(3., -4.)),
+                    "0",
+                ),
+                (
+                    Value::Tensor(
+                        TensorValue::new(
+                            dtype,
+                            Shape {
+                                dims: vec![2, 0, 3],
+                            },
+                            vec![],
+                        )
+                        .unwrap(),
+                    ),
+                    Value::Tensor(
+                        TensorValue::new(
+                            dtype,
+                            Shape {
+                                dims: vec![2, 0, 3],
+                            },
+                            vec![],
+                        )
+                        .unwrap(),
+                    ),
+                    "1",
+                ),
+                (
+                    Value::Tensor(
+                        TensorValue::new(dtype, Shape::vector(1), vec![literal(f64::NAN, 2.)])
+                            .unwrap(),
+                    ),
+                    Value::Tensor(
+                        TensorValue::new(dtype, Shape::vector(1), vec![literal(3., -4.)]).unwrap(),
+                    ),
+                    "0",
+                ),
+            ] {
+                for (primitive, mode) in [
+                    (Primitive::Cummax, "max"),
+                    (Primitive::Cummin, "min"),
+                    (Primitive::AssociativeScan, "max"),
+                    (Primitive::AssociativeScan, "min"),
+                ] {
+                    for reverse in [false, true] {
+                        let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                        equation.params = BTreeMap::from([
+                            ("body_op".to_owned(), mode.to_owned()),
+                            ("axis".to_owned(), axis.to_owned()),
+                            ("reverse".to_owned(), reverse.to_string()),
+                        ]);
+                        let program =
+                            Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                        let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                        let eager = jvp(
+                            &program,
+                            std::slice::from_ref(&input),
+                            std::slice::from_ref(&direction),
+                        )
+                        .unwrap();
+                        assert_eq!(eager.primals, vec![input.clone()]);
+                        assert_eq!(eager.tangents, vec![direction.clone()]);
+                        let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                        assert_eq!(
+                            fj_interpreters::eval_jaxpr(
+                                &forward,
+                                &[input.clone(), direction.clone()]
+                            )
+                            .unwrap(),
+                            vec![input.clone(), direction.clone()],
+                        );
+                        assert_eq!(
+                            vjp_jaxpr_multi(
+                                &program,
+                                std::slice::from_ref(&input),
+                                std::slice::from_ref(&direction)
+                            )
+                            .unwrap(),
+                            vec![direction.clone()],
+                        );
+                        let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                        assert_eq!(
+                            fj_interpreters::eval_jaxpr(
+                                &pullback,
+                                &[input.clone(), direction.clone()]
+                            )
+                            .unwrap(),
+                            vec![direction.clone()],
+                        );
+                    }
                 }
             }
         }
@@ -23759,6 +24166,94 @@ mod tests {
             );
             assert!(build_jvp_jaxpr(&program).is_err());
             assert!(build_vjp_jaxpr(&program, &[0]).is_err());
+        }
+    }
+
+    #[test]
+    fn eager_cumulative_extrema_jvp_accepts_i32_cast_zero_placeholders() {
+        let input = shaped_ad_value(DType::F32, &[3], &[1.25, 3.75, 2.5]);
+        let direction = shaped_ad_value(DType::F32, &[3], &[2., -4., 6.]);
+        for primitive in [Primitive::Cummax, Primitive::Cummin] {
+            for reverse in [false, true] {
+                let mut integer_cast = multi_ad_equation(Primitive::ConvertElementType, &[0], &[1]);
+                integer_cast
+                    .params
+                    .insert("new_dtype".to_owned(), "I32".to_owned());
+                let mut cumulative = multi_ad_equation(primitive, &[1], &[2]);
+                cumulative.params = axis_params("0", reverse);
+                let mut float_cast = multi_ad_equation(Primitive::ConvertElementType, &[2], &[3]);
+                float_cast
+                    .params
+                    .insert("new_dtype".to_owned(), "F32".to_owned());
+                let program = Jaxpr::new(
+                    vec![VarId(0)],
+                    vec![],
+                    vec![VarId(3)],
+                    vec![integer_cast, cumulative, float_cast],
+                );
+                // Casting to I32 breaks the derivative, represented eagerly
+                // by an I64 zero tensor. The cumulative operation must accept
+                // that placeholder and the later float cast keeps it zero.
+                let result = jvp(
+                    &program,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&direction),
+                )
+                .unwrap();
+                let expected = match (primitive, reverse) {
+                    (Primitive::Cummax, false) => [1., 3., 3.],
+                    (Primitive::Cummax, true) => [3., 3., 2.],
+                    (Primitive::Cummin, false) => [1., 1., 1.],
+                    (Primitive::Cummin, true) => [1., 2., 2.],
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    result.primals,
+                    vec![shaped_ad_value(DType::F32, &[3], &expected)]
+                );
+                assert_eq!(
+                    result.tangents,
+                    vec![shaped_ad_value(DType::F32, &[3], &[0.; 3])]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eager_cumulative_extrema_seed_validation_retains_shape_and_float_dtype_checks() {
+        let integer =
+            Value::Tensor(TensorValue::new_i32_values(Shape::vector(3), vec![1, 3, 2]).unwrap());
+        let discrete_zero = Value::vector_i64(&[0; 3]).unwrap();
+        let wrong_shape = shaped_ad_value(DType::F64, &[1, 3], &[0.; 3]);
+        let float_input = shaped_ad_value(DType::F32, &[3], &[1., 3., 2.]);
+        let wrong_float_dtype = Value::vector_f64(&[0.; 3]).unwrap();
+        for primitive in [Primitive::Cummax, Primitive::Cummin] {
+            for pullback in [false, true] {
+                let params = axis_params("0", false);
+                assert_eq!(
+                    evaluate_cumulative_extremum_derivative(
+                        primitive,
+                        &integer,
+                        &discrete_zero,
+                        &params,
+                        pullback,
+                    )
+                    .unwrap(),
+                    discrete_zero,
+                );
+                for (input, seed) in [
+                    (&integer, &wrong_shape),
+                    (&float_input, &wrong_shape),
+                    (&float_input, &wrong_float_dtype),
+                ] {
+                    assert!(
+                        evaluate_cumulative_extremum_derivative(
+                            primitive, input, seed, &params, pullback,
+                        )
+                        .is_err()
+                    );
+                }
+            }
         }
     }
 

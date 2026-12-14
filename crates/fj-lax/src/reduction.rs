@@ -1676,7 +1676,7 @@ fn parse_reduction_axes(
     Ok(axes)
 }
 
-fn parse_bool_param(
+pub(crate) fn parse_bool_param(
     primitive: Primitive,
     params: &std::collections::BTreeMap<String, String>,
     key: &str,
@@ -4680,6 +4680,27 @@ where
     out
 }
 
+/// Use the same adjacent-pair tree as the differentiable associative prefix
+/// scan. Complex IEEE comparisons are unordered at NaNs, so a sequential fold
+/// can choose different prefix values even when it uses the same comparator.
+fn complex_extremum_prefix(values: &mut [(f64, f64)], maximum: bool) {
+    if values.len() < 2 {
+        return;
+    }
+    let mut odd: Vec<_> = values
+        .chunks_exact(2)
+        .map(|pair| crate::arithmetic::complex_extremum(pair[0], pair[1], maximum))
+        .collect();
+    complex_extremum_prefix(&mut odd, maximum);
+    for index in 1..values.len() {
+        values[index] = if index.is_multiple_of(2) {
+            crate::arithmetic::complex_extremum(odd[index / 2 - 1], values[index], maximum)
+        } else {
+            odd[index / 2]
+        };
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_cumulative_dense(
@@ -5166,11 +5187,9 @@ fn eval_cumulative_dense(
 
     // Dense complex cumulative (cumsum/cumprod/cummax/cummin). Reads the contiguous
     // (re, im) backing and scans each line, BIT-IDENTICAL to the generic per-`Literal`
-    // complex path: same seeds (cumprod=(1,0), cummax/cummin=(float_init,float_init),
-    // cumsum=(0,0)), same complex-multiply / lexicographic complex_lex_cmp / component
-    // add in the same per-line order, and `new_complex_values` rounds Complex64 to f32
-    // exactly as `complex_literal_from_parts` does (== the generic store). Reading
-    // `out[fi]` is the original input: each position is read once before its own write.
+    // complex path: extrema share the balanced prefix tree below; sum/product
+    // share their seeds and per-line arithmetic order. `new_complex_values`
+    // rounds Complex64 to f32 exactly as `complex_literal_from_parts` does.
     if matches!(tensor.dtype, DType::Complex64 | DType::Complex128) {
         if !matches!(
             cum_primitive,
@@ -5187,9 +5206,24 @@ fn eval_cumulative_dense(
         // compute-bound half-float scan (4.47x). Kept serial (see ledger 2026-06-25).
         for outer in 0..outer_count {
             let base = line_base(outer);
+            if matches!(cum_primitive, Primitive::Cummax | Primitive::Cummin) {
+                let mut line: Vec<_> = (0..axis_dim)
+                    .map(|index| out[base + index * axis_stride])
+                    .collect();
+                if reverse {
+                    line.reverse();
+                }
+                complex_extremum_prefix(&mut line, cum_primitive == Primitive::Cummax);
+                if reverse {
+                    line.reverse();
+                }
+                for (index, value) in line.into_iter().enumerate() {
+                    out[base + index * axis_stride] = value;
+                }
+                continue;
+            }
             let (mut acc_re, mut acc_im) = match cum_primitive {
                 Primitive::Cumprod => (1.0_f64, 0.0_f64),
-                Primitive::Cummax | Primitive::Cummin => (float_init, float_init),
                 _ => (0.0_f64, 0.0_f64),
             };
             let mut step = |fi: usize, out: &mut [(f64, f64)]| {
@@ -5200,18 +5234,6 @@ fn eval_cumulative_dense(
                         let ni = acc_re * im + acc_im * re;
                         acc_re = nr;
                         acc_im = ni;
-                    }
-                    Primitive::Cummax => {
-                        if complex_lex_cmp((re, im), (acc_re, acc_im)).is_gt() {
-                            acc_re = re;
-                            acc_im = im;
-                        }
-                    }
-                    Primitive::Cummin => {
-                        if complex_lex_cmp((re, im), (acc_re, acc_im)).is_lt() {
-                            acc_re = re;
-                            acc_im = im;
-                        }
                     }
                     _ => {
                         acc_re += re;
@@ -5428,11 +5450,30 @@ pub(crate) fn eval_cumulative(
                                 .to_owned(),
                         });
                     }
-                    // Cummax/Cummin seed (float_init, float_init) = ∓∞, the
-                    // lexicographic sentinel the first element always beats.
+                    if matches!(primitive, Primitive::Cummax | Primitive::Cummin) {
+                        let mut line = (0..axis_dim)
+                            .map(|index| {
+                                literal_to_complex_parts(
+                                    primitive,
+                                    elements[base + index * axis_stride],
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if reverse {
+                            line.reverse();
+                        }
+                        complex_extremum_prefix(&mut line, primitive == Primitive::Cummax);
+                        if reverse {
+                            line.reverse();
+                        }
+                        for (index, (re, im)) in line.into_iter().enumerate() {
+                            elements[base + index * axis_stride] =
+                                complex_literal_from_parts(tensor.dtype, re, im);
+                        }
+                        continue;
+                    }
                     let (mut acc_re, mut acc_im) = match primitive {
                         Primitive::Cumprod => (1.0_f64, 0.0_f64),
-                        Primitive::Cummax | Primitive::Cummin => (float_init, float_init),
                         _ => (0.0_f64, 0.0_f64),
                     };
                     let iter: Box<dyn Iterator<Item = usize>> = if reverse {
@@ -5449,18 +5490,6 @@ pub(crate) fn eval_cumulative(
                                 let new_im = acc_re * im + acc_im * re;
                                 acc_re = new_re;
                                 acc_im = new_im;
-                            }
-                            Primitive::Cummax => {
-                                if complex_lex_cmp((re, im), (acc_re, acc_im)).is_gt() {
-                                    acc_re = re;
-                                    acc_im = im;
-                                }
-                            }
-                            Primitive::Cummin => {
-                                if complex_lex_cmp((re, im), (acc_re, acc_im)).is_lt() {
-                                    acc_re = re;
-                                    acc_im = im;
-                                }
                             }
                             _ => {
                                 acc_re += re;

@@ -1086,6 +1086,21 @@ fn eval_associative_scan(
         }
     };
 
+    // Complex extrema need the same balanced prefix order on every axis,
+    // including the default axis, so primal selection agrees with staged AD.
+    if matches!(
+        xs.dtype(),
+        fj_core::DType::Complex64 | fj_core::DType::Complex128
+    ) && matches!(body_op, Primitive::Max | Primitive::Min)
+    {
+        let cumulative = if body_op == Primitive::Max {
+            Primitive::Cummax
+        } else {
+            Primitive::Cummin
+        };
+        return eval_primitive(cumulative, inputs, params);
+    }
+
     if let Some(axis_str) = params.get("axis")
         && axis_str.trim() != "0"
     {
@@ -1101,7 +1116,7 @@ fn eval_associative_scan(
         }
     }
 
-    let reverse = params.get("reverse").map(|s| s == "true").unwrap_or(false);
+    let reverse = reduction::parse_bool_param(primitive, params, "reverse", false)?;
 
     match xs {
         Value::Scalar(lit) => Ok(Value::Scalar(*lit)),
