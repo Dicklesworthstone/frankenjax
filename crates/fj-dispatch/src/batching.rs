@@ -10025,9 +10025,9 @@ mod tests {
                 with_execution_context(&budget, || batch_eval_jaxpr(&program, &args)).unwrap_err();
             assert_eq!(
                 error,
-                BatchError::ExecutionInterrupted(fj_core::ExecutionError::CheckpointBudgetExceeded {
-                    limit: 8,
-                }),
+                BatchError::ExecutionInterrupted(
+                    fj_core::ExecutionError::CheckpointBudgetExceeded { limit: 8 }
+                ),
                 "{primitive:?}, order={order}"
             );
             assert!(!fj_core::execution_context_active());

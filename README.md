@@ -26,7 +26,7 @@
 
 | Feature | Status |
 |---------|--------|
-| 162 canonical primitive variants: 157 V1 local primitives plus 5 pmap collectives (+ 1 FFI `CustomCall` = 163 enum variants) | V1 local eval green; pmap collectives fail closed |
+| 162 canonical primitive variants: 157 V1 local primitives plus 5 pmap collectives (+ 1 FFI `CustomCall` = 163 enum variants) | V1 local eval green; collectives execute in explicit virtual-device `pmap` |
 | Reverse-mode (VJP) + Forward-mode (JVP) + symbolic `grad_to_jaxpr` AD for all 157 V1 local primitives (+ `CustomCall`) | All green |
 | Transform composition: `jit(grad(f))`, `vmap(grad(f))`, `grad(vmap(f))`, `grad(grad(f))` | Symbolic AD + V1 matrix gated; unsupported rows fail closed |
 | Linear algebra: Cholesky, QR, SVD, Eigh, TriangularSolve, Lu, Eig, Schur, Solve, Det/Slogdet (eval + AD) | All green |
@@ -851,6 +851,27 @@ FrankenJAX implements JAX's functional control flow primitives, which express br
 | `switch` | Multi-way branch: `branches[index](args)` | N (one per branch) |
 
 These primitives compose with AD. `grad(scan(f))` differentiates through the scan by unrolling the tape. `vmap(cond(...))` batches the condition predicate and both branches.
+
+### Collectives inside `pmap` control flow
+
+Use `pmap(program).with_devices(n)` or `pmap_fn` to execute across an explicit
+number of virtual CPU devices. Collective operations retain their replica
+context inside `scan`, `while_loop`, `cond`, and `switch`, including nested
+regions and dynamically captured values. Forward and reverse scans preserve
+sample order, and empty scans infer the correct collective output shapes
+without evaluating their bodies. The usual `in_axes` and `out_axes` options
+continue to apply to the mapped inputs and final results.
+
+Branches that execute collectives must select the same branch on every replica.
+Likewise, replicas must agree whether to enter another iteration of a collective
+while loop. Divergent participation returns an explicit error. Branches and
+loops without collectives retain independent per-replica execution. Execution
+contexts also reach these nested regions, so cancellation, deadlines, and a
+shared checkpoint budget can interrupt iterative collective computations.
+
+This execution path uses local virtual devices; it does not provide a hardware
+GPU backend. Collective differentiation and vectorization through a `pmap`
+transform tail remain separate from collective control-flow execution.
 
 ## The Decision/Evidence Ledger
 

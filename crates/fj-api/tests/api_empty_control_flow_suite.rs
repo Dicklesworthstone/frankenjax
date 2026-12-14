@@ -549,3 +549,202 @@ fn jit_vmap_grad_selects_per_lane_branch_captures() {
         response.composition_proof.verify().unwrap();
     }
 }
+
+
+#[test]
+fn pmap_collective_scan_preserves_dynamic_captures_reverse_order_and_empty_shapes() {
+    for reverse in [false, true] {
+        for length in [0, 3] {
+            let body = fj_trace::with_pmap_trace_context(2, || {
+                make_jaxpr_fallible(
+                    |inputs| {
+                        let factor = &inputs[0];
+                        let (mut carries, ys) = fj_trace::trace_scan(
+                            &[&inputs[1]],
+                            &inputs[2],
+                            |carries, x| {
+                                let increment = (x * factor).psum("devices")?;
+                                let next = &carries[0] + &increment;
+                                let gathered = next.all_gather("devices")?;
+                                Ok((vec![next], vec![gathered]))
+                            },
+                            reverse,
+                        )?;
+                        carries.extend(ys);
+                        Ok(carries)
+                    },
+                    vec![
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape::scalar(),
+                        },
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape::scalar(),
+                        },
+                        ShapedArray {
+                            dtype: DType::F64,
+                            shape: Shape::vector(length),
+                        },
+                    ],
+                )
+            })
+            .unwrap()
+            .into_executable_jaxpr();
+            let mapped = fj_api::pmap(body)
+                .with_devices(2)
+                .with_axis_name("devices")
+                .with_out_axes("0,none");
+            let samples = if length == 0 {
+                empty(DType::F64, &[2, 0])
+            } else {
+                Value::Tensor(
+                    TensorValue::new(
+                        DType::F64,
+                        Shape { dims: vec![2, 3] },
+                        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+                            .into_iter()
+                            .map(Literal::from_f64)
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let args = vec![
+                Value::vector_f64(&[2.0, 3.0]).unwrap(),
+                Value::vector_f64(&[0.0, 10.0]).unwrap(),
+                samples,
+            ];
+            let response = mapped.call_with_evidence(args.clone()).unwrap();
+            response.composition_proof.verify().unwrap();
+            assert_f64_values(
+                &response.outputs[0],
+                if length == 0 {
+                    &[0.0, 10.0]
+                } else {
+                    &[57.0, 67.0]
+                },
+            );
+            if length == 0 {
+                assert_empty(&response.outputs[1], DType::F64, &[0, 2]);
+            } else {
+                assert_eq!(
+                    response.outputs[1].as_tensor().unwrap().shape.dims,
+                    vec![3, 2]
+                );
+                assert_f64_values(
+                    &response.outputs[1],
+                    if reverse {
+                        &[57.0, 67.0, 43.0, 53.0, 24.0, 34.0]
+                    } else {
+                        &[14.0, 24.0, 33.0, 43.0, 57.0, 67.0]
+                    },
+                );
+            }
+            assert_eq!(mapped.call(args).unwrap(), response.outputs);
+        }
+    }
+}
+
+#[test]
+fn pmap_collective_while_conditions_and_bodies_share_captures_and_execution_limits() {
+    let body = fj_trace::with_pmap_trace_context(2, || {
+        make_jaxpr_fallible(
+            |inputs| {
+                let limit = &inputs[1];
+                fj_trace::trace_while_loop(
+                    &[&inputs[0]],
+                    |carries| carries[0].psum("devices")?.lt(limit),
+                    |carries| {
+                        let mean = carries[0].pmean("devices")?;
+                        Ok(vec![&carries[0] + &mean])
+                    },
+                    Some(1000),
+                )
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                };
+                2
+            ],
+        )
+    })
+    .unwrap()
+    .into_executable_jaxpr();
+    let mapped = fj_api::pmap(body)
+        .with_devices(2)
+        .with_axis_name("devices")
+        .with_in_axes("0,none");
+    let args = |limit| {
+        vec![
+            Value::vector_f64(&[1.0, 3.0]).unwrap(),
+            Value::scalar_f64(limit),
+        ]
+    };
+    let response = mapped.call_with_evidence(args(20.0)).unwrap();
+    assert_f64_values(&response.outputs[0], &[15.0, 17.0]);
+    response.composition_proof.verify().unwrap();
+
+    let context = fj_api::ExecutionContext::default().with_checkpoint_budget(32);
+    let error = fj_api::with_execution_context(&context, || mapped.call(args(1.0e300)))
+        .expect_err("collective loop execution consumes the enclosing checkpoint budget");
+    assert!(matches!(
+        error,
+        fj_api::ApiError::ExecutionInterrupted(
+            fj_api::ExecutionError::CheckpointBudgetExceeded { limit: 32 }
+        )
+    ));
+    assert!(!fj_api::execution_context_active());
+    assert_eq!(mapped.call(args(20.0)).unwrap(), response.outputs);
+}
+
+#[test]
+fn pmap_uniform_collective_branches_preserve_per_replica_captures() {
+    let body = fj_trace::with_pmap_trace_context(2, || {
+        make_jaxpr_fallible(
+            |inputs| {
+                let factor = &inputs[2];
+                trace_cond(
+                    &inputs[0],
+                    &[&inputs[1]],
+                    |operands| Ok(vec![(&operands[0] * factor).psum("devices")?]),
+                    |operands| Ok(vec![(&operands[0] * factor).pmean("devices")?]),
+                )
+            },
+            vec![
+                ShapedArray {
+                    dtype: DType::Bool,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                },
+                ShapedArray {
+                    dtype: DType::F64,
+                    shape: Shape::scalar(),
+                },
+            ],
+        )
+    })
+    .unwrap()
+    .into_executable_jaxpr();
+    let mapped = fj_api::pmap(body)
+        .with_devices(2)
+        .with_axis_name("devices")
+        .with_in_axes("none,0,0")
+        .with_out_axes("none");
+    for (selector, expected) in [(true, 8.0), (false, 4.0)] {
+        let response = mapped
+            .call_with_evidence(vec![
+                Value::Scalar(Literal::Bool(selector)),
+                Value::vector_f64(&[1.0, 2.0]).unwrap(),
+                Value::vector_f64(&[2.0, 3.0]).unwrap(),
+            ])
+            .unwrap();
+        assert_f64_values(&response.outputs[0], &[expected]);
+        response.composition_proof.verify().unwrap();
+    }
+}

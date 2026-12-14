@@ -1133,6 +1133,7 @@ pub enum TransformExecutionError {
     FiniteDiffGradFallbackDisabled { tail: String },
     EmptyVmapOutput,
     TensorBuild(String),
+    PmapDivergentControlFlow { primitive: Primitive },
     PmapUnavailable,
 }
 
@@ -1209,6 +1210,11 @@ impl std::fmt::Display for TransformExecutionError {
                 )
             }
             Self::TensorBuild(detail) => write!(f, "tensor build error: {detail}"),
+            Self::PmapDivergentControlFlow { primitive } => write!(
+                f,
+                "pmap {} requires every replica to participate in the same collective control-flow path",
+                primitive.as_str()
+            ),
             Self::PmapUnavailable => write!(
                 f,
                 "pmap unsupported: multi-device backend infrastructure (GPU/TPU) is unavailable in V1"
@@ -2598,36 +2604,517 @@ fn resolve_spmd_atom(
     }
 }
 
+fn pmap_jaxpr_has_collectives(jaxpr: &Jaxpr) -> bool {
+    jaxpr.equations.iter().any(|equation| {
+        Primitive::PMAP_COLLECTIVES.contains(&equation.primitive)
+            || equation.sub_jaxprs.iter().any(pmap_jaxpr_has_collectives)
+    })
+}
+
+fn pmap_control_flow_error(primitive: Primitive, detail: impl Into<String>) -> DispatchError {
+    pmap_eval_error(fj_lax::EvalError::Unsupported {
+        primitive,
+        detail: detail.into(),
+    })
+}
+
+fn pmap_eval_error(error: fj_lax::EvalError) -> DispatchError {
+    InterpreterError::from(error).into()
+}
+
+fn pmap_scalar_literal(primitive: Primitive, value: &Value) -> Result<Literal, DispatchError> {
+    match value {
+        Value::Scalar(literal) => Ok(*literal),
+        Value::Tensor(tensor) if tensor.shape == Shape::scalar() && tensor.len() == 1 => {
+            Ok(tensor.elements[0])
+        }
+        Value::Tensor(tensor) => Err(pmap_eval_error(fj_lax::EvalError::ShapeMismatch {
+            primitive,
+            left: tensor.shape.clone(),
+            right: Shape::scalar(),
+        })),
+    }
+}
+
+fn pmap_predicate(primitive: Primitive, value: &Value) -> Result<bool, DispatchError> {
+    let literal = pmap_scalar_literal(primitive, value)?;
+    match literal {
+        Literal::Complex64Bits(..) | Literal::Complex128Bits(..) => {
+            Err(pmap_eval_error(fj_lax::EvalError::TypeMismatch {
+                primitive,
+                detail: "predicate must be boolean or numeric",
+            }))
+        }
+        Literal::Bool(value) => Ok(value),
+        _ => literal.as_f64().map(|value| value != 0.0).ok_or_else(|| {
+            pmap_eval_error(fj_lax::EvalError::TypeMismatch {
+                primitive,
+                detail: "predicate must be boolean or numeric",
+            })
+        }),
+    }
+}
+
+fn pmap_switch_index(value: &Value, branch_count: usize) -> Result<usize, DispatchError> {
+    let last = branch_count.checked_sub(1).ok_or_else(|| {
+        pmap_control_flow_error(Primitive::Switch, "switch requires at least one branch")
+    })?;
+    match pmap_scalar_literal(Primitive::Switch, value)? {
+        Literal::I32(index) => Ok((index.max(0) as usize).min(last)),
+        Literal::I64(index) => Ok((index.max(0) as u64).min(last as u64) as usize),
+        Literal::U32(index) => Ok((index as usize).min(last)),
+        Literal::U64(index) => Ok(index.min(last as u64) as usize),
+        Literal::Bool(index) => Ok(usize::from(index).min(last)),
+        _ => Err(pmap_control_flow_error(
+            Primitive::Switch,
+            "switch index must be integer",
+        )),
+    }
+}
+
+fn check_pmap_carries(
+    primitive: Primitive,
+    expected: &[fj_trace::ShapedArray],
+    actual: &[Value],
+) -> Result<(), DispatchError> {
+    if actual.len() != expected.len() {
+        return Err(InterpreterError::UnexpectedOutputArity {
+            primitive,
+            expected: expected.len(),
+            actual: actual.len(),
+        }
+        .into());
+    }
+    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        let actual = fj_trace::ShapedArray::from_value(actual);
+        if actual.shape != expected.shape {
+            return Err(pmap_eval_error(fj_lax::EvalError::ShapeChanged {
+                primitive,
+                detail: format!(
+                    "pmap carry {index} changed shape from {:?} to {:?}",
+                    expected.shape.dims, actual.shape.dims
+                ),
+            }));
+        }
+        if actual.dtype != expected.dtype {
+            return Err(pmap_eval_error(fj_lax::EvalError::TypeMismatch {
+                primitive,
+                detail: "pmap control-flow body changed carry dtype",
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn execute_pmap_branch(
+    equation: &fj_core::Equation,
+    resolved: &[Vec<Value>],
+) -> Result<Vec<Vec<Value>>, DispatchError> {
+    let primitive = equation.primitive;
+    let branches = &equation.sub_jaxprs;
+    if primitive == Primitive::Cond && branches.len() != 2 {
+        return Err(pmap_control_flow_error(
+            primitive,
+            "cond expects exactly two branch sub_jaxprs",
+        ));
+    }
+    if primitive == Primitive::Switch {
+        let declared = equation
+            .params
+            .get("num_branches")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(branches.len());
+        if declared != branches.len() || branches.is_empty() {
+            return Err(pmap_control_flow_error(
+                primitive,
+                "switch branch count does not match its sub_jaxprs",
+            ));
+        }
+    }
+
+    let mut selected = Vec::with_capacity(resolved.len());
+    let mut shard_consts = Vec::with_capacity(resolved.len());
+    let mut shard_args = Vec::with_capacity(resolved.len());
+    for inputs in resolved {
+        let selector = inputs.first().ok_or_else(|| {
+            pmap_eval_error(fj_lax::EvalError::ArityMismatch {
+                primitive,
+                expected: 1,
+                actual: 0,
+            })
+        })?;
+        let index = if primitive == Primitive::Cond {
+            usize::from(!pmap_predicate(primitive, selector)?)
+        } else {
+            pmap_switch_index(selector, branches.len())?
+        };
+        let branch = &branches[index];
+        if branch.outvars.len() != equation.outputs.len() {
+            return Err(InterpreterError::UnexpectedOutputArity {
+                primitive,
+                expected: equation.outputs.len(),
+                actual: branch.outvars.len(),
+            }
+            .into());
+        }
+        let bindings = &inputs[1..];
+        let expected = branch.constvars.len() + branch.invars.len();
+        if bindings.len() != expected {
+            return Err(InterpreterError::InputArity {
+                expected,
+                actual: bindings.len(),
+            }
+            .into());
+        }
+        let (constants, args) = bindings.split_at(branch.constvars.len());
+        selected.push(index);
+        shard_consts.push(constants.to_vec());
+        shard_args.push(args.to_vec());
+    }
+
+    let first = selected
+        .first()
+        .copied()
+        .ok_or(TransformExecutionError::EmptyVmapOutput)?;
+    if selected.iter().all(|&index| index == first) {
+        return execute_pmap_spmd_jaxpr_with_consts(
+            &branches[first],
+            &shard_consts,
+            &shard_args,
+            resolved.len(),
+        );
+    }
+    if selected
+        .iter()
+        .any(|&index| pmap_jaxpr_has_collectives(&branches[index]))
+    {
+        return Err(TransformExecutionError::PmapDivergentControlFlow { primitive }.into());
+    }
+
+    // Different branches remain independent when none of the selected paths
+    // contains a collective. An unselected collective branch has no effect.
+    selected
+        .iter()
+        .enumerate()
+        .map(|(replica, &index)| {
+            fj_interpreters::eval_jaxpr_with_consts(
+                &branches[index],
+                &shard_consts[replica],
+                &shard_args[replica],
+            )
+            .map_err(DispatchError::from)
+        })
+        .collect()
+}
+
+fn execute_pmap_while(
+    equation: &fj_core::Equation,
+    resolved: &[Vec<Value>],
+) -> Result<Vec<Vec<Value>>, DispatchError> {
+    let primitive = Primitive::While;
+    if equation.sub_jaxprs.len() != 2 {
+        return Err(pmap_control_flow_error(
+            primitive,
+            "while expects condition and body sub_jaxprs",
+        ));
+    }
+    let condition = &equation.sub_jaxprs[0];
+    let body = &equation.sub_jaxprs[1];
+    let carry_count = condition.invars.len();
+    if body.invars.len() != carry_count || body.outvars.len() != carry_count {
+        return Err(pmap_control_flow_error(
+            primitive,
+            "while condition and body must preserve carry arity",
+        ));
+    }
+    if equation.outputs.len() != carry_count {
+        return Err(InterpreterError::UnexpectedOutputArity {
+            primitive,
+            expected: equation.outputs.len(),
+            actual: carry_count,
+        }
+        .into());
+    }
+    let max_iter = equation.params.get("max_iter").map_or(Ok(1000), |raw| {
+        raw.parse::<usize>().map_err(|_| {
+            pmap_control_flow_error(primitive, format!("invalid max_iter value: {raw}"))
+        })
+    })?;
+    let const_count = condition.constvars.len() + body.constvars.len();
+    let mut condition_consts = Vec::with_capacity(resolved.len());
+    let mut body_consts = Vec::with_capacity(resolved.len());
+    let mut carries = Vec::with_capacity(resolved.len());
+    for inputs in resolved {
+        if inputs.len() != const_count + carry_count {
+            return Err(InterpreterError::InputArity {
+                expected: const_count + carry_count,
+                actual: inputs.len(),
+            }
+            .into());
+        }
+        let (constants, carry) = inputs.split_at(const_count);
+        let (cond, body) = constants.split_at(condition.constvars.len());
+        condition_consts.push(cond.to_vec());
+        body_consts.push(body.to_vec());
+        carries.push(carry.to_vec());
+    }
+    let carry_avals: Vec<Vec<_>> = carries
+        .iter()
+        .map(|carry| {
+            carry
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect()
+        })
+        .collect();
+
+    for _ in 0..max_iter {
+        fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
+        let condition_outputs = execute_pmap_spmd_jaxpr_with_consts(
+            condition,
+            &condition_consts,
+            &carries,
+            resolved.len(),
+        )?;
+        let predicates = condition_outputs
+            .iter()
+            .map(|outputs| {
+                if outputs.len() != 1 {
+                    return Err(InterpreterError::UnexpectedOutputArity {
+                        primitive,
+                        expected: 1,
+                        actual: outputs.len(),
+                    }
+                    .into());
+                }
+                pmap_predicate(primitive, &outputs[0])
+            })
+            .collect::<Result<Vec<_>, DispatchError>>()?;
+        if predicates.iter().all(|&predicate| !predicate) {
+            return Ok(carries);
+        }
+        if predicates.iter().any(|&predicate| !predicate) {
+            return Err(TransformExecutionError::PmapDivergentControlFlow { primitive }.into());
+        }
+        let next =
+            execute_pmap_spmd_jaxpr_with_consts(body, &body_consts, &carries, resolved.len())?;
+        for (expected, actual) in carry_avals.iter().zip(&next) {
+            check_pmap_carries(primitive, expected, actual)?;
+        }
+        carries = next;
+    }
+    Err(pmap_eval_error(fj_lax::EvalError::MaxIterationsExceeded {
+        primitive,
+        max_iterations: max_iter,
+    }))
+}
+
+fn execute_pmap_scan(
+    equation: &fj_core::Equation,
+    resolved: &[Vec<Value>],
+) -> Result<Vec<Vec<Value>>, DispatchError> {
+    let primitive = Primitive::Scan;
+    if equation.sub_jaxprs.len() != 1 {
+        return Err(pmap_control_flow_error(
+            primitive,
+            "scan expects one body sub_jaxpr",
+        ));
+    }
+    let body = &equation.sub_jaxprs[0];
+    let carry_count = body.invars.len().checked_sub(1).ok_or_else(|| {
+        pmap_control_flow_error(
+            primitive,
+            "scan body requires carry inputs and one xs input",
+        )
+    })?;
+    let y_count = body.outvars.len().checked_sub(carry_count).ok_or_else(|| {
+        pmap_control_flow_error(primitive, "scan body must return every carry value")
+    })?;
+    if equation.outputs.len() != body.outvars.len() {
+        return Err(InterpreterError::UnexpectedOutputArity {
+            primitive,
+            expected: equation.outputs.len(),
+            actual: body.outvars.len(),
+        }
+        .into());
+    }
+    let const_count = body.constvars.len();
+    let mut constants = Vec::with_capacity(resolved.len());
+    let mut carries = Vec::with_capacity(resolved.len());
+    let mut xs = Vec::with_capacity(resolved.len());
+    let mut lengths = Vec::with_capacity(resolved.len());
+    for inputs in resolved {
+        if inputs.len() != const_count + carry_count + 1 {
+            return Err(InterpreterError::InputArity {
+                expected: const_count + carry_count + 1,
+                actual: inputs.len(),
+            }
+            .into());
+        }
+        let (captured, operands) = inputs.split_at(const_count);
+        constants.push(captured.to_vec());
+        carries.push(operands[..carry_count].to_vec());
+        let x = &operands[carry_count];
+        let length = match x {
+            Value::Scalar(_) => 1,
+            Value::Tensor(tensor) => tensor.shape.dims.first().copied().ok_or_else(|| {
+                pmap_control_flow_error(primitive, "scan xs must have a leading axis")
+            })? as usize,
+        };
+        lengths.push(length);
+        xs.push(x.clone());
+    }
+    let length = lengths
+        .first()
+        .copied()
+        .ok_or(TransformExecutionError::EmptyVmapOutput)?;
+    if lengths
+        .iter()
+        .any(|&replica_length| replica_length != length)
+    {
+        return Err(TransformExecutionError::PmapDivergentControlFlow { primitive }.into());
+    }
+    if length == 0 {
+        let axis_size = u32::try_from(resolved.len())
+            .map_err(|_| pmap_control_flow_error(primitive, "pmap replica count exceeds u32"))?;
+        return resolved
+            .iter()
+            .zip(carries)
+            .map(|(inputs, mut outputs)| {
+                let avals = inputs
+                    .iter()
+                    .map(fj_trace::ShapedArray::from_value)
+                    .collect::<Vec<_>>();
+                let output_avals = fj_trace::with_pmap_trace_context(axis_size, || {
+                    fj_trace::infer_equation_output_avals(equation, &avals)
+                })
+                .map_err(|error| pmap_control_flow_error(primitive, error.to_string()))?;
+                for aval in output_avals.into_iter().skip(carry_count) {
+                    let tensor =
+                        TensorValue::new(aval.dtype, aval.shape, Vec::new()).map_err(|error| {
+                            pmap_eval_error(fj_lax::EvalError::InvalidTensor(error))
+                        })?;
+                    outputs.push(Value::Tensor(tensor));
+                }
+                Ok(outputs)
+            })
+            .collect();
+    }
+
+    let carry_avals: Vec<Vec<_>> = carries
+        .iter()
+        .map(|carry| {
+            carry
+                .iter()
+                .map(fj_trace::ShapedArray::from_value)
+                .collect()
+        })
+        .collect();
+    let mut emitted = vec![vec![Vec::with_capacity(length); y_count]; resolved.len()];
+    let reverse = equation
+        .params
+        .get("reverse")
+        .is_some_and(|raw| raw == "true");
+    for step in 0..length {
+        fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
+        let index = if reverse { length - 1 - step } else { step };
+        let body_args = carries
+            .iter()
+            .zip(&xs)
+            .map(|(carry, x)| {
+                let mut args = carry.clone();
+                args.push(match x {
+                    Value::Scalar(_) => x.clone(),
+                    Value::Tensor(tensor) => tensor.slice_axis0(index).map_err(|error| {
+                        pmap_eval_error(fj_lax::EvalError::InvalidTensor(error))
+                    })?,
+                });
+                Ok(args)
+            })
+            .collect::<Result<Vec<_>, DispatchError>>()?;
+        let next =
+            execute_pmap_spmd_jaxpr_with_consts(body, &constants, &body_args, resolved.len())?;
+        for (replica, values) in next.into_iter().enumerate() {
+            if values.len() != carry_count + y_count {
+                return Err(InterpreterError::UnexpectedOutputArity {
+                    primitive,
+                    expected: carry_count + y_count,
+                    actual: values.len(),
+                }
+                .into());
+            }
+            check_pmap_carries(primitive, &carry_avals[replica], &values[..carry_count])?;
+            let mut values = values.into_iter();
+            carries[replica] = values.by_ref().take(carry_count).collect();
+            for (bucket, value) in emitted[replica].iter_mut().zip(values) {
+                bucket.push(value);
+            }
+        }
+    }
+    carries
+        .into_iter()
+        .zip(emitted)
+        .map(|(mut outputs, replica_ys)| {
+            for mut values in replica_ys {
+                if reverse {
+                    values.reverse();
+                }
+                let tensor = TensorValue::stack_axis0(&values)
+                    .map_err(|error| pmap_eval_error(fj_lax::EvalError::InvalidTensor(error)))?;
+                outputs.push(Value::Tensor(tensor));
+            }
+            Ok(outputs)
+        })
+        .collect()
+}
+
+fn execute_pmap_control_flow(
+    equation: &fj_core::Equation,
+    resolved: &[Vec<Value>],
+) -> Result<Vec<Vec<Value>>, DispatchError> {
+    match equation.primitive {
+        Primitive::Cond | Primitive::Switch => execute_pmap_branch(equation, resolved),
+        Primitive::While => execute_pmap_while(equation, resolved),
+        Primitive::Scan => execute_pmap_scan(equation, resolved),
+        primitive => Err(pmap_control_flow_error(
+            primitive,
+            "collective sub_jaxprs require cond, switch, while, or scan",
+        )),
+    }
+}
+
 fn execute_pmap_spmd_jaxpr(
     jaxpr: &Jaxpr,
     shard_args: &[Vec<Value>],
     num_devices: usize,
 ) -> Result<Vec<Vec<Value>>, DispatchError> {
+    let shard_consts = vec![Vec::new(); num_devices];
+    execute_pmap_spmd_jaxpr_with_consts(jaxpr, &shard_consts, shard_args, num_devices)
+}
+
+fn execute_pmap_spmd_jaxpr_with_consts(
+    jaxpr: &Jaxpr,
+    shard_consts: &[Vec<Value>],
+    shard_args: &[Vec<Value>],
+    num_devices: usize,
+) -> Result<Vec<Vec<Value>>, DispatchError> {
     use rustc_hash::FxHashMap;
 
-    if !jaxpr.constvars.is_empty() {
-        return Err(InterpreterError::ConstArity {
-            expected: jaxpr.constvars.len(),
-            actual: 0,
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
+    if num_devices == 0 || shard_args.len() != num_devices || shard_consts.len() != num_devices {
+        return Err(InterpreterError::InvariantViolation {
+            detail: "pmap requires matching nonempty replica arguments and constants".to_owned(),
         }
         .into());
     }
-
-    let mut envs: Vec<FxHashMap<fj_core::VarId, Value>> = (0..num_devices)
-        .map(|dev_idx| {
-            let args = &shard_args[dev_idx];
-            let mut env = FxHashMap::with_capacity_and_hasher(
-                jaxpr.invars.len() + jaxpr.equations.len(),
-                Default::default(),
-            );
-            for (var, val) in jaxpr.invars.iter().zip(args.iter()) {
-                env.insert(*var, val.clone());
+    for (dev_consts, dev_args) in shard_consts.iter().zip(shard_args) {
+        if dev_consts.len() != jaxpr.constvars.len() {
+            return Err(InterpreterError::ConstArity {
+                expected: jaxpr.constvars.len(),
+                actual: dev_consts.len(),
             }
-            env
-        })
-        .collect();
-
-    for dev_args in shard_args {
+            .into());
+        }
         if dev_args.len() != jaxpr.invars.len() {
             return Err(InterpreterError::InputArity {
                 expected: jaxpr.invars.len(),
@@ -2636,10 +3123,47 @@ fn execute_pmap_spmd_jaxpr(
             .into());
         }
     }
+    let mut envs: Vec<FxHashMap<fj_core::VarId, Value>> = shard_consts
+        .iter()
+        .zip(shard_args)
+        .map(|(constants, args)| {
+            jaxpr
+                .constvars
+                .iter()
+                .chain(&jaxpr.invars)
+                .copied()
+                .zip(constants.iter().chain(args).cloned())
+                .collect()
+        })
+        .collect();
 
     let empty_params = BTreeMap::new();
     for eqn in &jaxpr.equations {
         fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
+        if eqn.sub_jaxprs.iter().any(pmap_jaxpr_has_collectives) {
+            let resolved = envs
+                .iter()
+                .map(|env| {
+                    eqn.inputs
+                        .iter()
+                        .map(|atom| resolve_spmd_atom(atom, env))
+                        .collect()
+                })
+                .collect::<Result<Vec<Vec<Value>>, DispatchError>>()?;
+            let outputs = execute_pmap_control_flow(eqn, &resolved)?;
+            for (env, values) in envs.iter_mut().zip(outputs) {
+                if values.len() != eqn.outputs.len() {
+                    return Err(InterpreterError::UnexpectedOutputArity {
+                        primitive: eqn.primitive,
+                        expected: eqn.outputs.len(),
+                        actual: values.len(),
+                    }
+                    .into());
+                }
+                env.extend(eqn.outputs.iter().copied().zip(values));
+            }
+            continue;
+        }
         match eqn.primitive {
             Primitive::AxisIndex => {
                 if !eqn.inputs.is_empty() || eqn.outputs.len() != 1 {
@@ -2697,8 +3221,14 @@ fn execute_pmap_spmd_jaxpr(
                 }
                 let sum_val = acc.ok_or(TransformExecutionError::EmptyVmapOutput)?;
                 let (float_sum, denom) = match sum_val.dtype() {
+                    DType::BF16 => (sum_val, Value::scalar_bf16(num_devices as f32)),
+                    DType::F16 => (sum_val, Value::scalar_f16(num_devices as f32)),
                     DType::F32 => (sum_val, Value::scalar_f32(num_devices as f32)),
                     DType::F64 => (sum_val, Value::scalar_f64(num_devices as f64)),
+                    DType::Complex64 => (sum_val, Value::scalar_complex64(num_devices as f32, 0.0)),
+                    DType::Complex128 => {
+                        (sum_val, Value::scalar_complex128(num_devices as f64, 0.0))
+                    }
                     _ => {
                         let mut conv_params = BTreeMap::new();
                         conv_params.insert("new_dtype".to_owned(), "f64".to_owned());
@@ -2790,6 +3320,7 @@ fn execute_pmap_spmd_jaxpr(
         }
     }
 
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
     let mut per_device_outputs = Vec::with_capacity(num_devices);
     for env in &envs {
         let mut dev_out = Vec::with_capacity(jaxpr.outvars.len());
@@ -4228,6 +4759,588 @@ mod tests {
             );
         }
         ledger
+    }
+
+    fn trace_pmap_fixture<F>(function: F, shard_inputs: &[Value]) -> Jaxpr
+    where
+        F: FnOnce(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>,
+    {
+        fj_trace::with_pmap_trace_context(2, || {
+            fj_trace::make_jaxpr_fallible(
+                function,
+                shard_inputs
+                    .iter()
+                    .map(fj_trace::ShapedArray::from_value)
+                    .collect(),
+            )
+        })
+        .unwrap()
+        .into_executable_jaxpr()
+    }
+
+    fn run_pmap_fixture(
+        jaxpr: &Jaxpr,
+        shards: &[Vec<Value>],
+    ) -> Result<Vec<Vec<Value>>, DispatchError> {
+        super::execute_pmap_spmd_jaxpr(jaxpr, shards, shards.len())
+    }
+
+    #[test]
+    fn pmap_collective_scan_recurses_through_branches_and_captures() {
+        let shards = vec![
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(100.0),
+                Value::scalar_f64(2.0),
+                Value::vector_f64(&[1.0, 2.0, 3.0]).unwrap(),
+            ],
+            vec![
+                Value::scalar_f64(10.0),
+                Value::scalar_f64(1000.0),
+                Value::scalar_f64(3.0),
+                Value::vector_f64(&[10.0, 20.0, 30.0]).unwrap(),
+            ],
+        ];
+        for reverse in [false, true] {
+            let jaxpr = trace_pmap_fixture(
+                |args| {
+                    let (carry, ys) = fj_trace::trace_scan(
+                        &[&args[0], &args[1]],
+                        &args[3],
+                        |carry, x| {
+                            let positive =
+                                x.gt(&x.bind_literal(fj_core::Literal::from_f64(0.0))?)?;
+                            let scaled_sum = fj_trace::trace_cond(
+                                &positive,
+                                &[x],
+                                |operands| Ok(vec![operands[0].mul_op(&args[2])?.psum("workers")?]),
+                                |operands| Ok(vec![operands[0].psum("workers")?]),
+                            )?;
+                            let next = carry[0].add_op(&scaled_sum[0])?;
+                            let unscaled = carry[1].add_op(&x.psum("workers")?)?;
+                            Ok((
+                                vec![next.clone(), unscaled],
+                                vec![next, x.all_gather("workers")?],
+                            ))
+                        },
+                        reverse,
+                    )?;
+                    Ok(carry.into_iter().chain(ys).collect())
+                },
+                &shards[0],
+            );
+            let outputs = run_pmap_fixture(&jaxpr, &shards).unwrap();
+            for (replica, outputs) in outputs.iter().enumerate() {
+                assert_eq!(outputs[0], Value::scalar_f64(192.0 + 10.0 * replica as f64));
+                assert_eq!(
+                    outputs[1],
+                    Value::scalar_f64(if replica == 0 { 166.0 } else { 1066.0 })
+                );
+                let offset = 10.0 * replica as f64;
+                let expected_ys = if reverse {
+                    vec![192.0 + offset, 160.0 + offset, 96.0 + offset]
+                } else {
+                    vec![32.0 + offset, 96.0 + offset, 192.0 + offset]
+                };
+                assert_eq!(
+                    outputs[2].as_tensor().unwrap().to_f64_vec().unwrap(),
+                    expected_ys
+                );
+                let gathered = outputs[3].as_tensor().unwrap();
+                assert_eq!(gathered.shape.dims, vec![3, 2]);
+                assert_eq!(
+                    gathered.to_f64_vec().unwrap(),
+                    vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pmap_collective_empty_scan_infers_mixed_outputs_without_running_callbacks() {
+        let empty = Value::Tensor(TensorValue::new_f32_values(Shape::vector(0), vec![]).unwrap());
+        let shards = vec![
+            vec![Value::scalar_f64(7.0), empty.clone()],
+            vec![Value::scalar_f64(9.0), empty],
+        ];
+        for reverse in [false, true] {
+            let jaxpr = trace_pmap_fixture(
+                |args| {
+                    let (carry, ys) = fj_trace::trace_scan(
+                        &[&args[0]],
+                        &args[1],
+                        |carry, x| {
+                            let _unregistered = x.custom_call(
+                                "pmap_empty_scan_body_must_not_run",
+                                &[],
+                                BTreeMap::new(),
+                            )?;
+                            Ok((
+                                vec![carry[0].clone()],
+                                vec![
+                                    x.psum("workers")?,
+                                    x.all_gather("workers")?,
+                                    x.axis_index("workers")?,
+                                ],
+                            ))
+                        },
+                        reverse,
+                    )?;
+                    Ok(carry.into_iter().chain(ys).collect())
+                },
+                &shards[0],
+            );
+            assert!(
+                jaxpr.equations[0].sub_jaxprs[0]
+                    .equations
+                    .iter()
+                    .any(|eqn| eqn.primitive == Primitive::CustomCall)
+            );
+            let outputs = run_pmap_fixture(&jaxpr, &shards).unwrap();
+            for (replica, outputs) in outputs.iter().enumerate() {
+                assert_eq!(outputs[0], shards[replica][0]);
+                for (value, dtype, dims) in [
+                    (&outputs[1], DType::F32, vec![0]),
+                    (&outputs[2], DType::F32, vec![0, 2]),
+                    (&outputs[3], DType::I64, vec![0]),
+                ] {
+                    let tensor = value.as_tensor().unwrap();
+                    assert_eq!(tensor.dtype, dtype);
+                    assert_eq!(tensor.shape.dims, dims);
+                    assert!(tensor.elements.is_empty());
+                }
+            }
+            let nonempty =
+                Value::Tensor(TensorValue::new_f32_values(Shape::vector(1), vec![1.0]).unwrap());
+            let error = run_pmap_fixture(
+                &jaxpr,
+                &[
+                    vec![Value::scalar_f64(7.0), nonempty.clone()],
+                    vec![Value::scalar_f64(9.0), nonempty],
+                ],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("pmap_empty_scan_body_must_not_run")
+            );
+        }
+    }
+
+    #[test]
+    fn pmap_collective_cond_preserves_captures_and_rejects_divergence() {
+        let shard = vec![
+            Value::scalar_bool(true),
+            Value::scalar_f64(2.0),
+            Value::scalar_f64(3.0),
+        ];
+        let jaxpr = trace_pmap_fixture(
+            |args| {
+                fj_trace::trace_cond(
+                    &args[0],
+                    &[&args[1]],
+                    |operands| Ok(vec![operands[0].mul_op(&args[2])?.psum("workers")?]),
+                    |operands| Ok(vec![operands[0].sub_op(&args[2])?.pmean("workers")?]),
+                )
+            },
+            &shard,
+        );
+        for (predicate, expected) in [(true, 26.0), (false, 0.0)] {
+            let outputs = run_pmap_fixture(
+                &jaxpr,
+                &[
+                    vec![
+                        Value::scalar_bool(predicate),
+                        Value::scalar_f64(2.0),
+                        Value::scalar_f64(3.0),
+                    ],
+                    vec![
+                        Value::scalar_bool(predicate),
+                        Value::scalar_f64(5.0),
+                        Value::scalar_f64(4.0),
+                    ],
+                ],
+            )
+            .unwrap();
+            assert_eq!(outputs, vec![vec![Value::scalar_f64(expected)]; 2]);
+        }
+        let error = run_pmap_fixture(
+            &jaxpr,
+            &[
+                shard,
+                vec![
+                    Value::scalar_bool(false),
+                    Value::scalar_f64(5.0),
+                    Value::scalar_f64(4.0),
+                ],
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::TransformExecution(TransformExecutionError::PmapDivergentControlFlow {
+                primitive: Primitive::Cond
+            })
+        ));
+    }
+
+    #[test]
+    fn pmap_collective_switch_clamps_indices_and_allows_independent_selected_branches() {
+        type Branch =
+            fn(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>;
+        let branches: [Branch; 3] = [
+            |args| Ok(vec![args[0].add_op(&args[0])?]),
+            |args| Ok(vec![args[0].clone()]),
+            |args| Ok(vec![args[0].psum("workers")?]),
+        ];
+        let jaxpr = trace_pmap_fixture(
+            |args| args[0].switch(&[&args[1]], branches),
+            &[Value::scalar_i64(0), Value::scalar_f64(2.0)],
+        );
+        for (indices, expected) in [
+            ([-3, -1], [4.0, 10.0]),
+            ([9, 10], [7.0, 7.0]),
+            ([0, 1], [4.0, 5.0]),
+        ] {
+            let outputs = run_pmap_fixture(
+                &jaxpr,
+                &[
+                    vec![Value::scalar_i64(indices[0]), Value::scalar_f64(2.0)],
+                    vec![Value::scalar_i64(indices[1]), Value::scalar_f64(5.0)],
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                outputs,
+                expected
+                    .into_iter()
+                    .map(|value| vec![Value::scalar_f64(value)])
+                    .collect::<Vec<_>>()
+            );
+        }
+        let error = run_pmap_fixture(
+            &jaxpr,
+            &[
+                vec![Value::scalar_i64(0), Value::scalar_f64(2.0)],
+                vec![Value::scalar_i64(2), Value::scalar_f64(5.0)],
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::TransformExecution(TransformExecutionError::PmapDivergentControlFlow {
+                primitive: Primitive::Switch
+            })
+        ));
+    }
+
+    fn pmap_collective_while_fixture(collective_condition: bool, max_iter: usize) -> Jaxpr {
+        trace_pmap_fixture(
+            |args| {
+                fj_trace::trace_while_loop(
+                    &[&args[0]],
+                    |carry| {
+                        let value = if collective_condition {
+                            carry[0].psum("workers")?
+                        } else {
+                            carry[0].clone()
+                        };
+                        value.lt(&args[1])
+                    },
+                    |carry| Ok(vec![carry[0].add_op(&args[2].pmean("workers")?)?]),
+                    Some(max_iter),
+                )
+            },
+            &[
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(20.0),
+                Value::scalar_f64(1.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn pmap_collective_while_handles_condition_body_captures_and_iteration_limits() {
+        let shards = vec![
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(20.0),
+                Value::scalar_f64(1.0),
+            ],
+            vec![
+                Value::scalar_f64(10.0),
+                Value::scalar_f64(20.0),
+                Value::scalar_f64(3.0),
+            ],
+        ];
+        let outputs = run_pmap_fixture(&pmap_collective_while_fixture(true, 4), &shards).unwrap();
+        assert_eq!(
+            outputs,
+            vec![vec![Value::scalar_f64(6.0)], vec![Value::scalar_f64(16.0)]]
+        );
+        let error = run_pmap_fixture(&pmap_collective_while_fixture(true, 2), &shards).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::Primitive(
+                fj_lax::EvalError::MaxIterationsExceeded {
+                    primitive: Primitive::While,
+                    max_iterations: 2
+                }
+            ))
+        ));
+        let divergent = vec![
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(2.0),
+                Value::scalar_f64(1.0),
+            ],
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(4.0),
+                Value::scalar_f64(1.0),
+            ],
+        ];
+        let error =
+            run_pmap_fixture(&pmap_collective_while_fixture(false, 10), &divergent).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::TransformExecution(TransformExecutionError::PmapDivergentControlFlow {
+                primitive: Primitive::While
+            })
+        ));
+    }
+
+    #[test]
+    fn pmap_collective_execution_preserves_per_replica_noncollective_loops() {
+        let shards = vec![
+            vec![Value::scalar_f64(0.0), Value::scalar_f64(2.0)],
+            vec![Value::scalar_f64(0.0), Value::scalar_f64(4.0)],
+        ];
+        let jaxpr = trace_pmap_fixture(
+            |args| {
+                let values = fj_trace::trace_while_loop(
+                    &[&args[0]],
+                    |carry| carry[0].lt(&args[1]),
+                    |carry| {
+                        Ok(vec![carry[0].add_op(
+                            &carry[0].bind_literal(fj_core::Literal::from_f64(1.0))?,
+                        )?])
+                    },
+                    Some(8),
+                )?;
+                Ok(vec![values[0].psum("workers")?])
+            },
+            &shards[0],
+        );
+        assert_eq!(
+            run_pmap_fixture(&jaxpr, &shards).unwrap(),
+            vec![vec![Value::scalar_f64(6.0)]; 2]
+        );
+    }
+
+    fn pmap_scan_carry_contract_fixture(collective: Primitive) -> Jaxpr {
+        let body = Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3), VarId(3)],
+            vec![Equation {
+                primitive: collective,
+                inputs: smallvec![Atom::Var(VarId(2))],
+                outputs: smallvec![VarId(3)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        Jaxpr::new(
+            vec![VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3), VarId(4)],
+            vec![Equation {
+                primitive: Primitive::Scan,
+                inputs: smallvec![Atom::Var(VarId(1)), Atom::Var(VarId(2))],
+                outputs: smallvec![VarId(3), VarId(4)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![body],
+            }],
+        )
+    }
+
+    #[test]
+    fn pmap_collective_scan_rejects_carry_shape_dtype_arity_and_length_changes() {
+        let shards = vec![vec![Value::scalar_f64(0.0), Value::vector_i64(&[1, 2]).unwrap()]; 2];
+        let error = run_pmap_fixture(&pmap_scan_carry_contract_fixture(Primitive::Psum), &shards)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::Primitive(
+                fj_lax::EvalError::TypeMismatch {
+                    primitive: Primitive::Scan,
+                    ..
+                }
+            ))
+        ));
+        let error = run_pmap_fixture(
+            &pmap_scan_carry_contract_fixture(Primitive::AllGather),
+            &shards,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::Primitive(
+                fj_lax::EvalError::ShapeChanged {
+                    primitive: Primitive::Scan,
+                    ..
+                }
+            ))
+        ));
+
+        let mut arity = pmap_scan_carry_contract_fixture(Primitive::Psum);
+        arity.equations[0].outputs.pop();
+        let error = run_pmap_fixture(&arity, &shards).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::UnexpectedOutputArity {
+                primitive: Primitive::Scan,
+                expected: 1,
+                actual: 2
+            })
+        ));
+
+        let mut captured = pmap_scan_carry_contract_fixture(Primitive::Psum);
+        captured.equations[0].sub_jaxprs[0].constvars.push(VarId(9));
+        let error = run_pmap_fixture(&captured, &shards).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::InputArity {
+                expected: 3,
+                actual: 2
+            })
+        ));
+
+        let mut different_lengths = shards;
+        different_lengths[1][1] = Value::vector_i64(&[1]).unwrap();
+        let error = run_pmap_fixture(
+            &pmap_scan_carry_contract_fixture(Primitive::Psum),
+            &different_lengths,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::TransformExecution(TransformExecutionError::PmapDivergentControlFlow {
+                primitive: Primitive::Scan
+            })
+        ));
+    }
+
+    #[test]
+    fn pmap_collective_loops_honor_cancellation_and_shared_checkpoint_budgets() {
+        use fj_core::{
+            CancellationToken, ExecutionContext, ExecutionError, with_execution_context,
+        };
+
+        let jaxpr = pmap_collective_while_fixture(false, 200_000);
+        let shards = vec![
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(100_000.0),
+                Value::scalar_f64(1.0)
+            ];
+            2
+        ];
+        let token = CancellationToken::new();
+        token.cancel("stop collective loop");
+        let context = ExecutionContext::new(token);
+        let error =
+            with_execution_context(&context, || run_pmap_fixture(&jaxpr, &shards)).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::ExecutionInterrupted(
+                ExecutionError::Cancelled { .. }
+            ))
+        ));
+
+        let context = ExecutionContext::default().with_checkpoint_budget(64);
+        let error =
+            with_execution_context(&context, || run_pmap_fixture(&jaxpr, &shards)).unwrap_err();
+        assert!(matches!(
+            error,
+            DispatchError::Interpreter(fj_interpreters::InterpreterError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 64 }
+            ))
+        ));
+        assert!(!fj_core::execution_context_active());
+        let short = vec![
+            vec![
+                Value::scalar_f64(0.0),
+                Value::scalar_f64(3.0),
+                Value::scalar_f64(1.0)
+            ];
+            2
+        ];
+        assert_eq!(
+            run_pmap_fixture(&jaxpr, &short).unwrap(),
+            vec![vec![Value::scalar_f64(3.0)]; 2]
+        );
+    }
+
+    #[test]
+    fn pmap_collective_pmean_preserves_inexact_dtypes_and_complex_components() {
+        let jaxpr = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Pmean,
+                inputs: smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec![VarId(2)],
+                params: BTreeMap::new(),
+                effects: vec![],
+                sub_jaxprs: vec![],
+            }],
+        );
+        for (left, right, expected) in [
+            (
+                Value::scalar_bf16(2.0),
+                Value::scalar_bf16(4.0),
+                Value::scalar_bf16(3.0),
+            ),
+            (
+                Value::scalar_f16(2.0),
+                Value::scalar_f16(4.0),
+                Value::scalar_f16(3.0),
+            ),
+            (
+                Value::scalar_f32(2.0),
+                Value::scalar_f32(4.0),
+                Value::scalar_f32(3.0),
+            ),
+            (
+                Value::scalar_f64(2.0),
+                Value::scalar_f64(4.0),
+                Value::scalar_f64(3.0),
+            ),
+            (
+                Value::scalar_i64(2),
+                Value::scalar_i64(4),
+                Value::scalar_f64(3.0),
+            ),
+            (
+                Value::scalar_complex64(1.0, 2.0),
+                Value::scalar_complex64(3.0, 6.0),
+                Value::scalar_complex64(2.0, 4.0),
+            ),
+            (
+                Value::scalar_complex128(1.0, 2.0),
+                Value::scalar_complex128(3.0, 6.0),
+                Value::scalar_complex128(2.0, 4.0),
+            ),
+        ] {
+            let outputs = run_pmap_fixture(&jaxpr, &[vec![left], vec![right]]).unwrap();
+            assert_eq!(outputs, vec![vec![expected]; 2]);
+        }
     }
 
     #[test]
