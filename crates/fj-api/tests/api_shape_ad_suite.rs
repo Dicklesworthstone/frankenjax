@@ -4343,3 +4343,105 @@ fn scatter_reduction_gradients_compose_through_jit_and_vmap() {
         }
     }
 }
+
+#[test]
+fn large_scatter_products_compose_with_jit_vmap_and_zero_safe_hvp() {
+    const COUNT: u32 = 4097;
+    let mut scatter = equation(Primitive::Scatter, &[0, 1, 2], 3);
+    scatter.params.insert("mode".into(), "mul".into());
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1), VarId(2)],
+        vec![],
+        vec![VarId(4)],
+        vec![scatter, equation(Primitive::ReduceSum, &[3], 4)],
+    );
+    let indices = Value::vector_i64(
+        &(0..COUNT)
+            .map(|position| i64::from(position % 2))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut first_factors = vec![1.; COUNT as usize];
+    first_factors[..3].copy_from_slice(&[0., 2., 3.]);
+    let mut second_factors = first_factors.clone();
+    second_factors[2] = 0.;
+    let mut first_gradient = vec![0.; COUNT as usize];
+    first_gradient[0] = 6.;
+    let mut second_gradient = vec![0.; COUNT as usize];
+    for position in (1..COUNT as usize).step_by(2) {
+        first_gradient[position] = if position == 1 { 3. } else { 6. };
+        second_gradient[position] = if position == 1 { 11. } else { 22. };
+    }
+    for dtype in [DType::F32, DType::F64] {
+        let first_args = vec![
+            tensor(dtype, &[3], &[2., 3., 5.]),
+            indices.clone(),
+            tensor(dtype, &[COUNT], &first_factors),
+        ];
+        let avals = input_avals(&first_args);
+        let derivative = grad(loss.clone())
+            .with_argnums(&[0, 2])
+            .to_grad_jaxpr_with_avals(&avals)
+            .unwrap();
+        assert!(derivative.equations.len() < 4096);
+        let compiled = jit(derivative).call(first_args).unwrap();
+        assert_eq!(compiled[0].dtype(), dtype);
+        assert_eq!(compiled[1].dtype(), dtype);
+        assert_values(&compiled[0], &[0., 2., 1.]);
+        assert_values(&compiled[1], &first_gradient);
+
+        let batched = compose(
+            loss.clone(),
+            vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+        )
+        .with_grad_argnums(&[0, 2])
+        .with_vmap_in_axes("0,none,0")
+        .with_vmap_out_axes("0,0")
+        .with_finite_diff_grad_fallback(false)
+        .call_with_evidence(vec![
+            tensor(dtype, &[2, 3], &[2., 3., 5., 7., 11., 13.]),
+            indices.clone(),
+            tensor(
+                dtype,
+                &[2, COUNT],
+                &[first_factors.clone(), second_factors.clone()].concat(),
+            ),
+        ])
+        .unwrap();
+        batched.composition_proof.verify().unwrap();
+        assert_eq!(batched.outputs[0].as_tensor().unwrap().shape.dims, [2, 3]);
+        assert_eq!(
+            batched.outputs[1].as_tensor().unwrap().shape.dims,
+            [2, COUNT]
+        );
+        assert_values(&batched.outputs[0], &[0., 2., 1., 0., 2., 1.]);
+        assert_values(
+            &batched.outputs[1],
+            &[first_gradient.clone(), second_gradient.clone()].concat(),
+        );
+
+        // Moving both zero factors in the second batch gives
+        // operand[0] * t^2. Each zero update's Hessian-vector entry is 7.
+        let mut direction = vec![0.; COUNT as usize];
+        direction[0] = 1.;
+        direction[2] = 1.;
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0, 2], &avals).unwrap();
+        let curvature = jit(hvp)
+            .call(vec![
+                tensor(dtype, &[3], &[7., 11., 13.]),
+                indices.clone(),
+                tensor(dtype, &[COUNT], &second_factors),
+                tensor(dtype, &[3], &[0.; 3]),
+                Value::vector_i64(&vec![0; COUNT as usize]).unwrap(),
+                tensor(dtype, &[COUNT], &direction),
+            ])
+            .unwrap();
+        let mut expected_curvature = vec![0.; COUNT as usize];
+        expected_curvature[0] = 7.;
+        expected_curvature[2] = 7.;
+        assert_eq!(curvature[0].dtype(), dtype);
+        assert_eq!(curvature[1].dtype(), dtype);
+        assert_values(&curvature[0], &[0.; 3]);
+        assert_values(&curvature[1], &expected_curvature);
+    }
+}
