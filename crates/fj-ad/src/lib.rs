@@ -4380,6 +4380,57 @@ fn require_input_arity(inputs: &[Value], expected: usize) -> Result<(), AdError>
     }
 }
 
+fn is_matrix_primitive(primitive: Primitive) -> bool {
+    matches!(
+        primitive,
+        Primitive::Cholesky
+            | Primitive::Qr
+            | Primitive::Lu
+            | Primitive::Svd
+            | Primitive::Eigh
+            | Primitive::Eig
+            | Primitive::Solve
+            | Primitive::TriangularSolve
+            | Primitive::Det
+            | Primitive::Slogdet
+    )
+}
+
+fn matrix_batch_program(
+    primitive: Primitive,
+    inputs: &[AbstractValue],
+    params: &BTreeMap<String, String>,
+) -> Result<Option<Jaxpr>, AdError> {
+    if !is_matrix_primitive(primitive) || inputs.iter().all(|input| input.shape.rank() <= 2) {
+        return Ok(None);
+    }
+    let inputs = inputs
+        .iter()
+        .map(|input| fj_trace::ShapedArray {
+            dtype: input.dtype,
+            shape: input.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    fj_trace::lower_matrix_batch_primitive(primitive, &inputs, params)
+        .map_err(|error| AdError::EvalFailed(format!("matrix batch lowering: {error}")))
+}
+
+fn matrix_batch_value_program(
+    primitive: Primitive,
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Option<Jaxpr>, AdError> {
+    if !is_matrix_primitive(primitive)
+        || inputs.iter().all(|input| match input {
+            Value::Scalar(_) => true,
+            Value::Tensor(tensor) => tensor.shape.rank() <= 2,
+        })
+    {
+        return Ok(None);
+    }
+    matrix_batch_program(primitive, &symbolic_input_avals(inputs), params)
+}
+
 /// Compute VJP (reverse-mode AD) for a single primitive application.
 pub fn vjp(
     primitive: Primitive,
@@ -4421,6 +4472,17 @@ fn primitive_pullback(
             )));
         }
         return Ok(cotangents);
+    }
+
+    if let Some(program) = matrix_batch_value_program(primitive, inputs, params)? {
+        // QR and Eigh allow an omitted trailing factor cotangent in the
+        // primitive API. Complete that seed before transposing the batch map.
+        if matches!(primitive, Primitive::Qr | Primitive::Eigh) && gs.len() == 1 {
+            let (outputs, _, _) = forward_with_tape(&program, inputs)?;
+            let seeds = [gs[0].clone(), zeros_like(&outputs[1])];
+            return vjp_jaxpr_multi(&program, inputs, &seeds);
+        }
+        return vjp_jaxpr_multi(&program, inputs, gs);
     }
 
     match primitive {
@@ -11387,6 +11449,20 @@ fn jvp_rule(
         return custom_rule(primals, tangents, params);
     }
 
+    if let Some(program) = matrix_batch_value_program(primitive, primals, params)? {
+        let result = jvp(&program, primals, tangents)?;
+        if result.tangents.len() != 1 {
+            return Err(AdError::PrimitiveOutputArity {
+                primitive,
+                expected: 1,
+                actual: result.tangents.len(),
+            });
+        }
+        return result.tangents.into_iter().next().ok_or_else(|| {
+            AdError::EvalFailed("batched matrix JVP produced no tangent".to_owned())
+        });
+    }
+
     let no_params = BTreeMap::new();
     let ep = |prim, inputs: &[Value]| -> Result<Value, AdError> {
         eval_primitive(prim, inputs, &no_params).map_err(|e| AdError::EvalFailed(e.to_string()))
@@ -12438,6 +12514,9 @@ fn jvp_rule_multi(
     primal_outputs: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, AdError> {
+    if let Some(program) = matrix_batch_value_program(primitive, primals, params)? {
+        return jvp(&program, primals, tangents).map(|result| result.tangents);
+    }
     match primitive {
         Primitive::Sort | Primitive::TopK => evaluate_selection_derivative(
             primitive,
@@ -17464,6 +17543,21 @@ fn emit_symbolic_jvp_equation(
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
 
+    if is_matrix_primitive(eqn.primitive)
+        && let Some(avals) = var_avals
+    {
+        let inputs = p_in
+            .iter()
+            .map(|atom| symbolic_atom_aval(atom, avals))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(program) = matrix_batch_program(eqn.primitive, &inputs, params)? {
+            let derivative = build_jvp_jaxpr_with_avals(&program, &inputs)?;
+            let bindings = p_in.iter().chain(&t_in).cloned().collect::<Vec<_>>();
+            let outputs = builder.emit_inline(&derivative, &bindings)?;
+            return Ok(outputs[program.outvars.len()..].to_vec());
+        }
+    }
+
     if eqn.primitive == Primitive::Qr {
         return emit_symbolic_qr_jvp(builder, eqn, t(0), var_avals);
     }
@@ -18656,6 +18750,48 @@ fn emit_symbolic_vjp_outputs(
             expected_at_least: p_out.len(),
             actual: output_cotangents.len(),
         });
+    }
+
+    if is_matrix_primitive(eqn.primitive)
+        && let Some(avals) = var_avals
+    {
+        let inputs = p_in
+            .iter()
+            .map(|atom| symbolic_atom_aval(atom, avals))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(program) = matrix_batch_program(eqn.primitive, &inputs, params)? {
+            let argnums = need_input
+                .iter()
+                .enumerate()
+                .filter_map(|(index, needed)| needed.then_some(index))
+                .collect::<Vec<_>>();
+            let seeded = output_cotangents
+                .iter()
+                .enumerate()
+                .filter_map(|(index, seed)| seed.map(|_| index))
+                .collect::<Vec<_>>();
+            let mut result = vec![None; p_in.len()];
+            if argnums.is_empty() || seeded.is_empty() {
+                return Ok(result);
+            }
+            let pullback = build_reverse_jaxpr_with_avals_internal(
+                &program,
+                &argnums,
+                &inputs,
+                false,
+                Some(&seeded),
+            )?;
+            let bindings = p_in
+                .iter()
+                .cloned()
+                .chain(output_cotangents.iter().flatten().copied().map(Atom::Var))
+                .collect::<Vec<_>>();
+            let outputs = builder.emit_inline(&pullback, &bindings)?;
+            for (index, output) in argnums.into_iter().zip(outputs) {
+                result[index] = Some(output);
+            }
+            return Ok(result);
+        }
     }
 
     if eqn.primitive == Primitive::Qr {

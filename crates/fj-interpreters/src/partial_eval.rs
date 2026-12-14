@@ -1328,13 +1328,30 @@ fn infer_equation_output_avals(
 ) -> Result<Vec<AbstractValue>, PartialEvalError> {
     use fj_core::Primitive::*;
 
-    // Control-flow equations with sub_jaxprs (Cond, Switch, While, Scan) carry their
-    // branch/body output types in `eqn.sub_jaxprs`, which `fj_trace::infer_output_avals`
-    // (taking only primitive, inputs, params) does not see.
-    if !eqn.sub_jaxprs.is_empty()
-        && let Some(avals) = infer_control_flow_sub_jaxpr_avals(eqn, input_avals)?
-    {
-        return Ok(avals);
+    // Captured regions bind constvars before ordinary body inputs. Infer the
+    // complete equation so a zero-carry scan retains each result's shape and
+    // dtype, including integer LU metadata and real singular/eigenvalues.
+    // Legacy partially typed regions still have the fallback below.
+    if !eqn.sub_jaxprs.is_empty() {
+        let trace_inputs = input_avals
+            .iter()
+            .map(|input| fj_trace::ShapedArray {
+                dtype: input.dtype,
+                shape: input.shape.clone(),
+            })
+            .collect::<Vec<_>>();
+        if let Ok(outputs) = fj_trace::infer_equation_output_avals(eqn, &trace_inputs) {
+            return Ok(outputs
+                .into_iter()
+                .map(|output| AbstractValue {
+                    dtype: output.dtype,
+                    shape: output.shape,
+                })
+                .collect());
+        }
+        if let Some(avals) = infer_control_flow_sub_jaxpr_avals(eqn, input_avals)? {
+            return Ok(avals);
+        }
     }
 
     // AUTHORITATIVE PATH: delegate to fj-trace's `infer_output_avals` — the SAME
@@ -4307,6 +4324,101 @@ mod tests {
                 Ok(vec![])
             },
         );
+    }
+
+    #[test]
+    fn captured_matrix_batch_scan_residuals_preserve_shapes_and_dtypes() {
+        let aval = |dtype, dims: &[u32]| AbstractValue {
+            dtype,
+            shape: Shape {
+                dims: dims.to_vec(),
+            },
+        };
+        for (primitive, input, expected) in [
+            (
+                Primitive::Lu,
+                aval(DType::Complex64, &[2, 3, 2]),
+                vec![
+                    aval(DType::Complex64, &[2, 3, 2]),
+                    aval(DType::I32, &[2, 2]),
+                    aval(DType::I32, &[2, 3]),
+                ],
+            ),
+            (
+                Primitive::Svd,
+                aval(DType::Complex64, &[2, 3, 2]),
+                vec![
+                    aval(DType::Complex64, &[2, 3, 2]),
+                    aval(DType::F32, &[2, 2]),
+                    aval(DType::Complex64, &[2, 2, 2]),
+                ],
+            ),
+            (
+                Primitive::Eigh,
+                aval(DType::Complex64, &[2, 2, 2]),
+                vec![
+                    aval(DType::F32, &[2, 2]),
+                    aval(DType::Complex64, &[2, 2, 2]),
+                ],
+            ),
+        ] {
+            let mapped = fj_trace::lower_matrix_batch_primitive(
+                primitive,
+                &[fj_trace::ShapedArray {
+                    dtype: input.dtype,
+                    shape: input.shape.clone(),
+                }],
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            let scan = mapped
+                .equations
+                .iter()
+                .find(|equation| equation.primitive == Primitive::Scan)
+                .unwrap();
+            assert_eq!(scan.params.get("num_carry").map(String::as_str), Some("0"));
+            assert_eq!(scan.sub_jaxprs[0].constvars.len(), 1);
+
+            // The matrix is known while an independent scalar is unknown.
+            // Every decomposition result therefore crosses the staging boundary
+            // as a residual, rather than being inferred only at final execution.
+            let unknown = VarId(
+                mapped
+                    .equations
+                    .iter()
+                    .flat_map(|equation| &equation.outputs)
+                    .map(|var| var.0)
+                    .max()
+                    .unwrap()
+                    + 1,
+            );
+            let mut invars = mapped.invars.clone();
+            invars.push(unknown);
+            let mut equations = mapped.equations.to_vec();
+            let mut outvars = Vec::new();
+            for (index, original) in mapped.outvars.iter().enumerate() {
+                let output = VarId(unknown.0 + 1 + index as u32);
+                equations.push(Equation {
+                    primitive: Primitive::Add,
+                    inputs: smallvec![Atom::Var(*original), Atom::Var(unknown)],
+                    outputs: smallvec![output],
+                    params: BTreeMap::new(),
+                    effects: Vec::new(),
+                    sub_jaxprs: Vec::new(),
+                });
+                outvars.push(output);
+            }
+            let program = Jaxpr::new(invars, Vec::new(), outvars, equations);
+            let staged = partial_eval_jaxpr_typed(
+                &program,
+                &[false, true],
+                Some(&[input, aval(DType::I32, &[])]),
+            )
+            .unwrap();
+            assert_eq!(staged.residual_avals, expected, "{primitive:?}");
+            assert!(staged.out_unknowns.iter().all(|unknown| *unknown));
+        }
     }
 
     #[test]

@@ -197,7 +197,7 @@ fn eval_single_matrix_batches(
     primitive: Primitive,
     inputs: &[Value],
     params: &BTreeMap<String, String>,
-    kernel: fn(&[Value], &BTreeMap<String, String>) -> Result<Value, EvalError>,
+    kernel: impl Fn(&[Value], &BTreeMap<String, String>) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
     if inputs
         .iter()

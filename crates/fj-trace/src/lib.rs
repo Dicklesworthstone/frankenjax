@@ -6,6 +6,9 @@
 
 //! Tracing and abstract-value machinery for FJ-P2C-001.
 
+mod matrix_batch;
+pub use matrix_batch::lower_matrix_batch_primitive;
+
 use fj_core::{Atom, DType, Equation, Jaxpr, Primitive, Shape, Transform, Value, VarId};
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -800,6 +803,84 @@ impl SimpleTraceContext {
         Ok(output_ids)
     }
 
+    fn inline_program(
+        &mut self,
+        program: &Jaxpr,
+        input_ids: &[TracerId],
+        input_avals: &[ShapedArray],
+    ) -> Result<Vec<TracerId>, TraceError> {
+        if !program.constvars.is_empty() || program.invars.len() != input_ids.len() {
+            return Err(TraceError::InvalidAbstractValue);
+        }
+        // Check every nested body before appending anything to the outer trace.
+        let avals = infer_jaxpr_var_avals(program, input_avals)?;
+        let mut bindings: BTreeMap<_, _> = program
+            .invars
+            .iter()
+            .copied()
+            .zip(input_ids.iter().copied())
+            .collect();
+        let mut equations = Vec::with_capacity(program.equations.len());
+        for equation in &program.equations {
+            let inputs = equation
+                .inputs
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Var(var) => {
+                        bindings
+                            .get(var)
+                            .copied()
+                            .ok_or(TraceError::UnboundTracerInput {
+                                tracer_id: TracerId(var.0),
+                            })
+                    }
+                    Atom::Lit(literal) => self.bind_literal(*literal),
+                })
+                .collect::<Result<SmallVec<[TracerId; 4]>, _>>()?;
+            let outputs = equation
+                .outputs
+                .iter()
+                .map(|var| {
+                    let aval = avals.get(var).ok_or(TraceError::UnboundTracerInput {
+                        tracer_id: TracerId(var.0),
+                    })?;
+                    let id = self.allocate_tracer(aval.clone());
+                    bindings.insert(*var, id);
+                    Ok(id)
+                })
+                .collect::<Result<SmallVec<[TracerId; 2]>, TraceError>>()?;
+            equations.push(TraceEquation {
+                primitive: equation.primitive,
+                inputs,
+                outputs,
+                params: equation.params.clone(),
+                sub_jaxprs: equation.sub_jaxprs.clone(),
+                effects: equation.effects.clone(),
+            });
+        }
+        let outputs = program
+            .outvars
+            .iter()
+            .map(|var| {
+                bindings
+                    .get(var)
+                    .copied()
+                    .ok_or(TraceError::UnresolvedOutvar {
+                        tracer_id: TracerId(var.0),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let frame = self.active_frame_mut()?;
+        frame.equations.extend(equations);
+        frame.last_output_ids = Some(outputs.clone());
+        for effect in &program.effects {
+            if !frame.effects.contains(effect) {
+                frame.effects.push(effect.clone());
+            }
+        }
+        Ok(outputs)
+    }
+
     fn process_binary_elementwise_empty_params(
         &mut self,
         primitive: Primitive,
@@ -910,6 +991,9 @@ impl SimpleTraceContext {
         params: &BTreeMap<String, String>,
         output_arity: Option<usize>,
     ) -> Result<Vec<ShapedArray>, TraceError> {
+        if let Some(outputs) = matrix_batch::output_avals(primitive, inputs, params)? {
+            return Ok(outputs);
+        }
         match primitive {
             // Binary elementwise: output shape = broadcast(lhs, rhs)
             Primitive::Add
@@ -3216,6 +3300,9 @@ impl TraceContext for SimpleTraceContext {
             .map(|tracer_id| self.tracer_aval(*tracer_id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
 
+        if let Some(program) = lower_matrix_batch_primitive(primitive, &input_avals, &params)? {
+            return self.inline_program(&program, input_ids, &input_avals);
+        }
         let output_avals = Self::infer_primitive_output_avals(primitive, &input_avals, &params)?;
         let output_ids = output_avals
             .into_iter()
