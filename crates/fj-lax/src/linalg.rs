@@ -2,7 +2,11 @@
 
 //! Linear algebra primitives: Cholesky, triangular solve, and QR decomposition.
 
-use fj_core::{DType, Literal, Primitive, Shape, TensorValue, Value};
+use fj_core::{
+    AbstractValue, DType, Literal, LiteralBuffer, MatrixBatchPlan, Primitive, Shape, TensorValue,
+    Value,
+};
+use std::collections::BTreeMap;
 
 use crate::EvalError;
 use crate::tensor_contraction::matmul_2d_into;
@@ -13,6 +17,289 @@ type ComplexScalar = (f64, f64);
 type ComplexVector = Vec<ComplexScalar>;
 type ComplexMatrix = Vec<ComplexScalar>;
 type EigQrResult = (ComplexVector, ComplexVector);
+
+#[cfg(test)]
+#[path = "matrix_batch_tests.rs"]
+mod matrix_batch_tests;
+
+/// Lift the established matrix kernels over trailing matrix dimensions. The
+/// shared plan validates even empty batches; those produce typed empty outputs
+/// without executing a synthetic matrix. Dense buffers remain shared while
+/// slicing inputs and concatenating output lanes.
+fn eval_matrix_batches(
+    primitive: Primitive,
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+    kernel: impl Fn(&[Value], &BTreeMap<String, String>) -> Result<Vec<Value>, EvalError>,
+) -> Result<Vec<Value>, EvalError> {
+    let arity = if matches!(primitive, Primitive::Solve | Primitive::TriangularSolve) {
+        2
+    } else {
+        1
+    };
+    if inputs.len() != arity {
+        return kernel(inputs, params);
+    }
+    if inputs
+        .iter()
+        .all(|value| value.as_tensor().is_none_or(|tensor| tensor.rank() <= 2))
+    {
+        // Preserve ordinary matrix validation and avoid allocating a layout.
+        return kernel(inputs, params);
+    }
+    let avals = inputs
+        .iter()
+        .map(|value| AbstractValue {
+            dtype: value.dtype(),
+            shape: value
+                .as_tensor()
+                .map_or_else(Shape::scalar, |t| t.shape.clone()),
+        })
+        .collect::<Vec<_>>();
+    let plan = MatrixBatchPlan::for_primitive(primitive, &avals, params)
+        .map_err(|detail| EvalError::Unsupported { primitive, detail })?
+        .ok_or_else(|| EvalError::Unsupported {
+            primitive,
+            detail: "primitive has no matrix batch layout".to_owned(),
+        })?;
+    if plan.batch_shape.dims.is_empty() {
+        return kernel(inputs, params);
+    }
+    let batch_size = matrix_element_count(&plan.batch_shape)?;
+    let mut parts = vec![Vec::new(); plan.output_core_avals.len()];
+    for lane in 0..batch_size {
+        let lane_inputs = inputs
+            .iter()
+            .zip(&plan.input_core_shapes)
+            .zip(&plan.input_batch_shapes)
+            .map(|((value, core_shape), batch_shape)| {
+                matrix_batch_lane(value, core_shape, batch_shape, &plan.batch_shape, lane)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = kernel(&lane_inputs, params)?;
+        if outputs.len() != plan.output_core_avals.len() {
+            return Err(EvalError::Unsupported {
+                primitive,
+                detail: format!(
+                    "matrix kernel returned {} outputs, expected {}",
+                    outputs.len(),
+                    plan.output_core_avals.len()
+                ),
+            });
+        }
+        for ((output, expected), output_parts) in outputs
+            .into_iter()
+            .zip(&plan.output_core_avals)
+            .zip(&mut parts)
+        {
+            let actual_shape = output
+                .as_tensor()
+                .map_or_else(Shape::scalar, |t| t.shape.clone());
+            if output.dtype() != expected.dtype || actual_shape != expected.shape {
+                return Err(EvalError::Unsupported {
+                    primitive,
+                    detail: format!(
+                        "matrix kernel result {:?} {:?} disagrees with layout {:?} {:?}",
+                        output.dtype(),
+                        actual_shape.dims,
+                        expected.dtype,
+                        expected.shape.dims
+                    ),
+                });
+            }
+            let buffer = match output {
+                Value::Scalar(literal) => LiteralBuffer::new(vec![literal]),
+                Value::Tensor(tensor) => tensor.elements,
+            };
+            let len = buffer.len();
+            if len != 0 {
+                output_parts.push((buffer, 0, len));
+            }
+        }
+    }
+    plan.output_avals()
+        .into_iter()
+        .zip(parts)
+        .map(|(output, output_parts)| {
+            let elements = LiteralBuffer::from_concat_slices(output_parts).ok_or_else(|| {
+                EvalError::InvalidTensor(fj_core::ValueError::ShapeOverflow {
+                    shape: output.shape.clone(),
+                })
+            })?;
+            TensorValue::new_with_literal_buffer(output.dtype, output.shape, elements)
+                .map(Value::Tensor)
+                .map_err(EvalError::InvalidTensor)
+        })
+        .collect()
+}
+
+fn matrix_element_count(shape: &Shape) -> Result<usize, EvalError> {
+    shape
+        .element_count()
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| {
+            EvalError::InvalidTensor(fj_core::ValueError::ShapeOverflow {
+                shape: shape.clone(),
+            })
+        })
+}
+
+fn matrix_batch_lane(
+    value: &Value,
+    core_shape: &Shape,
+    input_batch: &Shape,
+    output_batch: &Shape,
+    lane: usize,
+) -> Result<Value, EvalError> {
+    if input_batch.dims.is_empty() {
+        return Ok(value.clone());
+    }
+    let Value::Tensor(tensor) = value else {
+        return Err(EvalError::InvalidTensor(
+            fj_core::ValueError::RankZeroAxisSliceUnsupported,
+        ));
+    };
+    let mut remaining = lane;
+    let mut input_index = 0_usize;
+    let mut stride = 1_usize;
+    let leading = output_batch.rank() - input_batch.rank();
+    for axis in (0..output_batch.rank()).rev() {
+        let extent = output_batch.dims[axis] as usize;
+        // Empty batch dimensions never reach this loop: there are no lanes.
+        let coordinate = remaining % extent;
+        remaining /= extent;
+        if axis >= leading {
+            let input_extent = input_batch.dims[axis - leading] as usize;
+            if input_extent != 1 {
+                input_index += coordinate * stride;
+            }
+            stride *= input_extent;
+        }
+    }
+    let count = matrix_element_count(core_shape)?;
+    let start = input_index.checked_mul(count).ok_or_else(|| {
+        EvalError::InvalidTensor(fj_core::ValueError::ShapeOverflow {
+            shape: tensor.shape.clone(),
+        })
+    })?;
+    let elements = LiteralBuffer::from_concat_slices(vec![(tensor.elements.clone(), start, count)])
+        .ok_or_else(|| {
+            EvalError::InvalidTensor(fj_core::ValueError::ShapeOverflow {
+                shape: tensor.shape.clone(),
+            })
+        })?;
+    TensorValue::new_with_literal_buffer(tensor.dtype, core_shape.clone(), elements)
+        .map(Value::Tensor)
+        .map_err(EvalError::InvalidTensor)
+}
+
+fn eval_single_matrix_batches(
+    primitive: Primitive,
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+    kernel: fn(&[Value], &BTreeMap<String, String>) -> Result<Value, EvalError>,
+) -> Result<Value, EvalError> {
+    if inputs
+        .iter()
+        .all(|value| value.as_tensor().is_none_or(|tensor| tensor.rank() <= 2))
+    {
+        return kernel(inputs, params);
+    }
+    eval_matrix_batches(primitive, inputs, params, |values, parameters| {
+        kernel(values, parameters).map(|value| vec![value])
+    })?
+    .into_iter()
+    .next()
+    .ok_or_else(|| EvalError::Unsupported {
+        primitive,
+        detail: "matrix kernel returned no output".to_owned(),
+    })
+}
+
+fn matrix_bool_param(params: &BTreeMap<String, String>, key: &str, default: bool) -> bool {
+    // MatrixBatchPlan has already rejected malformed parameter values.
+    params.get(key).map_or(default, |raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn eval_cholesky(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_single_matrix_batches(Primitive::Cholesky, inputs, params, eval_cholesky_matrix)
+}
+
+pub(crate) fn eval_qr(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Qr, inputs, params, eval_qr_matrix)
+}
+
+pub(crate) fn eval_lu(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Lu, inputs, params, eval_lu_matrix)
+}
+
+pub(crate) fn eval_svd(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Svd, inputs, params, eval_svd_matrix)
+}
+
+pub(crate) fn eval_eigh(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Eigh, inputs, params, eval_eigh_matrix)
+}
+
+pub(crate) fn eval_eig(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Eig, inputs, params, eval_eig_matrix)
+}
+
+pub(crate) fn eval_solve(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_single_matrix_batches(Primitive::Solve, inputs, params, eval_solve_matrix)
+}
+
+pub(crate) fn eval_triangular_solve(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_single_matrix_batches(
+        Primitive::TriangularSolve,
+        inputs,
+        params,
+        eval_triangular_solve_matrix,
+    )
+}
+
+pub(crate) fn eval_det(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Value, EvalError> {
+    eval_single_matrix_batches(Primitive::Det, inputs, params, eval_det_matrix)
+}
+
+pub(crate) fn eval_slogdet(
+    inputs: &[Value],
+    params: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, EvalError> {
+    eval_matrix_batches(Primitive::Slogdet, inputs, params, eval_slogdet_matrix)
+}
 
 // ── Complex Arithmetic Helpers ──────────────────────────────────────
 
@@ -248,7 +535,7 @@ fn linalg_literal_from_f64(dtype: DType, value: f64) -> Literal {
 ///
 /// Uses the standard row-by-row algorithm (Cholesky–Banachiewicz).
 /// Input must be a Hermitian positive-definite matrix (symmetric for real).
-pub(crate) fn eval_cholesky(
+fn eval_cholesky_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
@@ -1263,7 +1550,7 @@ fn batched_tri_solve(
     }
 }
 
-pub(crate) fn eval_triangular_solve(
+fn eval_triangular_solve_matrix(
     inputs: &[Value],
     params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
@@ -1278,7 +1565,26 @@ pub(crate) fn eval_triangular_solve(
     }
 
     let (m_a, n_a, a, dtype_a) = extract_complex_matrix(primitive, &inputs[0])?;
-    let (m_b, n_b, b, dtype_b) = extract_complex_matrix(primitive, &inputs[1])?;
+    let vector_rhs = inputs[1]
+        .as_tensor()
+        .is_some_and(|tensor| tensor.rank() == 1);
+    let rhs = if let Value::Tensor(tensor) = &inputs[1]
+        && vector_rhs
+    {
+        Value::Tensor(
+            TensorValue::new_with_literal_buffer(
+                tensor.dtype,
+                Shape {
+                    dims: vec![tensor.shape.dims[0], 1],
+                },
+                tensor.elements.clone(),
+            )
+            .map_err(EvalError::InvalidTensor)?,
+        )
+    } else {
+        inputs[1].clone()
+    };
+    let (m_b, n_b, b, dtype_b) = extract_complex_matrix(primitive, &rhs)?;
 
     if m_a != n_a {
         return Err(EvalError::Unsupported {
@@ -1299,13 +1605,9 @@ pub(crate) fn eval_triangular_solve(
         });
     }
 
-    let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-    let transpose_a = params
-        .get("transpose_a")
-        .is_some_and(|v| v.trim() == "true");
-    let unit_diagonal = params
-        .get("unit_diagonal")
-        .is_some_and(|v| v.trim() == "true");
+    let lower = matrix_bool_param(params, "lower", true);
+    let transpose_a = matrix_bool_param(params, "transpose_a", false);
+    let unit_diagonal = matrix_bool_param(params, "unit_diagonal", false);
 
     let n = m_a;
     let forward = lower != transpose_a;
@@ -1318,18 +1620,22 @@ pub(crate) fn eval_triangular_solve(
     // value (near-singular), matching jnp (NumPy raises).
     let is_real = !matches!(dtype_a, DType::Complex64 | DType::Complex128)
         && !matches!(dtype_b, DType::Complex64 | DType::Complex128);
-    if is_real {
+    let mut output = if is_real {
         let ar: Vec<f64> = a.iter().map(|t| t.0).collect();
         let mut xr: Vec<f64> = b.iter().map(|t| t.0).collect();
         batched_tri_solve_real(&ar, &mut xr, n, n_b, forward, transpose_a, unit_diagonal);
         let x: Vec<(f64, f64)> = xr.into_iter().map(|v| (v, 0.0)).collect();
-        return complex_matrix_to_value(n, n_b, &x, out_dtype);
+        complex_matrix_to_value(n, n_b, &x, out_dtype)?
+    } else {
+        // Complex path: solve all n_b RHS columns together, streaming A once.
+        let mut x = b.clone();
+        batched_tri_solve(&a, &mut x, n, n_b, forward, transpose_a, unit_diagonal);
+        complex_matrix_to_value(n, n_b, &x, out_dtype)?
+    };
+    if vector_rhs && let Value::Tensor(tensor) = &mut output {
+        tensor.shape.dims.pop();
     }
-
-    // Complex path: solve all n_b RHS columns together, streaming A once.
-    let mut x = b.clone();
-    batched_tri_solve(&a, &mut x, n, n_b, forward, transpose_a, unit_diagonal);
-    complex_matrix_to_value(n, n_b, &x, out_dtype)
+    Ok(output)
 }
 
 // ── QR decomposition ───────────────────────────────────────────────
@@ -1338,7 +1644,7 @@ pub(crate) fn eval_triangular_solve(
 ///
 /// Returns `[Q, R]` where Q is m×k unitary and R is k×n upper-triangular,
 /// with k = min(m, n). When `full_matrices=true`, Q is m×m and R is m×n.
-pub(crate) fn eval_qr(
+fn eval_qr_matrix(
     inputs: &[Value],
     params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
@@ -1352,9 +1658,7 @@ pub(crate) fn eval_qr(
         });
     }
 
-    let full_matrices = params
-        .get("full_matrices")
-        .is_some_and(|v| v.trim() == "true");
+    let full_matrices = matrix_bool_param(params, "full_matrices", false);
 
     // Real input → the (blocked) real Householder QR. Householder handles zero
     // pivots/columns fine, so this runs for ALL real matrices (the prior
@@ -1864,7 +2168,7 @@ pub fn qr_real_bench(a: Vec<f64>, m: usize, n: usize, blocked: bool) -> Vec<Valu
 ///     L is stored below the diagonal, U on and above diagonal
 ///   - pivots is length min(m,n) containing pivot indices
 ///   - permutation is length m containing the row permutation
-pub(crate) fn eval_lu(
+fn eval_lu_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
@@ -2196,7 +2500,7 @@ fn eval_lu_real_matrix(
 ///   - Vt is k×n (right singular vectors, transposed)
 ///
 /// k = min(m, n). When `full_matrices=true`, U is m×m and Vt is n×n.
-pub(crate) fn eval_svd(
+fn eval_svd_matrix(
     inputs: &[Value],
     params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
@@ -2210,9 +2514,7 @@ pub(crate) fn eval_svd(
         });
     }
 
-    let full_matrices = params
-        .get("full_matrices")
-        .is_some_and(|v| v.trim() == "true");
+    let full_matrices = matrix_bool_param(params, "full_matrices", false);
 
     // Real fast path (thin SVD). For real input the complex kernel below
     // touches only the real component (A^H A, the Hermitian Jacobi sweep, and
@@ -3917,7 +4219,7 @@ fn hermitian_eigh_2x2(a: f64, b: ComplexScalar, d: f64) -> (Vec<f64>, ComplexMat
 ///
 /// Returns `[W, V]` where W is a vector of real eigenvalues (ascending) and V
 /// contains eigenvectors as columns.
-pub(crate) fn eval_eigh(
+fn eval_eigh_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
@@ -4298,7 +4600,7 @@ fn complex_solve_system(
 ///
 /// inputs: [A, b] where A is n×n and b is n or n×m
 /// Returns x such that Ax = b
-pub(crate) fn eval_solve(
+fn eval_solve_matrix(
     inputs: &[Value],
     params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
@@ -4560,7 +4862,7 @@ fn complex_det(a: &[(f64, f64)], n: usize) -> (f64, f64) {
 ///
 /// Input: A square matrix [n, n]
 /// Output: Scalar determinant
-pub(crate) fn eval_det(
+fn eval_det_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
@@ -4606,7 +4908,7 @@ pub(crate) fn eval_det(
 ///
 /// Input: A square matrix [n, n]
 /// Output: Two scalars (sign, logabsdet)
-pub(crate) fn eval_slogdet(
+fn eval_slogdet_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
@@ -5103,7 +5405,7 @@ fn complex_eig_qr(a: &[ComplexScalar], n: usize) -> EigQrResult {
     (eigenvalues, eigenvectors)
 }
 
-pub(crate) fn eval_eig(
+fn eval_eig_matrix(
     inputs: &[Value],
     _params: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {

@@ -7,6 +7,9 @@
 #[cfg(test)]
 pub mod proptest_strategies;
 
+mod matrix_batch;
+pub use matrix_batch::MatrixBatchPlan;
+
 use half::{bf16, f16};
 use rustc_hash::FxHashSet;
 use serde::ser::SerializeSeq;
