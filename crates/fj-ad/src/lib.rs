@@ -6968,226 +6968,8 @@ fn primitive_pullback(
         // silently diverged from the oracle (a grad() through eig would
         // succeed with a wrong zero gradient). Fail closed to match JAX.
         Primitive::Eig => Err(AdError::UnsupportedPrimitive(Primitive::Eig)),
-        // ── SVD VJP ──
-        // A = U diag(s) V^T. Given cotangents g_U, g_s, g_Vt:
-        // G[i,j] = [s_j(D_U[i,j]-D_U[j,i]) + s_i(D_V[i,j]-D_V[j,i])] / (s_j²-s_i²)
-        // G[i,i] = g_s[i]
-        // dA = U G V^T + (I-UU^T) g_U Σ^{-1} V^T + U Σ^{-1} g_V^T (I-VV^T)
-        Primitive::Svd => {
-            let g_u = &gs[0];
-            let g_s_val = if gs.len() > 1 {
-                &gs[1]
-            } else {
-                &zeros_like(&output_values[1])
-            };
-            let g_vt = if gs.len() > 2 {
-                &gs[2]
-            } else {
-                &zeros_like(&output_values[2])
-            };
-
-            let u_val = &output_values[0];
-            let s_val = &output_values[1];
-            let vt_val = &output_values[2];
-
-            let u_t = u_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: U must be tensor".to_owned()))?;
-            let vt_t = vt_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: Vt must be tensor".to_owned()))?;
-            let gu_t = g_u
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: g_U must be tensor".to_owned()))?;
-            let gvt_t = g_vt
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: g_Vt must be tensor".to_owned()))?;
-
-            let s_vec: Vec<f64> = s_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: S must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let gs_vec: Vec<f64> = g_s_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD VJP: g_S must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            let m = u_t.shape.dims[0] as usize;
-            let k = s_vec.len();
-            let n = vt_t.shape.dims[1] as usize;
-
-            // g_V = g_Vt^T (V = Vt^T is used implicitly via Vt throughout)
-            let gv_val = transpose_2d(gvt_t)?;
-            let gv_t = tensor_value(&gv_val, "SVD VJP transpose(g_Vt)")?;
-
-            // D_U = U^T g_U [k×k], D_V = V^T g_V [k×k]
-            let ut_val = transpose_2d(u_t)?;
-            let ut = tensor_value(&ut_val, "SVD VJP transpose(U)")?;
-            let d_u_val = matmul_2d(ut, gu_t)?;
-            let d_u = tensor_value(&d_u_val, "SVD VJP U^T @ g_U")?;
-            let vt_for_dv = vt_t; // V^T = Vt
-            let d_v_val = matmul_2d(vt_for_dv, gv_t)?;
-            let d_v = tensor_value(&d_v_val, "SVD VJP V^T @ g_V")?;
-
-            let du_vals: Vec<f64> = d_u
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let dv_vals: Vec<f64> = d_v
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Build G[k×k]
-            let mut g_mat = vec![0.0f64; k * k];
-            for i in 0..k {
-                g_mat[i * k + i] = gs_vec[i]; // diagonal
-                for j in 0..k {
-                    if i != j {
-                        let si = s_vec[i];
-                        let sj = s_vec[j];
-                        let denom = sj * sj - si * si;
-                        if denom.abs() > 1e-20 {
-                            let du_ij = du_vals[i * k + j];
-                            let du_ji = du_vals[j * k + i];
-                            let dv_ij = dv_vals[i * k + j];
-                            let dv_ji = dv_vals[j * k + i];
-                            g_mat[i * k + j] =
-                                (sj * (du_ij - du_ji) + si * (dv_ij - dv_ji)) / denom;
-                        }
-                        // else: degenerate singular values, G[i,j] = 0
-                    }
-                }
-            }
-            let g_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![k as u32, k as u32],
-                },
-                g_mat.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            // dA_core = U G V^T [m×n]
-            let ug = matmul_2d(u_t, &g_tensor)?;
-            let da_core = matmul_2d(tensor_value(&ug, "SVD VJP U @ G")?, vt_t)?;
-
-            let mut da_vals: Vec<f64> = da_core
-                .as_tensor()
-                .ok_or_else(|| {
-                    AdError::EvalFailed("SVD VJP core gradient: expected tensor value".to_owned())
-                })?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Extra term for m > k: (I_m - UU^T) g_U Σ^{-1} V^T
-            if m > k {
-                let u_vals: Vec<f64> = u_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let gu_vals: Vec<f64> = gu_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // proj_gu = g_U - U(U^T g_U) = g_U - U D_U [m×k]
-                let u_du = matmul_f64(m, k, k, &u_vals, &du_vals);
-                let proj_gu: Vec<f64> = gu_vals
-                    .iter()
-                    .zip(u_du.iter())
-                    .map(|(a, b)| a - b)
-                    .collect();
-                // proj_gu @ Σ^{-1} [m×k]
-                let mut proj_sinv = vec![0.0; m * k];
-                for i in 0..m {
-                    for j in 0..k {
-                        let sinv = if s_vec[j].abs() > 1e-20 {
-                            1.0 / s_vec[j]
-                        } else {
-                            0.0
-                        };
-                        proj_sinv[i * k + j] = proj_gu[i * k + j] * sinv;
-                    }
-                }
-                // ... @ V^T [m×n] (V^T = Vt)
-                let vt_vals: Vec<f64> = vt_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let extra = matmul_f64(m, k, n, &proj_sinv, &vt_vals);
-                for i in 0..m * n {
-                    da_vals[i] += extra[i];
-                }
-            }
-            // Extra term for n > k: U Σ^{-1} g_V^T (I_n - VV^T)
-            if n > k {
-                let u_vals: Vec<f64> = u_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // g_V^T - V^T(V g_V^T) = g_Vt - Vt (Vt^T g_Vt)^T ... complex
-                // proj_gvt = g_V^T (I - VV^T) = g_Vt - (Vt^T Vt) g_Vt... no
-                // g_V^T (I-VV^T) where g_V = g_Vt^T, V = Vt^T
-                // = g_Vt (I - Vt^T Vt)
-                // D_V = Vt g_Vt^T [k×k], so Vt^T Vt g_Vt^T = Vt^T D_V^T ... hmm
-                // Simpler: proj = g_Vt - D_V Vt where D_V = Vt g_Vt^T
-                // Actually: g_V^T (I-VV^T) = g_Vt - g_Vt V V^T = g_Vt - g_Vt Vt^T Vt
-                // = g_Vt (I_n - Vt^T Vt)
-                let gvt_vals: Vec<f64> = gvt_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let vt_vals: Vec<f64> = vt_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // Vt^T [n×k] @ Vt [k×n] = VV^T [n×n]
-                let vt_trans = transpose_f64(k, n, &vt_vals);
-                let vvt = matmul_f64(n, k, n, &vt_trans, &vt_vals);
-                // g_Vt (I - VV^T) [k×n]
-                let gvt_vvt = matmul_f64(k, n, n, &gvt_vals, &vvt);
-                let proj_gvt: Vec<f64> = gvt_vals
-                    .iter()
-                    .zip(gvt_vvt.iter())
-                    .map(|(a, b)| a - b)
-                    .collect();
-                // U Σ^{-1} [m×k] @ proj_gvt [k×n]
-                let mut u_sinv = vec![0.0; m * k];
-                for i in 0..m {
-                    for j in 0..k {
-                        let sinv = if s_vec[j].abs() > 1e-20 {
-                            1.0 / s_vec[j]
-                        } else {
-                            0.0
-                        };
-                        u_sinv[i * k + j] = u_vals[i * k + j] * sinv;
-                    }
-                }
-                let extra = matmul_f64(m, k, n, &u_sinv, &proj_gvt);
-                for i in 0..m * n {
-                    da_vals[i] += extra[i];
-                }
-            }
-
-            let da = build_matrix_f64(m, n, &da_vals)?;
-            Ok(vec![da])
-        }
+        // Transpose the same typed, complex-aware graph used by staged AD.
+        Primitive::Svd => evaluate_svd_derivative(inputs, output_values, gs, params, true),
         // ── Eigh VJP ──
         // A = V diag(w) V^T. Given cotangents g_w, g_V:
         // middle = diag(g_w) + F ⊙ (V^T g_V)
@@ -10994,39 +10776,6 @@ fn tensor_value<'a>(value: &'a Value, context: &'static str) -> Result<&'a Tenso
         .ok_or_else(|| AdError::EvalFailed(format!("{context}: expected tensor value, got scalar")))
 }
 
-// ── Linear algebra matrix helpers ──────────────────────────────────
-
-/// Build a rank-2 f64 tensor Value from row-major data.
-fn build_matrix_f64(m: usize, n: usize, data: &[f64]) -> Result<Value, AdError> {
-    let elements: Vec<Literal> = data.iter().map(|&v| Literal::from_f64(v)).collect();
-    let shape = Shape {
-        dims: vec![m as u32, n as u32],
-    };
-    let tensor = TensorValue::new(DType::F64, shape, elements)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-    Ok(Value::Tensor(tensor))
-}
-
-/// Multiply two row-major matrices: C = A @ B (m×k, k×n → m×n).
-fn matmul_f64(m: usize, k: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
-    // Same lever as `matmul_2d`: route the 18 SVD/eigh/linalg-VJP call sites through
-    // fj-lax's blocked/threaded/register-microkernel GEMM instead of this naive
-    // cache-hostile i-j-p triple loop. Tolerance-legal (VJP/grad parity is not bit-exact);
-    // measured 22-119x at 256-1024 (same kernel swap as `matmul_2d_gemm_routed_vs_naive`).
-    fj_lax::tensor_contraction::matmul_2d(a, m, k, b, n)
-}
-
-/// Transpose a row-major matrix: (m×n) → (n×m).
-fn transpose_f64(m: usize, n: usize, a: &[f64]) -> Vec<f64> {
-    let mut t = vec![0.0_f64; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            t[j * m + i] = a[i * n + j];
-        }
-    }
-    t
-}
-
 // ── Cholesky VJP ───────────────────────────────────────────────────
 
 fn cholesky_conjugate(value: &Value) -> Result<Value, AdError> {
@@ -13013,224 +12762,7 @@ fn jvp_rule_multi(
 
             Ok(vec![lu_dot, zeros_like(pivots_val), zeros_like(perm_val)])
         }
-        // ── SVD JVP ──
-        // A = U Σ V^T.  dA → (dU, ds, dVt)
-        // M = U^T dA V;  ds = diag(M)
-        // Ω_U[i,j] = (s_j M[i,j] + s_i M[j,i]) / (s_j² - s_i²)
-        // Ω_V[i,j] = (s_i M[i,j] + s_j M[j,i]) / (s_j² - s_i²)
-        // dU = U Ω_U;  dV = V Ω_V;  dVt = Ω_V^T Vt
-        Primitive::Svd => {
-            // A detached SVD has identically zero tangent for every output,
-            // including complex singular vectors and repeated singular values.
-            if is_zero_value(&tangents[0]) {
-                return Ok(primal_outputs.iter().map(zeros_like).collect());
-            }
-
-            let da = &tangents[0];
-            let u_val = &primal_outputs[0];
-            let s_val = &primal_outputs[1];
-            let vt_val = &primal_outputs[2];
-
-            let u_t = u_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD JVP: U must be tensor".to_owned()))?;
-            let vt_t = vt_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD JVP: Vt must be tensor".to_owned()))?;
-            let da_t = da
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD JVP: dA must be tensor".to_owned()))?;
-
-            let s_vec: Vec<f64> = s_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("SVD JVP: S must be tensor".to_owned()))?
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            let m = u_t.shape.dims[0] as usize;
-            let k = s_vec.len();
-            let n = vt_t.shape.dims[1] as usize;
-
-            // V = Vt^T [n×k]
-            let v_val = transpose_2d(vt_t)?;
-            let v_t = tensor_value(&v_val, "SVD JVP transpose(Vt)")?;
-
-            // M = U^T dA V [k×k]
-            let ut_val = transpose_2d(u_t)?;
-            let ut = tensor_value(&ut_val, "SVD JVP transpose(U)")?;
-            let ut_da = matmul_2d(ut, da_t)?;
-            let m_val = matmul_2d(tensor_value(&ut_da, "SVD JVP U^T @ dA")?, v_t)?;
-            let m_t = tensor_value(&m_val, "SVD JVP projected tangent")?;
-            let m_vals: Vec<f64> = m_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // ds = diag(M)
-            let ds: Vec<Literal> = (0..k)
-                .map(|i| Literal::from_f64(m_vals[i * k + i]))
-                .collect();
-            let ds_val = Value::Tensor(
-                TensorValue::new(
-                    DType::F64,
-                    Shape {
-                        dims: vec![k as u32],
-                    },
-                    ds,
-                )
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-            );
-
-            // Build Ω_U and Ω_V [k×k]
-            let mut omega_u = vec![0.0f64; k * k];
-            let mut omega_v = vec![0.0f64; k * k];
-            for i in 0..k {
-                for j in 0..k {
-                    if i != j {
-                        let si = s_vec[i];
-                        let sj = s_vec[j];
-                        let denom = sj * sj - si * si;
-                        if denom.abs() > 1e-20 {
-                            let mij = m_vals[i * k + j];
-                            let mji = m_vals[j * k + i];
-                            omega_u[i * k + j] = (sj * mij + si * mji) / denom;
-                            omega_v[i * k + j] = (si * mij + sj * mji) / denom;
-                        }
-                    }
-                }
-            }
-
-            // dU = U Ω_U [m×k]
-            let omega_u_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![k as u32, k as u32],
-                },
-                omega_u.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let mut du = matmul_2d(u_t, &omega_u_tensor)?;
-
-            // dVt = Ω_V^T Vt [k×n]  (since dV = V Ω_V, dVt = dV^T = Ω_V^T V^T = Ω_V^T Vt)
-            // But Ω_V is antisymmetric, so Ω_V^T = -Ω_V
-            let neg_omega_v: Vec<f64> = omega_v.iter().map(|&v| -v).collect();
-            let neg_omega_v_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![k as u32, k as u32],
-                },
-                neg_omega_v.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let mut dvt = matmul_2d(&neg_omega_v_tensor, vt_t)?;
-
-            // Extra terms for non-square
-            if m > k {
-                let u_vals: Vec<f64> = u_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let da_vals: Vec<f64> = da_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let v_vals: Vec<f64> = v_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // (I - UU^T) dA V Σ^{-1}
-                let ut_da_vals: Vec<f64> = ut_da
-                    .as_tensor()
-                    .ok_or_else(|| {
-                        AdError::EvalFailed("SVD JVP U^T @ dA: expected tensor value".to_owned())
-                    })?
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let u_ut_da = matmul_f64(m, k, n, &u_vals, &ut_da_vals);
-                let proj: Vec<f64> = da_vals
-                    .iter()
-                    .zip(u_ut_da.iter())
-                    .map(|(a, b)| a - b)
-                    .collect();
-                let proj_v = matmul_f64(m, n, k, &proj, &v_vals);
-                let mut du_extra = vec![0.0; m * k];
-                for i in 0..m {
-                    for j in 0..k {
-                        let sinv = if s_vec[j].abs() > 1e-20 {
-                            1.0 / s_vec[j]
-                        } else {
-                            0.0
-                        };
-                        du_extra[i * k + j] = proj_v[i * k + j] * sinv;
-                    }
-                }
-                let du_extra_val = build_matrix_f64(m, k, &du_extra)?;
-                let next_du = {
-                    let du_t = tensor_value(&du, "SVD JVP dU")?;
-                    let du_extra_t = tensor_value(&du_extra_val, "SVD JVP extra dU")?;
-                    tensor_add(du_t, du_extra_t)?
-                };
-                du = next_du;
-            }
-
-            if n > k {
-                let vt_vals: Vec<f64> = vt_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // Σ^{-1} U^T dA (I - VV^T)
-                let ut_da_vals: Vec<f64> = ut_da
-                    .as_tensor()
-                    .ok_or_else(|| {
-                        AdError::EvalFailed("SVD JVP U^T @ dA: expected tensor value".to_owned())
-                    })?
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // U^T dA [k×n] @ V [n×k] = M [k×k] — already have. Then V^T [k×n]
-                // (I_n - VV^T) = I - Vt^T Vt
-                let vt_trans = transpose_f64(k, n, &vt_vals);
-                let vvt = matmul_f64(n, k, n, &vt_trans, &vt_vals);
-                // U^T dA (I-VV^T) [k×n]
-                let ut_da_vvt = matmul_f64(k, n, n, &ut_da_vals, &vvt);
-                let proj: Vec<f64> = ut_da_vals
-                    .iter()
-                    .zip(ut_da_vvt.iter())
-                    .map(|(a, b)| a - b)
-                    .collect();
-                // Σ^{-1} @ proj [k×n]
-                let mut dvt_extra = vec![0.0; k * n];
-                for i in 0..k {
-                    let sinv = if s_vec[i].abs() > 1e-20 {
-                        1.0 / s_vec[i]
-                    } else {
-                        0.0
-                    };
-                    for j in 0..n {
-                        dvt_extra[i * n + j] = sinv * proj[i * n + j];
-                    }
-                }
-                let dvt_extra_val = build_matrix_f64(k, n, &dvt_extra)?;
-                let next_dvt = {
-                    let dvt_t = tensor_value(&dvt, "SVD JVP dVt")?;
-                    let dvt_extra_t = tensor_value(&dvt_extra_val, "SVD JVP extra dVt")?;
-                    tensor_add(dvt_t, dvt_extra_t)?
-                };
-                dvt = next_dvt;
-            }
-
-            Ok(vec![du, ds_val, dvt])
-        }
+        Primitive::Svd => evaluate_svd_derivative(primals, primal_outputs, tangents, params, false),
         Primitive::Slogdet => {
             require_input_arity(primals, 1)?;
             require_input_arity(tangents, 1)?;
@@ -16911,6 +16443,355 @@ fn determinant_cofactors(
         })
 }
 
+fn symbolic_svd_matrix(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<AbstractValue, AdError> {
+    if equation.inputs.len() != 1 {
+        return Err(AdError::InputArity {
+            expected: 1,
+            actual: equation.inputs.len(),
+        });
+    }
+    if equation.outputs.len() != 3 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Svd,
+            expected: 3,
+            actual: equation.outputs.len(),
+        });
+    }
+    let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::Svd))?;
+    let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+    let [m, n] = input.shape.dims.as_slice() else {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Svd));
+    };
+    if is_non_differentiable_dtype(input.dtype)
+        || (m != n
+            && equation
+                .params
+                .get("full_matrices")
+                .is_some_and(|value| value.trim() == "true"))
+    {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Svd));
+    }
+    Ok(input)
+}
+
+fn emit_svd_adjoint(builder: &mut SymbolicJaxprBuilder, value: Atom) -> VarId {
+    let conjugate = builder.emit_unary(Primitive::Conj, value);
+    builder.emit_unary(Primitive::Transpose, Atom::Var(conjugate))
+}
+
+/// Preserve the existing zero reciprocal convention for singular-value clusters
+/// and null directions. Select the denominator before division so an inactive
+/// branch cannot introduce NaNs into another derivative of this graph.
+fn emit_svd_reciprocal(builder: &mut SymbolicJaxprBuilder, value: Atom) -> VarId {
+    let magnitude = builder.emit_unary(Primitive::Abs, value.clone());
+    let regular = builder.emit_binary(
+        Primitive::Gt,
+        Atom::Var(magnitude),
+        builder.const_atom(1e-20),
+    );
+    let safe = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(regular),
+        value,
+        builder.const_atom(1.0),
+    );
+    let reciprocal = builder.emit_unary(Primitive::Reciprocal, Atom::Var(safe));
+    builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(regular),
+        Atom::Var(reciprocal),
+        builder.const_atom(0.0),
+    )
+}
+
+/// Linearization of A = U diag(s) Vh with inputs [U, s, Vh, dA].
+/// The complex phase convention assigns the imaginary diagonal of U^H dA V
+/// to dU. Rectangular complements use thin factors instead of m×m/n×n
+/// projectors. Ordinary IR makes the rule and its transpose composable.
+fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
+    let m = input.shape.dims[0];
+    let n = input.shape.dims[1];
+    let k = m.min(n);
+    let real_dtype = match input.dtype {
+        DType::Complex64 => DType::F32,
+        DType::Complex128 => DType::F64,
+        dtype => dtype,
+    };
+    let avals = vec![
+        AbstractValue {
+            dtype: input.dtype,
+            shape: Shape { dims: vec![m, k] },
+        },
+        AbstractValue {
+            dtype: real_dtype,
+            shape: Shape::vector(k),
+        },
+        AbstractValue {
+            dtype: input.dtype,
+            shape: Shape { dims: vec![k, n] },
+        },
+        input.clone(),
+    ];
+    let mut builder = SymbolicJaxprBuilder::new(4);
+    builder.const_dtype = Some(input.dtype);
+    let u = Atom::Var(VarId(0));
+    let s = Atom::Var(VarId(1));
+    let vh = Atom::Var(VarId(2));
+    let tangent = Atom::Var(VarId(3));
+    if k == 0 {
+        let outputs = [u, s, vh]
+            .into_iter()
+            .map(|value| builder.emit_zeros_like(value))
+            .collect();
+        return (
+            Jaxpr::new((0..4).map(VarId).collect(), vec![], outputs, builder.equations),
+            avals,
+        );
+    }
+    let uh = emit_svd_adjoint(&mut builder, u.clone());
+    let v = emit_svd_adjoint(&mut builder, vh);
+    let left = builder.emit_binary(Primitive::Dot, Atom::Var(uh), tangent.clone());
+    let projected = builder.emit_binary(Primitive::Dot, Atom::Var(left), Atom::Var(v));
+    let mask = builder.emit_diagonal_mask(k);
+    let real_projected = builder.emit_unary(Primitive::Real, Atom::Var(projected));
+    let diagonal = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(mask),
+        Atom::Var(real_projected),
+        builder.const_atom(0.0),
+    );
+    let ds = builder.emit_unary_params(
+        Primitive::ReduceSum,
+        Atom::Var(diagonal),
+        BTreeMap::from([("axes".to_owned(), "0".to_owned())]),
+    );
+    let columns = builder.emit_unary_params(
+        Primitive::ExpandDims,
+        s.clone(),
+        BTreeMap::from([("axis".to_owned(), "0".to_owned())]),
+    );
+    let rows = builder.emit_unary_params(
+        Primitive::ExpandDims,
+        s.clone(),
+        BTreeMap::from([("axis".to_owned(), "1".to_owned())]),
+    );
+    // Factoring the difference avoids cancellation from two squared values.
+    let sum = builder.emit_binary(Primitive::Add, Atom::Var(columns), Atom::Var(rows));
+    let difference = builder.emit_binary(Primitive::Sub, Atom::Var(columns), Atom::Var(rows));
+    let gaps = builder.emit_binary(Primitive::Mul, Atom::Var(sum), Atom::Var(difference));
+    let reciprocal_gaps = emit_svd_reciprocal(&mut builder, Atom::Var(gaps));
+    let inverse_s = emit_svd_reciprocal(&mut builder, s);
+    let column_scaled =
+        builder.emit_binary(Primitive::Mul, Atom::Var(projected), Atom::Var(columns));
+    let row_scaled = builder.emit_binary(Primitive::Mul, Atom::Var(projected), Atom::Var(rows));
+    let column_adjoint = emit_svd_adjoint(&mut builder, Atom::Var(column_scaled));
+    let row_adjoint = emit_svd_adjoint(&mut builder, Atom::Var(row_scaled));
+    let u_numerator = builder.emit_binary(
+        Primitive::Add,
+        Atom::Var(column_scaled),
+        Atom::Var(column_adjoint),
+    );
+    let v_numerator =
+        builder.emit_binary(Primitive::Add, Atom::Var(row_scaled), Atom::Var(row_adjoint));
+    let mut u_rotation = builder.emit_binary(
+        Primitive::Mul,
+        Atom::Var(reciprocal_gaps),
+        Atom::Var(u_numerator),
+    );
+    let v_rotation = builder.emit_binary(
+        Primitive::Mul,
+        Atom::Var(reciprocal_gaps),
+        Atom::Var(v_numerator),
+    );
+    if is_complex_dtype(input.dtype) {
+        let adjoint = emit_svd_adjoint(&mut builder, Atom::Var(projected));
+        let skew = builder.emit_binary(Primitive::Sub, Atom::Var(projected), Atom::Var(adjoint));
+        let half_skew =
+            builder.emit_binary(Primitive::Mul, Atom::Var(skew), builder.const_atom(0.5));
+        let phase =
+            builder.emit_binary(Primitive::Mul, Atom::Var(half_skew), Atom::Var(inverse_s));
+        let diagonal_phase = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(mask),
+            Atom::Var(phase),
+            builder.const_atom(0.0),
+        );
+        u_rotation = builder.emit_binary(
+            Primitive::Add,
+            Atom::Var(u_rotation),
+            Atom::Var(diagonal_phase),
+        );
+    }
+    let mut du = builder.emit_binary(Primitive::Dot, u.clone(), Atom::Var(u_rotation));
+    let mut dv = builder.emit_binary(Primitive::Dot, Atom::Var(v), Atom::Var(v_rotation));
+    if m > k {
+        let tangent_v = builder.emit_binary(Primitive::Dot, tangent.clone(), Atom::Var(v));
+        let projection = builder.emit_binary(Primitive::Dot, u.clone(), Atom::Var(projected));
+        let complement =
+            builder.emit_binary(Primitive::Sub, Atom::Var(tangent_v), Atom::Var(projection));
+        let scaled =
+            builder.emit_binary(Primitive::Mul, Atom::Var(complement), Atom::Var(inverse_s));
+        du = builder.emit_binary(Primitive::Add, Atom::Var(du), Atom::Var(scaled));
+    }
+    if n > k {
+        let tangent_h = emit_svd_adjoint(&mut builder, tangent);
+        let tangent_h_u = builder.emit_binary(Primitive::Dot, Atom::Var(tangent_h), u);
+        let projected_h = emit_svd_adjoint(&mut builder, Atom::Var(projected));
+        let projection = builder.emit_binary(Primitive::Dot, Atom::Var(v), Atom::Var(projected_h));
+        let complement = builder.emit_binary(
+            Primitive::Sub,
+            Atom::Var(tangent_h_u),
+            Atom::Var(projection),
+        );
+        let scaled =
+            builder.emit_binary(Primitive::Mul, Atom::Var(complement), Atom::Var(inverse_s));
+        dv = builder.emit_binary(Primitive::Add, Atom::Var(dv), Atom::Var(scaled));
+    }
+    let dvh = emit_svd_adjoint(&mut builder, Atom::Var(dv));
+    (
+        Jaxpr::new(
+            (0..4).map(VarId).collect(),
+            vec![],
+            vec![du, ds, dvh],
+            builder.equations,
+        ),
+        avals,
+    )
+}
+
+fn emit_svd_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    seeds: &[Option<VarId>],
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let input = symbolic_svd_matrix(equation, var_avals)?;
+    let (mut linearization, avals) = svd_linearization(&input);
+    linearization.outvars = linearization
+        .outvars
+        .iter()
+        .zip(seeds)
+        .filter_map(|(&var, seed)| seed.map(|_| var))
+        .collect();
+    linearization.equations = dce_equations(linearization.equations, &linearization.outvars);
+    let pullback = build_vjp_jaxpr_with_avals(&linearization, &[3], &avals)?;
+    let zero_tangent = builder.emit_zeros_like(equation.inputs[0].clone());
+    let bindings: Vec<_> = equation
+        .outputs
+        .iter()
+        .copied()
+        .map(Atom::Var)
+        .chain(std::iter::once(Atom::Var(zero_tangent)))
+        .chain(seeds.iter().flatten().copied().map(Atom::Var))
+        .collect();
+    Ok(builder.emit_inline(&pullback, &bindings)?[0])
+}
+
+fn evaluate_svd_derivative(
+    inputs: &[Value],
+    outputs: &[Value],
+    seeds: &[Value],
+    params: &BTreeMap<String, String>,
+    reverse: bool,
+) -> Result<Vec<Value>, AdError> {
+    require_input_arity(inputs, 1)?;
+    if outputs.len() != 3 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Svd,
+            expected: 3,
+            actual: outputs.len(),
+        });
+    }
+    if reverse {
+        if seeds.is_empty() || seeds.len() > 3 {
+            return Err(AdError::CotangentArity {
+                primitive: Primitive::Svd,
+                expected_at_least: 1,
+                actual: seeds.len(),
+            });
+        }
+    } else {
+        require_input_arity(seeds, 1)?;
+    }
+    for (seed, primal) in seeds.iter().zip(if reverse { outputs } else { inputs }) {
+        if seed.dtype() != primal.dtype()
+            || seed.as_tensor().map(|tensor| &tensor.shape)
+                != primal.as_tensor().map(|tensor| &tensor.shape)
+        {
+            return Err(AdError::EvalFailed(
+                "SVD derivative seeds must match the primal shape and dtype".to_owned(),
+            ));
+        }
+    }
+    // Public primitive VJP permits omitted trailing result cotangents.
+    let padded = reverse.then(|| {
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(index, value)| seeds.get(index).cloned().unwrap_or_else(|| zeros_like(value)))
+            .collect::<Vec<_>>()
+    });
+    let seeds = padded.as_deref().unwrap_or(seeds);
+    let arguments = [inputs, outputs, seeds].concat();
+    let avals = symbolic_input_avals(&arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| (VarId(index as u32), aval))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive: Primitive::Svd,
+        inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+        outputs: smallvec::smallvec![VarId(1), VarId(2), VarId(3)],
+        params: params.clone(),
+        sub_jaxprs: vec![],
+        effects: vec![],
+    };
+    let input = symbolic_svd_matrix(&equation, Some(&avals))?;
+    if seeds.iter().all(is_zero_value) {
+        return Ok(if reverse {
+            vec![zeros_like(&inputs[0])]
+        } else {
+            outputs.iter().map(zeros_like).collect()
+        });
+    }
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    builder.const_dtype = Some(input.dtype);
+    let outvars = if reverse {
+        let seeds = seeds
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (!is_zero_value(value)).then_some(VarId(4 + index as u32)))
+            .collect::<Vec<_>>();
+        vec![emit_svd_pullback(
+            &mut builder,
+            &equation,
+            &seeds,
+            Some(&avals),
+        )?]
+    } else {
+        let (linearization, _) = svd_linearization(&input);
+        builder.emit_inline(
+            &linearization,
+            &[
+                Atom::Var(VarId(1)),
+                Atom::Var(VarId(2)),
+                Atom::Var(VarId(3)),
+                Atom::Var(VarId(4)),
+            ],
+        )?
+    };
+    let program = Jaxpr::new(
+        (0..arguments.len() as u32).map(VarId).collect(),
+        vec![],
+        outvars,
+        builder.equations,
+    );
+    forward_with_tape(&program, &arguments).map(|(values, _, _)| values)
+}
+
 fn symbolic_real_eigh_matrix(
     equation: &Equation,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
@@ -17344,6 +17225,18 @@ fn emit_symbolic_jvp_equation(
         return Ok(vec![
             builder.emit_unary(Primitive::ReduceSum, Atom::Var(product)),
         ]);
+    }
+
+    if eqn.primitive == Primitive::Svd {
+        let input = symbolic_svd_matrix(eqn, var_avals)?;
+        let (linearization, _) = svd_linearization(&input);
+        let bindings = [
+            Atom::Var(p_out[0]),
+            Atom::Var(p_out[1]),
+            Atom::Var(p_out[2]),
+            t(0),
+        ];
+        return builder.emit_inline(&linearization, &bindings);
     }
 
     if eqn.primitive == Primitive::Eigh {
@@ -18477,6 +18370,18 @@ fn emit_symbolic_vjp_outputs(
 
     if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
         return emit_symbolic_selection_vjp(builder, eqn, output_cotangents, need_input, var_avals);
+    }
+
+    if eqn.primitive == Primitive::Svd {
+        if !need_input[0] || output_cotangents.iter().all(Option::is_none) {
+            return Ok(vec![None]);
+        }
+        return Ok(vec![Some(emit_svd_pullback(
+            builder,
+            eqn,
+            output_cotangents,
+            var_avals,
+        )?)]);
     }
 
     if eqn.primitive == Primitive::Slogdet {
@@ -42985,6 +42890,513 @@ mod tests {
     }
 
     // ── SVD VJP test ──
+
+    fn svd_ad_tensor(dtype: DType, dims: &[u32], data: &[(f64, f64)]) -> Value {
+        Value::Tensor(
+            TensorValue::new(
+                dtype,
+                Shape {
+                    dims: dims.to_vec(),
+                },
+                data.iter()
+                    .map(|&(re, im)| match dtype {
+                        DType::Complex64 => Literal::from_complex64(re as f32, im as f32),
+                        DType::Complex128 => Literal::from_complex128(re, im),
+                        _ => literal_from_f64_for_dtype(dtype, re),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn svd_test_program() -> Jaxpr {
+        Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![multi_ad_equation(Primitive::Svd, &[0], &[1, 2, 3])],
+        )
+    }
+
+    fn svd_weighted_factor_loss(outputs: &[Value]) -> f64 {
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(slot, value)| {
+                extract_complex_elems(value)
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(re, im))| {
+                        if slot == 1 {
+                            (0.7 + 0.6 * index as f64) * re
+                        } else {
+                            let divisor = if slot == 0 { 10.0 } else { 7.0 };
+                            (index * index) as f64 / divisor * (re * re + im * im)
+                        }
+                    })
+                    .sum::<f64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn svd_typed_derivatives_match_finite_differences_and_complex_oracle() {
+        let data = [
+            (3.0, 0.2),
+            (0.4, 0.5),
+            (0.1, -0.4),
+            (2.0, 0.1),
+            (0.3, 0.6),
+            (-0.2, -0.2),
+        ];
+        let direction = [
+            (0.2, 0.3),
+            (-0.3, 0.1),
+            (0.4, -0.2),
+            (0.7, 0.5),
+            (1.0, 0.4),
+            (-0.5, -0.6),
+        ];
+        for dtype in [
+            DType::F32,
+            DType::F64,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            for shape in [[3, 2], [2, 3], [2, 2]] {
+                let count = (shape[0] * shape[1]) as usize;
+                let input = svd_ad_tensor(dtype, &shape, &data[..count]);
+                let tangent = svd_ad_tensor(dtype, &shape, &direction[..count]);
+                let f = svd_test_program();
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let pushforward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                let pullback = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                pushforward.validate_well_formed().unwrap();
+                pullback.validate_well_formed().unwrap();
+
+                let eager = jvp(
+                    &f,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&tangent),
+                )
+                .unwrap();
+                let staged = fj_interpreters::eval_jaxpr(
+                    &pushforward,
+                    &[input.clone(), tangent.clone()],
+                )
+                .unwrap();
+                let seeds = eager
+                    .primals
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, value)| {
+                        let data = extract_complex_elems(value)
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &(re, im))| {
+                                if slot == 1 {
+                                    (0.7 + 0.6 * index as f64, 0.0)
+                                } else {
+                                    let divisor = if slot == 0 { 10.0 } else { 7.0 };
+                                    let scale = 2.0 * (index * index) as f64 / divisor;
+                                    (scale * re, -scale * im)
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        svd_ad_tensor(value.dtype(), &value.as_tensor().unwrap().shape.dims, &data)
+                    })
+                    .collect::<Vec<_>>();
+                let reverse =
+                    vjp_jaxpr_multi(&f, std::slice::from_ref(&input), &seeds).unwrap();
+                let reverse_staged = fj_interpreters::eval_jaxpr(
+                    &pullback,
+                    &[vec![input.clone()], seeds.clone()].concat(),
+                )
+                .unwrap();
+                let tolerance = if matches!(dtype, DType::F32 | DType::Complex64) {
+                    2e-3
+                } else {
+                    2e-7
+                };
+                let pairing = |a: &Value, b: &Value| -> f64 {
+                    extract_complex_elems(a)
+                        .unwrap()
+                        .iter()
+                        .zip(extract_complex_elems(b).unwrap())
+                        .map(|(&(ar, ai), (br, bi))| ar * br - ai * bi)
+                        .sum()
+                };
+                let directional = seeds
+                    .iter()
+                    .zip(&eager.tangents)
+                    .map(|(a, b)| pairing(a, b))
+                    .sum::<f64>();
+                assert!(
+                    (directional - pairing(&reverse[0], &tangent)).abs() < tolerance,
+                    "SVD adjoint {dtype:?} {shape:?}"
+                );
+                assert_eq!(reverse[0].dtype(), dtype);
+                assert_eq!(reverse_staged[0].dtype(), dtype);
+                assert_eq!(reverse[0].as_tensor().unwrap().shape.dims, shape);
+                assert_eq!(reverse_staged[0].as_tensor().unwrap().shape.dims, shape);
+                for (slot, output) in eager.tangents.iter().enumerate() {
+                    assert_eq!(output.dtype(), eager.primals[slot].dtype());
+                    assert_eq!(staged[slot + 3].dtype(), output.dtype());
+                    assert_eq!(
+                        output.as_tensor().unwrap().shape,
+                        eager.primals[slot].as_tensor().unwrap().shape
+                    );
+                    assert_eq!(
+                        staged[slot + 3].as_tensor().unwrap().shape,
+                        output.as_tensor().unwrap().shape
+                    );
+                    for ((ar, ai), (br, bi)) in extract_complex_elems(output)
+                        .unwrap()
+                        .into_iter()
+                        .zip(extract_complex_elems(&staged[slot + 3]).unwrap())
+                    {
+                        assert!((ar - br).hypot(ai - bi) < tolerance);
+                    }
+                }
+                for ((ar, ai), (br, bi)) in extract_complex_elems(&reverse[0])
+                    .unwrap()
+                    .into_iter()
+                    .zip(extract_complex_elems(&reverse_staged[0]).unwrap())
+                {
+                    assert!((ar - br).hypot(ai - bi) < tolerance);
+                }
+
+                // Squared factor magnitudes remove arbitrary signs/phases,
+                // making this an independent all-output finite-difference check.
+                let epsilon = if matches!(dtype, DType::F32 | DType::Complex64) {
+                    0.002
+                } else {
+                    1e-5
+                };
+                let shifted_loss = |step: f64| {
+                    let shifted = data[..count]
+                        .iter()
+                        .zip(&direction)
+                        .map(|(&(r, i), &(dr, di))| (r + step * dr, i + step * di))
+                        .collect::<Vec<_>>();
+                    let outputs = fj_lax::eval_primitive_multi(
+                        Primitive::Svd,
+                        &[svd_ad_tensor(dtype, &shape, &shifted)],
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    svd_weighted_factor_loss(&outputs)
+                };
+                let numerical =
+                    (shifted_loss(epsilon) - shifted_loss(-epsilon)) / (2.0 * epsilon);
+                assert!(
+                    (directional - numerical).abs() < tolerance,
+                    "SVD {dtype:?} {shape:?}: {directional} vs {numerical}"
+                );
+                if dtype == DType::Complex128 && shape == [3, 2] {
+                    // Captured independently with JAX 0.9.2 CPU, x64 enabled.
+                    let expected = [
+                        (0.8261630035061642, -0.09765900982375775),
+                        (0.025705878607899607, 0.2872287236652265),
+                        (-0.15390841604501557, -0.3004525198973744),
+                        (0.9921075807461216, -0.06536443625144052),
+                        (0.36345112581550443, -0.40614787049177),
+                        (-0.06137561985483901, 0.5425071915636972),
+                    ];
+                    assert!(
+                        (svd_weighted_factor_loss(&eager.primals) - 6.887148196659405).abs()
+                            < 1e-10
+                    );
+                    assert!((directional - 1.6457017208278422).abs() < 1e-10);
+                    for ((r, i), (er, ei)) in extract_complex_elems(&reverse[0])
+                        .unwrap()
+                        .into_iter()
+                        .zip(expected)
+                    {
+                        assert!((r - er).hypot(i - ei) < 1e-10);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn svd_exact_hvp_matches_frobenius_and_nuclear_norm_identities() {
+        // Every HVP case here has distinct, nonzero singular values. The
+        // retained cluster convention does not define exact Hessians at
+        // repeated or rank-deficient singular spectra.
+        let data = [
+            (3.0, 0.2),
+            (0.4, 0.5),
+            (0.1, -0.4),
+            (2.0, 0.1),
+            (0.3, 0.6),
+            (-0.2, -0.2),
+        ];
+        let direction = [
+            (0.2, 0.3),
+            (-0.3, 0.1),
+            (0.4, -0.2),
+            (0.7, 0.5),
+            (1.0, 0.4),
+            (-0.5, -0.6),
+        ];
+        for dtype in [
+            DType::F32,
+            DType::F64,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            for shape in [[3, 2], [2, 3]] {
+                let input = svd_ad_tensor(dtype, &shape, &data);
+                let tangent = svd_ad_tensor(dtype, &shape, &direction);
+                let mut loss = svd_test_program();
+                loss.equations.extend([
+                    multi_ad_equation(Primitive::Square, &[2], &[4]),
+                    multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                ]);
+                loss.outvars = vec![VarId(5)];
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let gradient = build_grad_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                let hvp = build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+                let grad =
+                    fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
+                let hd = fj_interpreters::eval_jaxpr(
+                    &hvp,
+                    &[input.clone(), tangent.clone()],
+                )
+                .unwrap();
+                let tolerance = if matches!(dtype, DType::F32 | DType::Complex64) {
+                    2e-4
+                } else {
+                    1e-10
+                };
+                for (result, source) in [(&grad[0], &input), (&hd[0], &tangent)] {
+                    assert_eq!(result.dtype(), dtype);
+                    assert_eq!(result.as_tensor().unwrap().shape.dims, shape);
+                    for ((r, i), (er, ei)) in extract_complex_elems(result)
+                        .unwrap()
+                        .into_iter()
+                        .zip(extract_complex_elems(source).unwrap())
+                    {
+                        assert!(
+                            (r - 2.0 * er).hypot(i + 2.0 * ei) < tolerance,
+                            "SVD HVP {dtype:?} {shape:?}: ({r}, {i}) vs ({}, {})",
+                            2.0 * er,
+                            -2.0 * ei
+                        );
+                    }
+                }
+            }
+        }
+        let input = svd_ad_tensor(
+            DType::F64,
+            &[3, 2],
+            &[
+                (3.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+            ],
+        );
+        let tangent = svd_ad_tensor(DType::F64, &[3, 2], &direction);
+        let mut loss = svd_test_program();
+        loss.equations
+            .push(multi_ad_equation(Primitive::ReduceSum, &[2], &[4]));
+        loss.outvars = vec![VarId(4)];
+        let avals = symbolic_input_avals(std::slice::from_ref(&input));
+        let hvp = build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
+        let result = fj_interpreters::eval_jaxpr(&hvp, &[input, tangent]).unwrap();
+        for ((actual, _), expected) in extract_complex_elems(&result[0])
+            .unwrap()
+            .into_iter()
+            .zip([0.0, -0.14, 0.14, 0.0, 1.0 / 3.0, -0.25])
+        {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "nuclear HVP {actual} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn svd_derivative_layouts_empty_inputs_and_unused_factor_seeds() {
+        for dims in [[0, 2], [2, 0], [0, 0]] {
+            let input = svd_ad_tensor(DType::Complex64, &dims, &[]);
+            let f = svd_test_program();
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let result =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), input.clone()]).unwrap();
+            assert_eq!(result.len(), 6);
+            assert!(
+                result
+                    .iter()
+                    .all(|value| value.as_tensor().unwrap().elements.is_empty())
+            );
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let bindings = [vec![input.clone()], result[..3].to_vec()].concat();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&reverse, &bindings).unwrap(),
+                vec![input]
+            );
+        }
+        for dims in [[3, 2], [2, 3]] {
+            let mut f = svd_test_program();
+            f.equations[0]
+                .params
+                .insert("full_matrices".to_owned(), "true".to_owned());
+            let input = svd_ad_tensor(DType::F64, &dims, &[(1.0, 0.0); 6]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            assert!(matches!(
+                build_jvp_jaxpr_with_avals(&f, &avals),
+                Err(AdError::UnsupportedPrimitive(Primitive::Svd))
+            ));
+            assert!(matches!(
+                build_vjp_jaxpr_with_avals(&f, &[0], &avals),
+                Err(AdError::UnsupportedPrimitive(Primitive::Svd))
+            ));
+        }
+        // First derivatives of singular-value-only squared norms must not
+        // depend on vector choices in a repeated or null singular subspace.
+        // These are deliberately not higher-derivative claims.
+        for diagonal in [[2.0, 2.0], [2.0, 0.0], [0.0, 0.0]] {
+            let input = svd_ad_tensor(
+                DType::F64,
+                &[2, 2],
+                &[
+                    (diagonal[0], 0.0),
+                    (0.0, 0.0),
+                    (0.0, 0.0),
+                    (diagonal[1], 0.0),
+                ],
+            );
+            let mut f = svd_test_program();
+            f.equations[0]
+                .params
+                .insert("full_matrices".to_owned(), "true".to_owned());
+            f.equations.extend([
+                multi_ad_equation(Primitive::Square, &[2], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+            ]);
+            f.outvars = vec![VarId(5)];
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let grad = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let result = fj_interpreters::eval_jaxpr(&grad, std::slice::from_ref(&input)).unwrap();
+            for ((actual, _), (expected, _)) in extract_complex_elems(&result[0])
+                .unwrap()
+                .into_iter()
+                .zip(extract_complex_elems(&input).unwrap())
+            {
+                assert!((actual - 2.0 * expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn svd_partial_cotangents_and_seed_metadata_are_preserved() {
+        let params = BTreeMap::new();
+        for dtype in [DType::F64, DType::Complex128] {
+            let input = svd_ad_tensor(
+                dtype,
+                &[2, 2],
+                &[(3.0, 0.0), (0.0, 0.0), (0.0, 0.0), (2.0, 0.0)],
+            );
+            let outputs = fj_lax::eval_primitive_multi(
+                Primitive::Svd,
+                std::slice::from_ref(&input),
+                &params,
+            )
+            .unwrap();
+            let factor_seed = svd_ad_tensor(
+                dtype,
+                &[2, 2],
+                &[(0.0, 0.0), (1.0, 0.0), (0.25, -0.5), (0.0, 0.0)],
+            );
+            let value_seed = ones_like(&outputs[1]);
+            for seeds in [
+                vec![factor_seed.clone()],
+                vec![factor_seed.clone(), value_seed.clone()],
+            ] {
+                let padded: Vec<_> = outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, output)| {
+                        seeds
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| zeros_like(output))
+                    })
+                    .collect();
+                let partial = vjp(
+                    Primitive::Svd,
+                    std::slice::from_ref(&input),
+                    &seeds,
+                    &outputs,
+                    &params,
+                )
+                .unwrap();
+                let complete = vjp(
+                    Primitive::Svd,
+                    std::slice::from_ref(&input),
+                    &padded,
+                    &outputs,
+                    &params,
+                )
+                .unwrap();
+                assert_eq!(partial, complete);
+                assert_eq!(partial[0].dtype(), dtype);
+                assert!(!is_zero_value(&partial[0]));
+            }
+
+            // These are deliberately all-zero seeds: invalid metadata must
+            // still be rejected before the detached-derivative shortcut.
+            for invalid in [
+                svd_ad_tensor(dtype, &[4], &[(0.0, 0.0); 4]),
+                svd_ad_tensor(DType::F32, &[2, 2], &[(0.0, 0.0); 4]),
+            ] {
+                assert!(matches!(
+                    vjp(
+                        Primitive::Svd,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&invalid),
+                        &outputs,
+                        &params,
+                    ),
+                    Err(AdError::EvalFailed(message)) if message.contains("shape and dtype")
+                ));
+                assert!(matches!(
+                    jvp(
+                        &svd_test_program(),
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&invalid),
+                    ),
+                    Err(AdError::EvalFailed(message)) if message.contains("shape and dtype")
+                ));
+            }
+            let invalid_values = svd_ad_tensor(
+                outputs[1].dtype(),
+                &[1, 2],
+                &[(0.0, 0.0); 2],
+            );
+            assert!(matches!(
+                vjp(
+                    Primitive::Svd,
+                    std::slice::from_ref(&input),
+                    &[zeros_like(&outputs[0]), invalid_values],
+                    &outputs,
+                    &params,
+                ),
+                Err(AdError::EvalFailed(message)) if message.contains("shape and dtype")
+            ));
+        }
+    }
+
 
     #[test]
     fn test_svd_vjp_numerical() {

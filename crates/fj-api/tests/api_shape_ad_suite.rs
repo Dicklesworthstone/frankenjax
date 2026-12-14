@@ -118,6 +118,93 @@ fn traced_qr_derivatives_compose_with_jit_vmap_and_exact_hvp() {
 }
 
 #[test]
+fn traced_svd_derivatives_compose_with_jit_vmap_and_exact_hvp() {
+    for (dtype, shape) in [
+        (DType::F32, [3, 2]),
+        (DType::F64, [3, 2]),
+        (DType::F32, [2, 3]),
+        (DType::F64, [2, 3]),
+    ] {
+        // The singular values give an independent identity:
+        // sum(s²) = ||A||², grad = 2 A, and H(A) D = 2 D.
+        let loss = fj_api::make_jaxpr_fallible(
+            |inputs| {
+                let (_, singular_values, _) = inputs[0].svd(false)?;
+                Ok(vec![singular_values
+                    .mul_op(&singular_values)?
+                    .reduce_sum(None)?])
+            },
+            vec![fj_api::ShapedArray {
+                dtype,
+                shape: Shape {
+                    dims: shape.to_vec(),
+                },
+            }],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let data = [3.0, 0.4, 0.1, 2.0, 0.3, -0.2];
+        let input = tensor(dtype, &shape, &data);
+        let avals = input_avals(std::slice::from_ref(&input));
+        let check = |value: &Value, expected: &[f64]| {
+            assert_eq!(value.dtype(), dtype);
+            let tolerance = if dtype == DType::F32 { 2e-4 } else { 1e-9 };
+            let actual = numbers(value);
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < tolerance,
+                    "{dtype:?}: {actual} vs {expected}"
+                );
+            }
+        };
+        let exact_gradient = grad(loss.clone()).to_grad_jaxpr_with_avals(&avals).unwrap();
+        let compiled = jit(exact_gradient).call(vec![input.clone()]).unwrap();
+        check(&compiled[0], &data.map(|value| 2.0 * value));
+        for transforms in [
+            vec![Transform::Jit, Transform::Grad],
+            vec![Transform::Grad, Transform::Jit],
+        ] {
+            let result = compose(loss.clone(), transforms)
+                .with_finite_diff_grad_fallback(false)
+                .call_with_evidence(vec![input.clone()])
+                .unwrap();
+            result.composition_proof.verify().unwrap();
+            check(&result.outputs[0], &data.map(|value| 2.0 * value));
+        }
+        let batch: Vec<_> = data
+            .into_iter()
+            .chain(data.map(|value| 1.5 * value))
+            .collect();
+        let mapped = compose(
+            loss.clone(),
+            vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+        )
+        .with_vmap_in_axes("0")
+        .with_vmap_out_axes("0")
+        .with_finite_diff_grad_fallback(false)
+        .call_with_evidence(vec![tensor(dtype, &[2, shape[0], shape[1]], &batch)])
+        .unwrap();
+        mapped.composition_proof.verify().unwrap();
+        assert_eq!(
+            mapped.outputs[0].as_tensor().unwrap().shape.dims,
+            [2, shape[0], shape[1]]
+        );
+        check(
+            &mapped.outputs[0],
+            &batch.iter().map(|value| 2.0 * value).collect::<Vec<_>>(),
+        );
+
+        let direction = [0.2, -0.3, 0.4, 0.7, 1.0, -0.5];
+        let hvp_ir = hessian(loss).to_hvp_jaxpr_with_avals(&avals).unwrap();
+        let result = jit(hvp_ir)
+            .call(vec![input, tensor(dtype, &shape, &direction)])
+            .unwrap();
+        check(&result[0], &direction.map(|value| 2.0 * value));
+    }
+}
+
+#[test]
 fn traced_pooling_reducers_match_eager_under_jit() {
     let input = Value::vector_f64(&[2.0, -3.0, 4.0, 5.0]).unwrap();
     for (reducer, expected) in [
