@@ -8869,6 +8869,88 @@ fn normalize_tile_vjp_shape(input_shape: &[u32], reps: &[usize]) -> (Vec<u32>, V
     (tile_shape, tile_reps)
 }
 
+fn emit_symbolic_tile_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangent: VarId,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let avals = var_avals.ok_or_else(|| {
+        AdError::EvalFailed(
+            "symbolic tile derivatives require input shapes; use an AD builder with_avals"
+                .to_owned(),
+        )
+    })?;
+    let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+    let output = symbolic_atom_aval(&Atom::Var(equation.outputs[0]), avals)?;
+    if output.shape.dims.contains(&0) {
+        return Ok(builder.emit_zeros_like(equation.inputs[0].clone()));
+    }
+    let leading = output
+        .shape
+        .rank()
+        .checked_sub(input.shape.rank())
+        .ok_or_else(|| {
+            AdError::EvalFailed("tile output rank is smaller than its input".to_owned())
+        })?;
+    let mut separated_dims = Vec::with_capacity(2 * output.shape.rank());
+    let mut repeat_axes = Vec::new();
+    for (axis, &output_dim) in output.shape.dims.iter().enumerate() {
+        let input_dim = axis
+            .checked_sub(leading)
+            .map_or(1, |axis| input.shape.dims[axis]);
+        let repeats = output_dim.checked_div(input_dim).ok_or_else(|| {
+            AdError::EvalFailed("nonempty tile output cannot have an empty input".to_owned())
+        })?;
+        if repeats * input_dim != output_dim {
+            return Err(AdError::EvalFailed(
+                "tile output dimensions must be multiples of the promoted input".to_owned(),
+            ));
+        }
+        if repeats != 1 {
+            repeat_axes.push(separated_dims.len());
+            separated_dims.push(repeats);
+        }
+        separated_dims.push(input_dim);
+    }
+    let mut gradient = cotangent;
+    if !repeat_axes.is_empty() {
+        // [r0*d0, r1*d1, ...] becomes [r0, d0, r1, d1, ...].
+        // Summing only the repetition axes folds every copy into its source,
+        // including leading axes introduced by NumPy-style rank promotion.
+        let separated = builder.emit_unary_params(
+            Primitive::Reshape,
+            Atom::Var(cotangent),
+            BTreeMap::from([(
+                "new_shape".to_owned(),
+                separated_dims
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]),
+        );
+        gradient = builder.emit_unary_params(
+            Primitive::ReduceSum,
+            Atom::Var(separated),
+            BTreeMap::from([(
+                "axes".to_owned(),
+                repeat_axes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )]),
+        );
+    }
+    Ok(builder.emit_binary_params(
+        Primitive::Reshape,
+        Atom::Var(gradient),
+        equation.inputs[0].clone(),
+        BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+    ))
+}
+
 fn conv_ad_factors(
     params: &BTreeMap<String, String>,
     key: &str,
@@ -16071,7 +16153,9 @@ fn is_input_differentiable(primitive: Primitive, input_idx: usize) -> bool {
         | Primitive::Gcd
         | Primitive::Lcm
         | Primitive::AxisIndex => false,
-        Primitive::Select | Primitive::Cond | Primitive::Switch => input_idx >= 1,
+        Primitive::Select | Primitive::SelectN | Primitive::Cond | Primitive::Switch => {
+            input_idx >= 1
+        }
         Primitive::DynamicSlice | Primitive::Gather | Primitive::Reshape => input_idx == 0,
         Primitive::DynamicUpdateSlice => input_idx <= 1,
         Primitive::Scatter => input_idx == 0 || input_idx == 2,
@@ -17672,6 +17756,12 @@ fn emit_symbolic_jvp_equation(
         Primitive::Select | Primitive::Cond => {
             builder.emit_ternary(Primitive::Select, p(0), t(1), t(2))
         }
+        Primitive::SelectN => {
+            let mut inputs = SmallVec::with_capacity(p_in.len());
+            inputs.push(p(0));
+            inputs.extend(t_in.iter().skip(1).cloned());
+            builder.emit(Primitive::SelectN, inputs, params.clone())
+        }
         Primitive::Clamp => {
             let [min, operand, max] = builder.emit_clamp_active_indicators(p(0), p(1), p(2));
             let dmin = builder.emit_masked_indicator_product(min, t(0));
@@ -19057,6 +19147,29 @@ fn emit_symbolic_vjp_equation(
                 .then(|| builder.emit_ternary(Primitive::Select, p(0), Atom::Var(zero), g()));
             Ok(vec![None, g1, g2])
         }
+        Primitive::SelectN => {
+            // The selector is discrete; each case receives only the elements
+            // selected from it. Keep the primal result as the zero's shape
+            // source so out-of-range selectors retain their runtime error.
+            let zero = builder.emit_zeros_like(Atom::Var(p_out[0]));
+            let mut gradients = vec![None; p_in.len()];
+            for (index, gradient) in gradients.iter_mut().enumerate().skip(1) {
+                if need_input[index] {
+                    let selected = builder.emit_binary(
+                        Primitive::Eq,
+                        p(0),
+                        Atom::Lit(Literal::I64((index - 1) as i64)),
+                    );
+                    *gradient = Some(builder.emit_ternary(
+                        Primitive::Select,
+                        Atom::Var(selected),
+                        g(),
+                        Atom::Var(zero),
+                    ));
+                }
+            }
+            Ok(gradients)
+        }
         Primitive::Clamp => {
             let [min, operand, max] = builder.emit_clamp_active_indicators(p(0), p(1), p(2));
             let g0 = need_input[0].then(|| builder.emit_masked_indicator_product(min, g()));
@@ -19233,6 +19346,14 @@ fn emit_symbolic_vjp_equation(
             })])
         }
         Primitive::Copy => Ok(vec![need_input[0].then_some(g_var)]),
+        Primitive::Tile => {
+            if !need_input[0] {
+                return Ok(vec![None]);
+            }
+            Ok(vec![Some(emit_symbolic_tile_pullback(
+                builder, eqn, g_var, var_avals,
+            )?)])
+        }
         Primitive::ExpandDims => Ok(vec![need_input[0].then(|| {
             let mut sq_params = BTreeMap::new();
             if let Some(axis) = params.get("axis") {
@@ -23054,6 +23175,227 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn symbolic_structural_tile_pullback_folds_promoted_axes_and_empty_copies() {
+        let cases = [
+            (vec![2, 2], "2,3", vec![4, 6], vec![54., 60., 90., 96.]),
+            (vec![2, 3], "2", vec![2, 6], vec![5., 7., 9., 17., 19., 21.]),
+            (vec![2], "2,3", vec![2, 6], vec![36., 42.]),
+            (vec![], "2,3", vec![2, 3], vec![21.]),
+            (vec![2], "1,1", vec![1, 2], vec![1., 2.]),
+            (vec![2, 3], "0,2", vec![0, 6], vec![0.; 6]),
+            (vec![0, 2], "2,3", vec![0, 6], vec![]),
+        ];
+        for dtype in [DType::F32, DType::F64] {
+            let value = |shape: &[u32], values: &[f64]| {
+                if shape.is_empty() {
+                    Value::Scalar(literal_from_f64_for_dtype(dtype, values[0]))
+                } else {
+                    shaped_ad_value(dtype, shape, values)
+                }
+            };
+            for (input_shape, reps, output_shape, expected) in &cases {
+                let input = value(input_shape, &vec![2.; expected.len()]);
+                let count = output_shape.iter().product::<u32>();
+                let seed = value(
+                    output_shape,
+                    &(1..=count).map(f64::from).collect::<Vec<_>>(),
+                );
+                let mut tile = multi_ad_equation(Primitive::Tile, &[0], &[1]);
+                tile.params.insert("reps".to_owned(), (*reps).to_owned());
+                let program = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![tile]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                pullback.validate_well_formed().unwrap();
+                let expected = vec![value(input_shape, expected)];
+                assert_eq!(
+                    vjp_jaxpr_multi(
+                        &program,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&seed),
+                    )
+                    .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&pullback, &[input, seed]).unwrap(),
+                    expected,
+                    "dtype={dtype:?}, shape={input_shape:?}, reps={reps}"
+                );
+                assert!(build_vjp_jaxpr(&program, &[0]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_structural_tile_complex_pullback_preserves_both_components() {
+        let complex = |dims: &[u32], values: &[(f32, f32)]| {
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Complex64,
+                    Shape {
+                        dims: dims.to_vec(),
+                    },
+                    values
+                        .iter()
+                        .map(|&(re, im)| Literal::from_complex64(re, im))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let mut tile = multi_ad_equation(Primitive::Tile, &[0], &[1]);
+        tile.params.insert("reps".to_owned(), "2,2".to_owned());
+        let program = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![tile]);
+        let input = complex(&[2], &[(2., -3.), (-1., 4.)]);
+        let seed = complex(
+            &[2, 4],
+            &[
+                (1., 1.),
+                (2., -1.),
+                (3., 2.),
+                (4., -2.),
+                (5., 3.),
+                (6., -3.),
+                (7., 4.),
+                (8., -4.),
+            ],
+        );
+        let avals = symbolic_input_avals(std::slice::from_ref(&input));
+        let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&pullback, &[input, seed]).unwrap(),
+            vec![complex(&[2], &[(16., 10.), (20., -10.)])]
+        );
+    }
+
+    #[test]
+    fn symbolic_structural_tile_loss_has_exact_higher_derivatives() {
+        let mut tile = multi_ad_equation(Primitive::Tile, &[0], &[1]);
+        tile.params.insert("reps".to_owned(), "2,3".to_owned());
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(3)],
+            vec![
+                tile,
+                multi_ad_equation(Primitive::Square, &[1], &[2]),
+                multi_ad_equation(Primitive::ReduceSum, &[2], &[3]),
+            ],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let input = shaped_ad_value(dtype, &[2], &[2., -3.]);
+            let direction = shaped_ad_value(dtype, &[2], &[3., -2.]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let gradient = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap(),
+                vec![shaped_ad_value(dtype, &[2], &[24., -36.])]
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp, &[input, direction]).unwrap(),
+                vec![shaped_ad_value(dtype, &[2], &[36., -24.])]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_structural_select_n_routes_tensor_tangents_and_all_case_cotangents() {
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4)],
+            vec![multi_ad_equation(Primitive::SelectN, &[0, 1, 2, 3], &[4])],
+        );
+        for dtype in [DType::F32, DType::F64] {
+            let tensor = |values: &[f64]| shaped_ad_value(dtype, &[4], values);
+            let inputs = vec![
+                Value::vector_i64(&[0, 2, 1, 0]).unwrap(),
+                tensor(&[1., 2., 3., 4.]),
+                tensor(&[-4., -3., -2., -1.]),
+                tensor(&[6., 7., 8., 9.]),
+            ];
+            let tangents = vec![
+                Value::vector_i64(&[99; 4]).unwrap(),
+                tensor(&[10., f64::NAN, f64::NAN, -0.]),
+                tensor(&[f64::NAN, f64::NAN, 30., f64::NAN]),
+                tensor(&[f64::NAN, 20., f64::NAN, f64::NAN]),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let eager = jvp(&program, &inputs, &tangents).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&pushforward, &[inputs.clone(), tangents].concat())
+                    .unwrap();
+            assert_eq!(outputs[1], tensor(&[10., 20., 30., -0.]));
+            assert_eq!(outputs[1..], eager.tangents);
+            let seed = tensor(&[1., 2., 3., 4.]);
+            let expected = vec![
+                Value::vector_i64(&[0; 4]).unwrap(),
+                tensor(&[1., 0., 0., 4.]),
+                tensor(&[0., 0., 3., 0.]),
+                tensor(&[0., 2., 0., 0.]),
+            ];
+            let pullback = build_vjp_jaxpr_with_avals(&program, &[0, 1, 2, 3], &avals).unwrap();
+            assert_eq!(
+                vjp_jaxpr_multi(&program, &inputs, std::slice::from_ref(&seed)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&pullback, &[inputs, vec![seed]].concat()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_structural_select_n_scalar_indices_keep_runtime_bounds_checks() {
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3)],
+            vec![multi_ad_equation(Primitive::SelectN, &[0, 1, 2], &[3])],
+        );
+        let case = Value::vector_f64(&[1., 2.]).unwrap();
+        let seed = Value::vector_f64(&[3., -4.]).unwrap();
+        for selector in [
+            Literal::I32(1),
+            Literal::I64(1),
+            Literal::U32(1),
+            Literal::U64(1),
+        ] {
+            let inputs = vec![Value::Scalar(selector), case.clone(), case.clone()];
+            let avals = symbolic_input_avals(&inputs);
+            let pullback = build_vjp_jaxpr_with_avals(&program, &[0, 1, 2], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(
+                    &pullback,
+                    &[inputs.clone(), vec![seed.clone()]].concat()
+                )
+                .unwrap(),
+                vec![zeros_like(&inputs[0]), zeros_like(&case), seed.clone()]
+            );
+            let mut invalid = inputs;
+            invalid[0] = Value::Scalar(literal_from_f64_for_dtype(invalid[0].dtype(), 2.));
+            invalid.push(seed.clone());
+            assert!(fj_interpreters::eval_jaxpr(&pullback, &invalid).is_err());
+        }
+        let empty = Value::vector_f64(&[]).unwrap();
+        let inputs = vec![
+            Value::vector_i64(&[]).unwrap(),
+            empty.clone(),
+            empty.clone(),
+        ];
+        let pullback =
+            build_vjp_jaxpr_with_avals(&program, &[1, 2], &symbolic_input_avals(&inputs)).unwrap();
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&pullback, &[inputs, vec![empty.clone()]].concat())
+                .unwrap(),
+            vec![empty.clone(), empty]
+        );
     }
 
     #[test]

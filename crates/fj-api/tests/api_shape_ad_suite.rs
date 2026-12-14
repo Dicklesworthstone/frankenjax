@@ -31,6 +31,73 @@ fn bias_loss() -> Jaxpr {
 }
 
 #[test]
+fn symbolic_structural_ad_composes_tile_and_select_n_with_jit_vmap_and_hvp() {
+    for dtype in [DType::F32, DType::F64] {
+        let input = tensor(dtype, &[3], &[2., -1., 3.]);
+        let selectors = Value::vector_i64(&[0, 1, 2, 0, 2, 1]).unwrap();
+        let program = fj_api::trace_jaxpr_for_values(
+            |inputs| {
+                let repeated = inputs[0].tile(&[2])?;
+                let squared = repeated.square()?;
+                let doubled = repeated.add_op(&repeated)?;
+                let selected = inputs[1].select_n(&[&squared, &doubled, &repeated])?;
+                Ok(vec![selected.reduce_sum(None)?])
+            },
+            &[input.clone(), selectors.clone()],
+        )
+        .unwrap();
+        let avals = input_avals(&[input.clone(), selectors.clone()]);
+        let gradient = grad(program.clone())
+            .with_argnums(&[0])
+            .to_grad_jaxpr_with_avals(&avals)
+            .unwrap();
+        let compiled = jit(gradient.clone());
+        // The first selectors yield 2*x[0]^2 + 3*x[1] + 3*x[2].
+        assert_eq!(
+            compiled
+                .call(vec![input.clone(), selectors.clone()])
+                .unwrap(),
+            vec![tensor(dtype, &[3], &[8., 3., 3.])]
+        );
+        let other_selectors = Value::vector_i64(&[2, 0, 1, 1, 0, 2]).unwrap();
+        // Changing only the runtime selector changes which coordinate is
+        // quadratic, while the compiled derivative remains reusable.
+        assert_eq!(
+            compiled.call(vec![input.clone(), other_selectors]).unwrap(),
+            vec![tensor(dtype, &[3], &[3., -4., 3.])]
+        );
+        let batched_selectors = Value::Tensor(
+            TensorValue::new_i64_values(
+                Shape { dims: vec![2, 6] },
+                vec![0, 1, 2, 0, 2, 1, 2, 0, 1, 1, 0, 2],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            fj_api::vmap(gradient)
+                .call(vec![
+                    tensor(dtype, &[2, 3], &[2., -1., 3., -2., 4., 1.]),
+                    batched_selectors,
+                ])
+                .unwrap(),
+            vec![tensor(dtype, &[2, 3], &[8., 3., 3., 3., 16., 3.])]
+        );
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+        assert_eq!(
+            jit(hvp)
+                .call(vec![
+                    input,
+                    selectors,
+                    tensor(dtype, &[3], &[1., 2., 3.]),
+                    Value::vector_i64(&[0; 6]).unwrap(),
+                ])
+                .unwrap(),
+            vec![tensor(dtype, &[3], &[4., 0., 0.])]
+        );
+    }
+}
+
+#[test]
 fn traced_qr_derivatives_compose_with_jit_vmap_and_exact_hvp() {
     for (dtype, shape) in [
         (DType::F32, [3, 2]),

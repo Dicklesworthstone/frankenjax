@@ -404,7 +404,7 @@ fn symbolic_topk_ranked_loss_composes_with_jit_vmap_and_exact_hessian() {
         |xs| {
             let (values, _) = xs[0].top_k(2)?;
             let weights = values.bind_constant(make_f64_tensor(&[2], vec![1.0, 3.0]))?;
-            Ok(vec![values.square()?.mul(&weights)?.reduce_sum(None)?])
+            Ok(vec![values.square()?.mul_op(&weights)?.reduce_sum(None)?])
         },
         std::slice::from_ref(&input),
     )

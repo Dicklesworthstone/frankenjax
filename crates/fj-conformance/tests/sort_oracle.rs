@@ -592,7 +592,7 @@ fn symbolic_sort_rank_loss_preserves_middle_axis_and_stable_ties() {
         |xs| {
             let sorted = xs[0].sort(Some(1), false)?;
             let weights = sorted.bind_constant(make_f64_tensor(&[1, 3, 1], vec![1.0, 2.0, 4.0]))?;
-            Ok(vec![sorted.mul(&weights)?.reduce_sum(None)?])
+            Ok(vec![sorted.mul_op(&weights)?.reduce_sum(None)?])
         },
         std::slice::from_ref(&input),
     )
