@@ -130,9 +130,9 @@ fn traced_svd_derivatives_compose_with_jit_vmap_and_exact_hvp() {
         let loss = fj_api::make_jaxpr_fallible(
             |inputs| {
                 let (_, singular_values, _) = inputs[0].svd(false)?;
-                Ok(vec![singular_values
-                    .mul_op(&singular_values)?
-                    .reduce_sum(None)?])
+                Ok(vec![
+                    singular_values.mul_op(&singular_values)?.reduce_sum(None)?,
+                ])
             },
             vec![fj_api::ShapedArray {
                 dtype,

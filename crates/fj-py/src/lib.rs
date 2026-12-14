@@ -13462,6 +13462,15 @@ assert reference() is None
         ) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError> {
             Ok(vec![inputs[0].square()?.add_op(&inputs[0])?.sin()?.exp()?])
         }
+        fn assert_gradient(values: &[Value], expected: f64) {
+            assert_eq!(values.len(), 1);
+            let actual = values[0].as_f64_scalar().unwrap();
+            let tolerance = 8.0 * f64::EPSILON * expected.abs().max(1.0);
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "gradient {actual} differs from analytic derivative {expected}"
+            );
+        }
         let aval = fj_trace::ShapedArray {
             dtype: DType::F64,
             shape: Shape::scalar(),
@@ -13475,7 +13484,10 @@ assert reference() is None
         )
         .unwrap()
         .into_executable_jaxpr();
-        let args = [Value::scalar_f64(0.25)];
+        let x = 0.25_f64;
+        let phase = x * x + x;
+        let analytic_gradient = (2.0 * x + 1.0) * phase.cos() * phase.sin().exp();
+        let args = [Value::scalar_f64(x)];
         let (expected, plain_tape) = fj_ad::record_vjp_tape(&plain, &args).unwrap();
         assert_eq!(plain_tape.num_entries(), 4);
         for graph in [checkpointed.clone(), fj_api::optimize_jaxpr(&checkpointed)] {
@@ -13491,9 +13503,15 @@ assert reference() is None
             );
             for seed in [1.0, 3.0] {
                 let cotangent = Value::scalar_f64(seed);
-                assert_eq!(
-                    tape.backward(&cotangent).unwrap(),
-                    plain_tape.backward(&cotangent).unwrap()
+                // Optimizing the region may reorder equivalent floating-point
+                // arithmetic; both paths must match the analytic derivative.
+                assert_gradient(
+                    &tape.backward(&cotangent).unwrap(),
+                    analytic_gradient * seed,
+                );
+                assert_gradient(
+                    &plain_tape.backward(&cotangent).unwrap(),
+                    analytic_gradient * seed,
                 );
             }
         }
@@ -13527,9 +13545,9 @@ assert reference() is None
                 fj_core::Primitive::Sin | fj_core::Primitive::Cos | fj_core::Primitive::Exp
             )
         }));
-        assert_eq!(
-            fj_interpreters::eval_jaxpr(&gradient, &args).unwrap(),
-            plain_tape.backward(&Value::scalar_f64(1.0)).unwrap()
+        assert_gradient(
+            &fj_interpreters::eval_jaxpr(&gradient, &args).unwrap(),
+            analytic_gradient,
         );
     }
 
@@ -13684,8 +13702,11 @@ escaped = []
 def broken(x):
     escaped.append(x*x)
     raise ValueError('checkpoint body failed')
-for run in (fj.checkpoint(broken), fj.jit(fj.checkpoint(broken))):
-    rejects(ValueError, 'checkpoint body failed', lambda: run(2.0))
+try:
+    for run in (fj.checkpoint(broken), fj.jit(fj.checkpoint(broken))):
+        rejects(ValueError, 'checkpoint body failed', lambda: run(2.0))
+finally:
+    escaped.clear()
 assert fj.jit(fj.grad(fj.checkpoint(lambda x: x*x)))(3.0).item() == 6.0
 with fj.no_tracing(True):
     rejects(RuntimeError, 'tracing is disabled', lambda: fj.checkpoint(lambda x: x)(2.0))

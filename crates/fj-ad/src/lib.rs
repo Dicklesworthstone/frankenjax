@@ -12631,9 +12631,7 @@ fn jvp_rule_multi(
         // M = V^T dA V;  dw = diag(M);  dV = V (F ⊙ M)
         Primitive::Eigh => evaluate_real_eigh_derivative(primals, primal_outputs, tangents, false),
         // QR uses the same dtype-preserving, composable rule as symbolic AD.
-        Primitive::Qr => {
-            evaluate_qr_derivative(primals, primal_outputs, tangents, params, false)
-        }
+        Primitive::Qr => evaluate_qr_derivative(primals, primal_outputs, tangents, params, false),
         // ── LU JVP ──
         // PA = LU  ⟹  L' = L·tril(inv(L)·(P·dA)·inv(U), -1),
         //              U' = triu(inv(L)·(P·dA)·inv(U))·U   (De Hoog et al.;
@@ -13609,9 +13607,9 @@ impl SymbolicJaxprBuilder {
         self.emit_cholesky_project_lower(mat, m, true)
     }
 
-    fn emit_cholesky_conjugate(&mut self, m: Atom) -> VarId {
-        // Shape-aware transforms know the Cholesky factor's dtype. Keep the
-        // legacy untyped transform on its existing real-valued path.
+    fn emit_matrix_conjugate(&mut self, m: Atom) -> VarId {
+        // Strict IR permits Conj only for complex operands. Shape-aware matrix
+        // transforms set const_dtype; legacy untyped transforms stay real.
         let primitive = if self.const_dtype.is_some_and(is_complex_dtype) {
             Primitive::Conj
         } else {
@@ -13620,13 +13618,13 @@ impl SymbolicJaxprBuilder {
         self.emit_unary(primitive, m)
     }
 
-    fn emit_cholesky_adjoint(&mut self, m: Atom) -> VarId {
-        let conjugate = self.emit_cholesky_conjugate(m);
+    fn emit_matrix_adjoint(&mut self, m: Atom) -> VarId {
+        let conjugate = self.emit_matrix_conjugate(m);
         self.emit_unary(Primitive::Transpose, Atom::Var(conjugate))
     }
 
     fn emit_cholesky_hermitian_part(&mut self, m: Atom) -> VarId {
-        let mh = self.emit_cholesky_adjoint(m.clone());
+        let mh = self.emit_matrix_adjoint(m.clone());
         let sum = self.emit_binary(Primitive::Add, m, Atom::Var(mh));
         let one = self.emit_ones_like(Atom::Var(sum));
         let two = self.emit_binary(Primitive::Add, Atom::Var(one), Atom::Var(one));
@@ -16477,11 +16475,6 @@ fn symbolic_svd_matrix(
     Ok(input)
 }
 
-fn emit_svd_adjoint(builder: &mut SymbolicJaxprBuilder, value: Atom) -> VarId {
-    let conjugate = builder.emit_unary(Primitive::Conj, value);
-    builder.emit_unary(Primitive::Transpose, Atom::Var(conjugate))
-}
-
 /// Preserve the existing zero reciprocal convention for singular-value clusters
 /// and null directions. Select the denominator before division so an inactive
 /// branch cannot introduce NaNs into another derivative of this graph.
@@ -16547,16 +16540,25 @@ fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
             .map(|value| builder.emit_zeros_like(value))
             .collect();
         return (
-            Jaxpr::new((0..4).map(VarId).collect(), vec![], outputs, builder.equations),
+            Jaxpr::new(
+                (0..4).map(VarId).collect(),
+                vec![],
+                outputs,
+                builder.equations,
+            ),
             avals,
         );
     }
-    let uh = emit_svd_adjoint(&mut builder, u.clone());
-    let v = emit_svd_adjoint(&mut builder, vh);
+    let uh = builder.emit_matrix_adjoint(u.clone());
+    let v = builder.emit_matrix_adjoint(vh);
     let left = builder.emit_binary(Primitive::Dot, Atom::Var(uh), tangent.clone());
     let projected = builder.emit_binary(Primitive::Dot, Atom::Var(left), Atom::Var(v));
     let mask = builder.emit_diagonal_mask(k);
-    let real_projected = builder.emit_unary(Primitive::Real, Atom::Var(projected));
+    let real_projected = if is_complex_dtype(input.dtype) {
+        builder.emit_unary(Primitive::Real, Atom::Var(projected))
+    } else {
+        projected
+    };
     let diagonal = builder.emit_ternary(
         Primitive::Select,
         Atom::Var(mask),
@@ -16587,15 +16589,18 @@ fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
     let column_scaled =
         builder.emit_binary(Primitive::Mul, Atom::Var(projected), Atom::Var(columns));
     let row_scaled = builder.emit_binary(Primitive::Mul, Atom::Var(projected), Atom::Var(rows));
-    let column_adjoint = emit_svd_adjoint(&mut builder, Atom::Var(column_scaled));
-    let row_adjoint = emit_svd_adjoint(&mut builder, Atom::Var(row_scaled));
+    let column_adjoint = builder.emit_matrix_adjoint(Atom::Var(column_scaled));
+    let row_adjoint = builder.emit_matrix_adjoint(Atom::Var(row_scaled));
     let u_numerator = builder.emit_binary(
         Primitive::Add,
         Atom::Var(column_scaled),
         Atom::Var(column_adjoint),
     );
-    let v_numerator =
-        builder.emit_binary(Primitive::Add, Atom::Var(row_scaled), Atom::Var(row_adjoint));
+    let v_numerator = builder.emit_binary(
+        Primitive::Add,
+        Atom::Var(row_scaled),
+        Atom::Var(row_adjoint),
+    );
     let mut u_rotation = builder.emit_binary(
         Primitive::Mul,
         Atom::Var(reciprocal_gaps),
@@ -16607,12 +16612,11 @@ fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
         Atom::Var(v_numerator),
     );
     if is_complex_dtype(input.dtype) {
-        let adjoint = emit_svd_adjoint(&mut builder, Atom::Var(projected));
+        let adjoint = builder.emit_matrix_adjoint(Atom::Var(projected));
         let skew = builder.emit_binary(Primitive::Sub, Atom::Var(projected), Atom::Var(adjoint));
         let half_skew =
             builder.emit_binary(Primitive::Mul, Atom::Var(skew), builder.const_atom(0.5));
-        let phase =
-            builder.emit_binary(Primitive::Mul, Atom::Var(half_skew), Atom::Var(inverse_s));
+        let phase = builder.emit_binary(Primitive::Mul, Atom::Var(half_skew), Atom::Var(inverse_s));
         let diagonal_phase = builder.emit_ternary(
             Primitive::Select,
             Atom::Var(mask),
@@ -16637,9 +16641,9 @@ fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
         du = builder.emit_binary(Primitive::Add, Atom::Var(du), Atom::Var(scaled));
     }
     if n > k {
-        let tangent_h = emit_svd_adjoint(&mut builder, tangent);
+        let tangent_h = builder.emit_matrix_adjoint(tangent);
         let tangent_h_u = builder.emit_binary(Primitive::Dot, Atom::Var(tangent_h), u);
-        let projected_h = emit_svd_adjoint(&mut builder, Atom::Var(projected));
+        let projected_h = builder.emit_matrix_adjoint(Atom::Var(projected));
         let projection = builder.emit_binary(Primitive::Dot, Atom::Var(v), Atom::Var(projected_h));
         let complement = builder.emit_binary(
             Primitive::Sub,
@@ -16650,7 +16654,7 @@ fn svd_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
             builder.emit_binary(Primitive::Mul, Atom::Var(complement), Atom::Var(inverse_s));
         dv = builder.emit_binary(Primitive::Add, Atom::Var(dv), Atom::Var(scaled));
     }
-    let dvh = emit_svd_adjoint(&mut builder, Atom::Var(dv));
+    let dvh = builder.emit_matrix_adjoint(Atom::Var(dv));
     (
         Jaxpr::new(
             (0..4).map(VarId).collect(),
@@ -16732,7 +16736,12 @@ fn evaluate_svd_derivative(
         outputs
             .iter()
             .enumerate()
-            .map(|(index, value)| seeds.get(index).cloned().unwrap_or_else(|| zeros_like(value)))
+            .map(|(index, value)| {
+                seeds
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| zeros_like(value))
+            })
             .collect::<Vec<_>>()
     });
     let seeds = padded.as_deref().unwrap_or(seeds);
@@ -17031,8 +17040,7 @@ fn symbolic_qr_linearization(
             ]),
         );
         let u = builder.emit_unary(Primitive::Transpose, Atom::Var(solved));
-        let q_conjugate = builder.emit_unary(Primitive::Conj, q.clone());
-        let q_adjoint = builder.emit_unary(Primitive::Transpose, Atom::Var(q_conjugate));
+        let q_adjoint = builder.emit_matrix_adjoint(q.clone());
         let c = builder.emit_binary(Primitive::Dot, Atom::Var(q_adjoint), Atom::Var(u));
         let lower = builder.emit_triangular_mask(
             Atom::Var(c),
@@ -17042,8 +17050,7 @@ fn symbolic_qr_linearization(
                 ("unit_diagonal".to_owned(), "true".to_owned()),
             ]),
         );
-        let lower_conjugate = builder.emit_unary(Primitive::Conj, Atom::Var(lower));
-        let lower_adjoint = builder.emit_unary(Primitive::Transpose, Atom::Var(lower_conjugate));
+        let lower_adjoint = builder.emit_matrix_adjoint(Atom::Var(lower));
         let mut omega =
             builder.emit_binary(Primitive::Sub, Atom::Var(lower), Atom::Var(lower_adjoint));
         if is_complex_dtype(input.dtype) {
@@ -17729,14 +17736,14 @@ fn emit_symbolic_jvp_equation(
                 Atom::Var(da_sym),
                 ts_params.clone(),
             );
-            let linv_da_t = builder.emit_cholesky_adjoint(Atom::Var(linv_da));
+            let linv_da_t = builder.emit_matrix_adjoint(Atom::Var(linv_da));
             let middle_t = builder.emit_binary_params(
                 Primitive::TriangularSolve,
                 l.clone(),
                 Atom::Var(linv_da_t),
                 ts_params,
             );
-            let middle = builder.emit_cholesky_adjoint(Atom::Var(middle_t));
+            let middle = builder.emit_matrix_adjoint(Atom::Var(middle_t));
             let phi = builder.emit_cholesky_phi(l.clone(), Atom::Var(middle));
             let dl = builder.emit_binary(Primitive::Dot, l.clone(), Atom::Var(phi));
             builder.emit_cholesky_project_lower(l, Atom::Var(dl), false)
@@ -19142,8 +19149,8 @@ fn emit_symbolic_vjp_equation(
         Primitive::Cholesky => Ok(vec![need_input[0].then(|| {
             let l = Atom::Var(p_out[0]);
             let projected = builder.emit_cholesky_project_lower(l.clone(), g(), false);
-            let conjugate = builder.emit_cholesky_conjugate(Atom::Var(projected));
-            let lh = builder.emit_cholesky_adjoint(l.clone());
+            let conjugate = builder.emit_matrix_conjugate(Atom::Var(projected));
+            let lh = builder.emit_matrix_adjoint(l.clone());
             let lt_g = builder.emit_binary(Primitive::Dot, Atom::Var(lh), Atom::Var(conjugate));
             let phi = builder.emit_cholesky_phi(l.clone(), Atom::Var(lt_g));
             let mut ts_params = BTreeMap::new();
@@ -19154,16 +19161,16 @@ fn emit_symbolic_vjp_equation(
                 Atom::Var(phi),
                 ts_params.clone(),
             );
-            let xt = builder.emit_cholesky_adjoint(Atom::Var(x));
+            let xt = builder.emit_matrix_adjoint(Atom::Var(x));
             let zt = builder.emit_binary_params(
                 Primitive::TriangularSolve,
                 Atom::Var(lh),
                 Atom::Var(xt),
                 ts_params,
             );
-            let z = builder.emit_cholesky_adjoint(Atom::Var(zt));
+            let z = builder.emit_matrix_adjoint(Atom::Var(zt));
             let gradient = builder.emit_cholesky_hermitian_part(Atom::Var(z));
-            builder.emit_cholesky_conjugate(Atom::Var(gradient))
+            builder.emit_matrix_conjugate(Atom::Var(gradient))
         })]),
         Primitive::ReduceSum => {
             Ok(vec![need_input[0].then(|| {
@@ -40965,11 +40972,7 @@ mod tests {
                     (1.2, -0.2),
                 ];
                 let seeds = [
-                    qr_ad_tensor(
-                        dtype,
-                        &[rows, k],
-                        &direction[..rows as usize * k as usize],
-                    ),
+                    qr_ad_tensor(dtype, &[rows, k], &direction[..rows as usize * k as usize]),
                     qr_ad_tensor(
                         dtype,
                         &[k, columns],
@@ -41058,23 +41061,28 @@ mod tests {
         // ||Q||² + ||R||² = min(m,n) + ||A||², so differentiating the
         // bilinear complex gradient gives 2 conj(D) (2 D for real inputs).
         // Both factor outputs and their residual dependence remain live.
-        let program = Jaxpr::new(
-            vec![VarId(0)],
-            vec![],
-            vec![VarId(10)],
-            vec![
-                multi_ad_equation(Primitive::Qr, &[0], &[1, 2]),
-                multi_ad_equation(Primitive::Conj, &[1], &[3]),
-                multi_ad_equation(Primitive::Mul, &[1, 3], &[4]),
-                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
-                multi_ad_equation(Primitive::Conj, &[2], &[6]),
-                multi_ad_equation(Primitive::Mul, &[2, 6], &[7]),
-                multi_ad_equation(Primitive::ReduceSum, &[7], &[8]),
-                multi_ad_equation(Primitive::Add, &[5, 8], &[9]),
-                multi_ad_equation(Primitive::Real, &[9], &[10]),
-            ],
-        );
         for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let (conjugate, real_part) = if is_complex_dtype(dtype) {
+                (Primitive::Conj, Primitive::Real)
+            } else {
+                (Primitive::Copy, Primitive::Copy)
+            };
+            let program = Jaxpr::new(
+                vec![VarId(0)],
+                vec![],
+                vec![VarId(10)],
+                vec![
+                    multi_ad_equation(Primitive::Qr, &[0], &[1, 2]),
+                    multi_ad_equation(conjugate, &[1], &[3]),
+                    multi_ad_equation(Primitive::Mul, &[1, 3], &[4]),
+                    multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                    multi_ad_equation(conjugate, &[2], &[6]),
+                    multi_ad_equation(Primitive::Mul, &[2, 6], &[7]),
+                    multi_ad_equation(Primitive::ReduceSum, &[7], &[8]),
+                    multi_ad_equation(Primitive::Add, &[5, 8], &[9]),
+                    multi_ad_equation(real_part, &[9], &[10]),
+                ],
+            );
             for shape in [[3, 2], [2, 3]] {
                 let input = qr_ad_tensor(
                     dtype,
@@ -41166,12 +41174,9 @@ mod tests {
             ],
         );
         let params = BTreeMap::from([("full_matrices".to_owned(), "true".to_owned())]);
-        let outputs = fj_lax::eval_primitive_multi(
-            Primitive::Qr,
-            std::slice::from_ref(&input),
-            &params,
-        )
-        .unwrap();
+        let outputs =
+            fj_lax::eval_primitive_multi(Primitive::Qr, std::slice::from_ref(&input), &params)
+                .unwrap();
         let forward = jvp_rule_multi(
             Primitive::Qr,
             std::slice::from_ref(&input),
@@ -42960,12 +42965,7 @@ mod tests {
             (1.0, 0.4),
             (-0.5, -0.6),
         ];
-        for dtype in [
-            DType::F32,
-            DType::F64,
-            DType::Complex64,
-            DType::Complex128,
-        ] {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
             for shape in [[3, 2], [2, 3], [2, 2]] {
                 let count = (shape[0] * shape[1]) as usize;
                 let input = svd_ad_tensor(dtype, &shape, &data[..count]);
@@ -42983,11 +42983,9 @@ mod tests {
                     std::slice::from_ref(&tangent),
                 )
                 .unwrap();
-                let staged = fj_interpreters::eval_jaxpr(
-                    &pushforward,
-                    &[input.clone(), tangent.clone()],
-                )
-                .unwrap();
+                let staged =
+                    fj_interpreters::eval_jaxpr(&pushforward, &[input.clone(), tangent.clone()])
+                        .unwrap();
                 let seeds = eager
                     .primals
                     .iter()
@@ -43010,8 +43008,7 @@ mod tests {
                         svd_ad_tensor(value.dtype(), &value.as_tensor().unwrap().shape.dims, &data)
                     })
                     .collect::<Vec<_>>();
-                let reverse =
-                    vjp_jaxpr_multi(&f, std::slice::from_ref(&input), &seeds).unwrap();
+                let reverse = vjp_jaxpr_multi(&f, std::slice::from_ref(&input), &seeds).unwrap();
                 let reverse_staged = fj_interpreters::eval_jaxpr(
                     &pullback,
                     &[vec![input.clone()], seeds.clone()].concat(),
@@ -43091,8 +43088,7 @@ mod tests {
                     .unwrap();
                     svd_weighted_factor_loss(&outputs)
                 };
-                let numerical =
-                    (shifted_loss(epsilon) - shifted_loss(-epsilon)) / (2.0 * epsilon);
+                let numerical = (shifted_loss(epsilon) - shifted_loss(-epsilon)) / (2.0 * epsilon);
                 assert!(
                     (directional - numerical).abs() < tolerance,
                     "SVD {dtype:?} {shape:?}: {directional} vs {numerical}"
@@ -43145,12 +43141,7 @@ mod tests {
             (1.0, 0.4),
             (-0.5, -0.6),
         ];
-        for dtype in [
-            DType::F32,
-            DType::F64,
-            DType::Complex64,
-            DType::Complex128,
-        ] {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
             for shape in [[3, 2], [2, 3]] {
                 let input = svd_ad_tensor(dtype, &shape, &data);
                 let tangent = svd_ad_tensor(dtype, &shape, &direction);
@@ -43165,11 +43156,8 @@ mod tests {
                 let hvp = build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
                 let grad =
                     fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap();
-                let hd = fj_interpreters::eval_jaxpr(
-                    &hvp,
-                    &[input.clone(), tangent.clone()],
-                )
-                .unwrap();
+                let hd =
+                    fj_interpreters::eval_jaxpr(&hvp, &[input.clone(), tangent.clone()]).unwrap();
                 let tolerance = if matches!(dtype, DType::F32 | DType::Complex64) {
                     2e-4
                 } else {
@@ -43213,11 +43201,14 @@ mod tests {
         let avals = symbolic_input_avals(std::slice::from_ref(&input));
         let hvp = build_hvp_jaxpr_with_avals(&loss, &[0], &avals).unwrap();
         let result = fj_interpreters::eval_jaxpr(&hvp, &[input, tangent]).unwrap();
-        for ((actual, _), expected) in extract_complex_elems(&result[0])
-            .unwrap()
-            .into_iter()
-            .zip([0.0, -0.14, 0.14, 0.0, 1.0 / 3.0, -0.25])
-        {
+        for ((actual, _), expected) in extract_complex_elems(&result[0]).unwrap().into_iter().zip([
+            0.0,
+            -0.14,
+            0.14,
+            0.0,
+            1.0 / 3.0,
+            -0.25,
+        ]) {
             assert!(
                 (actual - expected).abs() < 1e-12,
                 "nuclear HVP {actual} vs {expected}"
@@ -43308,12 +43299,9 @@ mod tests {
                 &[2, 2],
                 &[(3.0, 0.0), (0.0, 0.0), (0.0, 0.0), (2.0, 0.0)],
             );
-            let outputs = fj_lax::eval_primitive_multi(
-                Primitive::Svd,
-                std::slice::from_ref(&input),
-                &params,
-            )
-            .unwrap();
+            let outputs =
+                fj_lax::eval_primitive_multi(Primitive::Svd, std::slice::from_ref(&input), &params)
+                    .unwrap();
             let factor_seed = svd_ad_tensor(
                 dtype,
                 &[2, 2],
@@ -43380,11 +43368,7 @@ mod tests {
                     Err(AdError::EvalFailed(message)) if message.contains("shape and dtype")
                 ));
             }
-            let invalid_values = svd_ad_tensor(
-                outputs[1].dtype(),
-                &[1, 2],
-                &[(0.0, 0.0); 2],
-            );
+            let invalid_values = svd_ad_tensor(outputs[1].dtype(), &[1, 2], &[(0.0, 0.0); 2]);
             assert!(matches!(
                 vjp(
                     Primitive::Svd,
@@ -43397,7 +43381,6 @@ mod tests {
             ));
         }
     }
-
 
     #[test]
     fn test_svd_vjp_numerical() {
