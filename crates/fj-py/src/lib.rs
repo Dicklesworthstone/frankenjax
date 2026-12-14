@@ -1283,9 +1283,9 @@ fn update_broadcast_shape(left: &[u32], right: &[u32]) -> PyResult<Vec<u32>> {
     Ok(shape)
 }
 
-fn validate_update_input_scope(input: &PythonTraceInput) -> PyResult<()> {
+fn validate_python_input_scope(input: &PythonTraceInput) -> PyResult<()> {
     if let PythonTraceInput::Tracer(tracer) = input {
-        // A saved Python helper can retain a completed trace's context. Check
+        // A retained Python tracer can keep a completed context alive. Check
         // active provenance, not merely whether that context still has the id.
         tracer.token().resolve().map_err(|error| {
             trace_error_to_py_err(match error {
@@ -1393,7 +1393,7 @@ fn python_update_index(dims: &[u32], index: &Bound<'_, PyAny>) -> PyResult<Pytho
             })?;
             PythonTraceInput::Value(Value::scalar_i64(value))
         };
-        validate_update_input_scope(&input)?;
+        validate_python_input_scope(&input)?;
         let aval = input.aval();
         if !matches!(
             aval.dtype,
@@ -1611,7 +1611,7 @@ fn python_indexed_update(
     wrap_negative: bool,
 ) -> PyResult<PythonTraceInput> {
     use fj_core::Primitive;
-    validate_update_input_scope(&operand)?;
+    validate_python_input_scope(&operand)?;
     let clip = match mode {
         None | Some("promise_in_bounds" | "drop" | "fill" | "fill_or_drop") => false,
         Some("clip") => true,
@@ -1636,7 +1636,7 @@ fn python_indexed_update(
         let array = py_asarray(values.py(), values, None, None)?;
         PythonTraceInput::from_python(array.bind(values.py()))?
     };
-    validate_update_input_scope(&updates)?;
+    validate_python_input_scope(&updates)?;
     let updates = update_broadcast(updates, &plan.shape)?;
     let count = update_element_count(&aval.shape.dims)?;
     let selected = update_element_count(&plan.shape)?;
@@ -1708,6 +1708,8 @@ fn python_indexed_update(
     }
     linear = update_broadcast(linear, &plan.shape)?;
     if !clip {
+        // An advanced coordinate's validity applies to every selected slice
+        // element. Select requires tensor predicates to match its branch shape.
         valid = update_broadcast(valid, &plan.shape)?;
         linear = index_primitive(
             Primitive::Select,
@@ -5558,7 +5560,9 @@ fn native_array_leaf(
         return Ok(Some(PythonTraceInput::Value(array.inner.clone())));
     }
     if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
-        return Ok(Some(PythonTraceInput::Tracer(tracer.inner.clone())));
+        let input = PythonTraceInput::Tracer(tracer.inner.clone());
+        validate_python_input_scope(&input)?;
+        return Ok(Some(input));
     }
     if obj.is_instance_of::<PyBool>()
         || obj.is_instance_of::<PyInt>()
@@ -5632,6 +5636,7 @@ fn py_asarray(
         return Py::new(py, PyValue::from_value(value)).map(Py::into_any);
     }
     if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
+        validate_python_input_scope(&PythonTraceInput::Tracer(tracer.inner.clone()))?;
         let dtype = requested.unwrap_or(tracer.inner.aval().dtype);
         if dtype == tracer.inner.aval().dtype && copy != Some(true) {
             return Ok(obj.clone().unbind());
@@ -15180,6 +15185,30 @@ rejects(lambda: fj.asarray(value, dtype='float64', copy=False), ValueError, 'cop
 rejects(lambda: fj.asarray(copied), RuntimeError, 'deleted')
 rejects(lambda: fj.asarray([copied]), RuntimeError, 'deleted')
 
+# Retained tracers must fail before identity returns or native sequence assembly.
+escaped = []
+def capture(value):
+    escaped.extend([value, value[:0]])
+    return value
+fresh = fj.asarray([3.0, 4.0])
+fj.jit(capture)(fj.asarray([1.0, 2.0]))
+try:
+    for constructor in (fj.asarray, fj.Array.from_numpy):
+        for traced in escaped:
+            for source in (traced, [traced], [[traced]]):
+                for dtype in (None, 'float64', 'float32'):
+                    rejects(lambda: constructor(source, dtype=dtype), RuntimeError, 'unbound')
+            rejects(lambda: constructor(traced, dtype='float64', copy=False), RuntimeError, 'unbound')
+            rejects(lambda: constructor(traced, copy=True), RuntimeError, 'unbound')
+        rejects(lambda: fj.jit(lambda x: constructor(escaped[0], dtype='float64', copy=False))(fresh),
+                RuntimeError, 'escaped')
+        rejects(lambda: fj.jit(lambda x: constructor([[x], [escaped[0]]]))(fresh),
+                RuntimeError, 'escaped')
+    empty_target = fj.asarray([[]], dtype='float64')
+    rejects(lambda: empty_target.at[:].set([escaped[1]]), RuntimeError, 'unbound')
+finally:
+    escaped.clear()
+
 for source, dtype in ((1 << 31, 'int32'), (-(1 << 31) - 1, 'int32'),
                       (1 << 32, 'uint32'), (-1, 'uint32'),
                       (1 << 64, 'uint64'), (-1, 'uint64')):
@@ -15248,6 +15277,16 @@ for mapped in (fj.vmap(assemble), fj.jit(fj.vmap(assemble))):
     assert empty.shape == (0, 2, 2) and empty.dtype == 'F64'
 assert fj.jit(fj.vmap(fj.grad(loss)))(batch).tolist() == [-1.0, 1.0, 5.0]
 assert fj.jit(fj.grad(lambda xs: fj.vmap(loss)(xs).sum()))(batch).tolist() == [-1.0, 1.0, 5.0]
+
+# Direct identity and nested construction both accept a live ancestor tracer.
+def nested_constructor(scale):
+    def objective(value):
+        ancestor = fj.asarray(scale, dtype='float64', copy=False)
+        assert ancestor is scale
+        return fj.Array.from_numpy([[ancestor, value]]).sum().square()
+    return fj.grad(objective)(2.0)
+assert fj.jit(nested_constructor)(3.0).item() == 10.0
+assert fj.jit(fj.grad(nested_constructor))(3.0).item() == 2.0
 "#
                 ),
                 Some(&globals),
@@ -19446,6 +19485,14 @@ assert a.at[-1, -1].set(100.0).ravel().tolist()[-1] == 100.0
 assert a.at[-1, -1].set(100.0, wrap_negative_indices=False).tolist() == a.tolist()
 assert a.at[0, 99].set(100.0, mode='clip').ravel().tolist()[3] == 100.0
 
+# A row's validity must broadcast across every selected column.
+rows = fj.Array.vector_i64([0, 4, -1, -4])
+row_updates = fj.Array.vector_f64([10, 20, 30, 40]).reshape(4, 1)
+def add_rows(x, indices, values):
+    return x.at[indices, :].add(values)
+for execute in (add_rows, fj.jit(add_rows)):
+    assert execute(a, rows, row_updates).tolist() == [[10, 11, 12, 13], [4, 5, 6, 7], [38, 39, 40, 41]]
+
 wide = wide_index
 assert wide.tolist() == [2**64-1, 0, 2]
 base = fj.Array.vector_f64([10, 20, 30])
@@ -19643,12 +19690,14 @@ def capture(x):
     escaped.append(x.at[0])
     escaped.append(x.at[:0])
     escaped_values.append(x)
+    escaped_values.append(x[0])
     return x
 try:
     fj.jit(capture)(a)
     rejects(RuntimeError, 'unbound', lambda: escaped[0].set(4.0))
     rejects(RuntimeError, 'unbound', lambda: escaped[1].add(4.0))
     rejects(RuntimeError, 'unbound', lambda: a.at[:].set(escaped_values[0]))
+    rejects(RuntimeError, 'unbound', lambda: a.at[:0].set(escaped_values[1]))
     rejects(RuntimeError, 'escaped', lambda: fj.jit(lambda x: escaped[0].add(x.sum()))(a))
 finally:
     escaped.clear()
@@ -19657,10 +19706,12 @@ finally:
 escaped_indices = []
 def capture_indices(indices):
     escaped_indices.append(indices)
+    escaped_indices.append(a.at[indices])
     return indices
 try:
     fj.jit(capture_indices)(fj.Array.vector_i64([0]))
     rejects(RuntimeError, 'unbound', lambda: a.at[escaped_indices[0]].set(4.0))
+    rejects(RuntimeError, 'unbound', lambda: escaped_indices[1].set(4.0))
 finally:
     escaped_indices.clear()
 
