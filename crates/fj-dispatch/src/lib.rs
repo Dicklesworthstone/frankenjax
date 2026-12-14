@@ -456,11 +456,11 @@ fn wants_egraph_optimize(opts: &BTreeMap<String, String>) -> bool {
 
 fn allows_finite_diff_grad_fallback(opts: &BTreeMap<String, String>) -> bool {
     opts.get("allow_finite_diff_grad_fallback")
-        .is_none_or(|raw| {
-            !(raw.eq_ignore_ascii_case("false")
-                || raw.eq_ignore_ascii_case("0")
-                || raw.eq_ignore_ascii_case("no")
-                || raw.eq_ignore_ascii_case("deny"))
+        .is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("true")
+                || raw == "1"
+                || raw.eq_ignore_ascii_case("yes")
+                || raw.eq_ignore_ascii_case("allow")
         })
 }
 
@@ -2800,9 +2800,8 @@ fn execute_grad(
                 reduce_tensor_steps,
                 true,
                 grad_input_avals(args, None).as_deref(),
-            ) && let Ok(outputs) = execute_symbolic_grad(&lowered, args, compile_options)
-            {
-                return Ok(outputs);
+            ) {
+                return execute_symbolic_grad(&lowered, args, compile_options);
             }
         }
         if let Some((Transform::Vmap, vmap_tail)) = effective_tail.split_first()
@@ -2821,15 +2820,15 @@ fn execute_grad(
                 compile_options,
             );
         }
+        args[0]
+            .as_f64_scalar()
+            .ok_or(TransformExecutionError::NonScalarGradientInput)?;
         if !allows_finite_diff_grad_fallback(compile_options) {
             return Err(TransformExecutionError::FiniteDiffGradFallbackDisabled {
                 tail: transform_tail_summary(tail),
             }
             .into());
         }
-        args[0]
-            .as_f64_scalar()
-            .ok_or(TransformExecutionError::NonScalarGradientInput)?;
         return execute_grad_finite_diff(root_jaxpr, tail, args, backend, device, compile_options);
     }
 
@@ -4197,6 +4196,55 @@ mod tests {
             .as_f64_scalar()
             .expect("grad output should be scalar f64");
         assert!((derivative - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn composed_custom_grad_requires_explicit_numerical_fallback_permission() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_calls = calls.clone();
+        let rule_key = "dispatch-test-explicit-numerical-fallback";
+        fj_ad::register_custom_jaxpr_vjp_with_key(rule_key, move |primals, _, cotangent| {
+            observed_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![Value::scalar_f64(
+                3.0 * primals[0].as_f64_scalar().unwrap()
+                    * cotangent.as_f64_scalar().unwrap(),
+            )])
+        });
+        let request = |permission: Option<&str>| {
+            let mut compile_options =
+                BTreeMap::from([("custom_vjp_rule_key".to_owned(), rule_key.to_owned())]);
+            if let Some(permission) = permission {
+                compile_options.insert(
+                    "allow_finite_diff_grad_fallback".to_owned(),
+                    permission.to_owned(),
+                );
+            }
+            DispatchRequest {
+                mode: CompatibilityMode::Strict,
+                ledger: ledger(ProgramSpec::Square, &[Transform::Grad, Transform::Grad]),
+                args: vec![Value::scalar_f64(3.0)],
+                backend: "cpu".to_owned(),
+                compile_options,
+                custom_hook: None,
+                unknown_incompatible_features: vec![],
+            }
+        };
+        for permission in [None, Some("false"), Some("deny"), Some("tru"), Some("")] {
+            assert!(matches!(
+                dispatch(request(permission)),
+                Err(DispatchError::TransformExecution(
+                    TransformExecutionError::FiniteDiffGradFallbackDisabled { .. }
+                ))
+            ));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // The opaque callback's derivative is 3, not the primal x^2's 2.
+        // Numerical differentiation remains available only by explicit request.
+        let response = dispatch(request(Some("true"))).unwrap();
+        let curvature = response.outputs[0].as_f64_scalar().unwrap();
+        assert!((curvature - 3.0).abs() < 1e-7);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -305,10 +305,8 @@ type CompiledValueAndGradOutput = Option<(Vec<Value>, Vec<Value>)>;
 
 const DENSE_AD_VALUE_STORE_MAX_SLOTS: usize = 1_000_000;
 
-/// Minimum estimated work (input_dim × equation-count) per thread before the
-/// general Hessian central-difference column loop fans out across threads. Below
-/// this the 2·input_dim grad calls are cheap enough that thread spawn overhead
-/// dominates, so we stay serial.
+/// Minimum estimated work per thread before reverse-mode Jacobian rows fan
+/// out across threads. Smaller derivative workloads remain serial.
 const HESSIAN_PARALLEL_WORK_PER_THREAD: usize = 512;
 
 /// Minimum total compute-heavy work (heavy-equation-count × input_dim) before the
@@ -21781,11 +21779,12 @@ pub fn hessian_to_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
     build_hessian_jaxpr(jaxpr, &argnums)
 }
 
-/// Compute the Hessian-vector product `H(f)(primals) · tangents` of a scalar-output `Jaxpr`.
+/// Compute the exact Hessian-vector product `H(f)(primals) · tangents`.
 ///
-/// Uses exact forward-over-reverse AD (`jvp` over `grad_to_jaxpr(jaxpr)`) when symbolic
-/// gradient lowering succeeds, and falls back to directional central differences of `grad_jaxpr`
-/// otherwise.
+/// Uses forward-over-reverse AD with shape-aware symbolic gradient lowering.
+/// Unsupported lowerings and opaque derivative callbacks on the original
+/// program return an error; this function never uses numerical differences.
+/// Each tangent must have its corresponding primal's shape and dtype.
 pub fn hvp(jaxpr: &Jaxpr, primals: &[Value], tangents: &[Value]) -> Result<Vec<Value>, AdError> {
     if primals.len() != jaxpr.invars.len() {
         return Err(AdError::InputArity {
@@ -21793,77 +21792,36 @@ pub fn hvp(jaxpr: &Jaxpr, primals: &[Value], tangents: &[Value]) -> Result<Vec<V
             actual: primals.len(),
         });
     }
-    if tangents.len() != jaxpr.invars.len() {
+    if tangents.len() != primals.len() {
         return Err(AdError::InputArity {
-            expected: jaxpr.invars.len(),
+            expected: primals.len(),
             actual: tangents.len(),
         });
     }
-    let input_avals = symbolic_input_avals(primals);
-    let argnums: Vec<_> = (0..jaxpr.invars.len()).collect();
-    if lookup_custom_jaxpr_jvp(jaxpr).is_none()
-        && lookup_custom_jaxpr_vjp(jaxpr).is_none()
-        && let Ok(grad_ir) = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals)
-        && let Ok(jvp_res) = jvp(&grad_ir, primals, tangents)
-    {
-        return Ok(jvp_res.tangents);
-    }
-
-    // Fallback: central-difference directional derivative of `grad_jaxpr(jaxpr, x ± eps * v)`.
-    let eps = 1e-5_f64;
-    let base_flat = primals
-        .iter()
-        .map(flatten_value_to_f64)
-        .collect::<Result<Vec<_>, _>>()?;
-    let tan_flat = tangents
-        .iter()
-        .map(flatten_value_to_f64)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut plus_flat = Vec::with_capacity(base_flat.len());
-    let mut minus_flat = Vec::with_capacity(base_flat.len());
-    for (p_vec, t_vec) in base_flat.iter().zip(tan_flat.iter()) {
-        if p_vec.len() != t_vec.len() {
+    // Validate before activity pruning or evaluation. Even an unused input or
+    // an empty tensor retains its full tangent shape and precision contract.
+    for (index, (primal, tangent)) in primals.iter().zip(tangents).enumerate() {
+        let primal_shape = primal.as_tensor().map_or(&[][..], |t| &t.shape.dims);
+        let tangent_shape = tangent.as_tensor().map_or(&[][..], |t| &t.shape.dims);
+        if tangent_shape != primal_shape {
             return Err(AdError::EvalFailed(format!(
-                "hvp primal/tangent element count mismatch: {} vs {}",
-                p_vec.len(),
-                t_vec.len()
+                "HVP tangent {index} shape mismatch: expected {primal_shape:?}, got {tangent_shape:?}"
             )));
         }
-        plus_flat.push(
-            p_vec
-                .iter()
-                .zip(t_vec.iter())
-                .map(|(&p, &t)| p + eps * t)
-                .collect::<Vec<_>>(),
-        );
-        minus_flat.push(
-            p_vec
-                .iter()
-                .zip(t_vec.iter())
-                .map(|(&p, &t)| p - eps * t)
-                .collect::<Vec<_>>(),
-        );
+        if tangent.dtype() != primal.dtype() {
+            return Err(AdError::EvalFailed(format!(
+                "HVP tangent {index} dtype mismatch: expected {:?}, got {:?}",
+                primal.dtype(),
+                tangent.dtype()
+            )));
+        }
     }
-    let plus_args = reconstruct_args_from_flat(primals, &plus_flat)?;
-    let minus_args = reconstruct_args_from_flat(primals, &minus_flat)?;
-    let plus_grads = grad_jaxpr(jaxpr, &plus_args)?;
-    let minus_grads = grad_jaxpr(jaxpr, &minus_args)?;
-    let mut out = Vec::with_capacity(primals.len());
-    for ((p_template, pg), mg) in primals
-        .iter()
-        .zip(plus_grads.iter())
-        .zip(minus_grads.iter())
-    {
-        let pg_flat = flatten_value_to_f64(pg)?;
-        let mg_flat = flatten_value_to_f64(mg)?;
-        let diff: Vec<f64> = pg_flat
-            .iter()
-            .zip(mg_flat.iter())
-            .map(|(&a, &b)| (a - b) / (2.0 * eps))
-            .collect();
-        out.push(value_from_flat_like(p_template, &diff)?);
-    }
-    Ok(out)
+    reject_opaque_second_order_rules(jaxpr)?;
+    let input_avals = symbolic_input_avals(primals);
+    let argnums: Vec<_> = (0..jaxpr.invars.len()).collect();
+    let grad_ir = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals)?;
+    reject_nested_hessian_custom_rules(&grad_ir)?;
+    jvp(&grad_ir, primals, tangents).map(|result| result.tangents)
 }
 
 fn flatten_value_to_f64(value: &Value) -> Result<Vec<f64>, AdError> {
@@ -21899,61 +21857,6 @@ fn literal_from_f64_for_dtype(dtype: DType, value: f64) -> Literal {
         DType::Complex64 => Literal::from_complex64(value as f32, 0.0),
         DType::Complex128 => Literal::from_complex128(value, 0.0),
     }
-}
-
-fn value_from_flat_like(template: &Value, flat_values: &[f64]) -> Result<Value, AdError> {
-    match template {
-        Value::Scalar(lit) => {
-            if flat_values.len() != 1 {
-                return Err(AdError::EvalFailed(format!(
-                    "scalar reconstruction expected 1 value, got {}",
-                    flat_values.len()
-                )));
-            }
-            // Preserve the template's dtype so finite-diff / JVP arg
-            // reconstruction doesn't widen F32/BF16/F16/Complex to F64.
-            let dtype = dtype_for_literal(lit);
-            Ok(Value::Scalar(literal_from_f64_for_dtype(
-                dtype,
-                flat_values[0],
-            )))
-        }
-        Value::Tensor(tensor) => {
-            if flat_values.len() != tensor.len() {
-                return Err(AdError::EvalFailed(format!(
-                    "tensor reconstruction expected {} values, got {}",
-                    tensor.len(),
-                    flat_values.len()
-                )));
-            }
-            let elements = flat_values
-                .iter()
-                .copied()
-                .map(|v| literal_from_f64_for_dtype(tensor.dtype, v))
-                .collect::<Vec<_>>();
-            TensorValue::new(tensor.dtype, tensor.shape.clone(), elements)
-                .map(Value::Tensor)
-                .map_err(|e| AdError::EvalFailed(e.to_string()))
-        }
-    }
-}
-
-fn reconstruct_args_from_flat(
-    templates: &[Value],
-    flat_args: &[Vec<f64>],
-) -> Result<Vec<Value>, AdError> {
-    if templates.len() != flat_args.len() {
-        return Err(AdError::EvalFailed(format!(
-            "argument reconstruction expected {} arg vectors, got {}",
-            templates.len(),
-            flat_args.len()
-        )));
-    }
-    templates
-        .iter()
-        .zip(flat_args.iter())
-        .map(|(template, flat)| value_from_flat_like(template, flat))
-        .collect()
 }
 
 fn basis_value_like(template: &Value, basis_index: usize) -> Result<Value, AdError> {
@@ -23038,6 +22941,20 @@ fn reject_nested_hessian_custom_rules(jaxpr: &Jaxpr) -> Result<(), AdError> {
     Ok(())
 }
 
+/// Opaque callbacks on the original objective cannot be differentiated again
+/// without tracing their implementation. A JVP callback on an operation
+/// introduced by the gradient is still an exact forward rule and remains usable.
+fn reject_opaque_second_order_rules(jaxpr: &Jaxpr) -> Result<(), AdError> {
+    reject_nested_hessian_custom_rules(jaxpr)?;
+    if hessian_has_runtime_custom_rules(jaxpr) {
+        return Err(AdError::EvalFailed(
+            "exact second-order differentiation cannot inline runtime custom derivative rules on the original Jaxpr"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// True when `jaxpr` is a SEPARABLE scalar sum `f(x) = Σ_i g(x_i)`: a single
 /// input, a chain of position-local elementwise primitives, then a FINAL
 /// `ReduceSum` producing the scalar output (nothing after it). Each summand
@@ -23651,232 +23568,130 @@ fn hessian_adjacent_pair_sum(
     matrix_value(input_dim, input_dim, hessian).map(Some)
 }
 
-/// Compute a scalar-output function's dense Hessian as an F64 matrix in
-/// row-major `[input_dim, input_dim]` order.
-///
-/// Exact analytical special cases and symbolic forward-over-reverse AD are
-/// attempted before numerical differentiation, regardless of program size.
-/// If exact lowering or evaluation is unavailable, the compatibility fallback
-/// centrally differences `grad_jaxpr` with epsilon `1e-5`. Opaque rules on the
-/// original program also use that gradient-based fallback; nested function-level
-/// runtime rules fail explicitly because the underlying AD cannot preserve them.
-/// Use [`symbolic_hessian_jaxpr`] to require exact AD without numerical fallback.
-pub fn hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
+/// Validate the public Hessian boundary before any analytical shortcut.
+/// Zero-sized tensor inputs are valid and produce an empty Hessian, but the
+/// objective must still pass symbolic scalar-output and shape validation.
+fn hessian_input_dimensions(
+    jaxpr: &Jaxpr,
+    args: &[Value],
+) -> Result<(Vec<usize>, usize), AdError> {
     if args.is_empty() {
         return Err(AdError::InputArity {
             expected: 1,
             actual: 0,
         });
     }
-
-    reject_nested_hessian_custom_rules(jaxpr)?;
-
-    let base_flat_args = args
+    if args.len() != jaxpr.invars.len() {
+        return Err(AdError::InputArity {
+            expected: jaxpr.invars.len(),
+            actual: args.len(),
+        });
+    }
+    reject_opaque_second_order_rules(jaxpr)?;
+    let input_lengths = args
         .iter()
         .map(flatten_value_to_f64)
+        .map(|result| result.map(|values| values.len()))
         .collect::<Result<Vec<_>, _>>()?;
-    let input_lengths = base_flat_args.iter().map(Vec::len).collect::<Vec<_>>();
-    let input_dim = input_lengths.iter().sum::<usize>();
-    if input_dim == 0 {
-        return Err(AdError::EvalFailed(
-            "hessian requires at least one differentiable input dimension".to_owned(),
-        ));
-    }
+    let input_dim = input_lengths.iter().try_fold(0usize, |total, &length| {
+        total
+            .checked_add(length)
+            .ok_or_else(|| AdError::EvalFailed("Hessian input dimension overflow".to_owned()))
+    })?;
+    u32::try_from(input_dim)
+        .map_err(|_| AdError::EvalFailed("Hessian dimension exceeds shape capacity".to_owned()))?;
+    input_dim
+        .checked_mul(input_dim)
+        .ok_or_else(|| AdError::EvalFailed("Hessian matrix size overflow".to_owned()))?;
+    Ok((input_lengths, input_dim))
+}
 
-    let has_runtime_custom_rules = hessian_has_runtime_custom_rules(jaxpr);
-    if !has_runtime_custom_rules {
-        // A rule for an operation introduced by differentiation can change the
-        // Hessian even when that operation is absent from the original program.
-        // In a custom-rule context, retain the explicit AD path instead of the
-        // hand-derived closed forms.
-        let registry_is_empty = with_registry_read(|registry| {
-            registry.vjp_rules.is_empty()
-                && registry.jvp_rules.is_empty()
-                && registry.jaxpr_vjp_rules.is_empty()
-                && registry.jaxpr_jvp_rules.is_empty()
-        });
-        if registry_is_empty {
-            if let Some(exact) = hessian_square_of_separable_sum(jaxpr, args, input_dim)? {
-                return Ok(exact);
-            }
-            if let Some(exact) = hessian_product_of_separable_sums(jaxpr, args, input_dim)? {
-                return Ok(exact);
-            }
-            if let Some(exact) = hessian_adjacent_pair_sum(jaxpr, args, input_dim)? {
-                return Ok(exact);
-            }
+/// Compute a scalar-output function's exact dense F64 Hessian in
+/// row-major `[input_dim, input_dim]` order.
+///
+/// Analytical special cases and shape-aware forward-over-reverse AD preserve
+/// the input precision without perturbing its coordinates. Unsupported exact
+/// lowerings and opaque callbacks on the original program return an error.
+/// A validated scalar objective over empty tensors produces a `[0, 0]` matrix.
+pub fn hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
+    let (input_lengths, input_dim) = hessian_input_dimensions(jaxpr, args)?;
+    // A rule for an operation introduced by differentiation can change the
+    // Hessian even when that operation is absent from the original program.
+    // In a custom-rule context, retain the explicit AD path instead of the
+    // hand-derived closed forms.
+    let registry_is_empty = with_registry_read(|registry| {
+        registry.vjp_rules.is_empty()
+            && registry.jvp_rules.is_empty()
+            && registry.jaxpr_vjp_rules.is_empty()
+            && registry.jaxpr_jvp_rules.is_empty()
+    });
+    if registry_is_empty && input_dim != 0 {
+        if let Some(exact) = hessian_square_of_separable_sum(jaxpr, args, input_dim)? {
+            return Ok(exact);
         }
-        if let Some(exact) = try_symbolic_hessian_jaxpr(jaxpr, args, &input_lengths, input_dim)? {
+        if let Some(exact) = hessian_product_of_separable_sums(jaxpr, args, input_dim)? {
+            return Ok(exact);
+        }
+        if let Some(exact) = hessian_adjacent_pair_sum(jaxpr, args, input_dim)? {
             return Ok(exact);
         }
     }
-
-    let epsilon = 1e-5_f64;
-
-    // Numerical compatibility fallback only. Without opaque derivative rules,
-    // separability permits perturbing all coordinates together to obtain the
-    // diagonal. Custom rules may introduce cross-coordinate dependencies.
-    if !has_runtime_custom_rules && args.len() == 1 && jaxpr_is_separable_sum(jaxpr) {
-        let mut plus_flat = base_flat_args.clone();
-        let mut minus_flat = base_flat_args.clone();
-        for v in &mut plus_flat[0] {
-            *v += epsilon;
-        }
-        for v in &mut minus_flat[0] {
-            *v -= epsilon;
-        }
-        let plus_grad = flatten_values_to_f64(&grad_jaxpr(
-            jaxpr,
-            &reconstruct_args_from_flat(args, &plus_flat)?,
-        )?)?;
-        let minus_grad = flatten_values_to_f64(&grad_jaxpr(
-            jaxpr,
-            &reconstruct_args_from_flat(args, &minus_flat)?,
-        )?)?;
-        if plus_grad.len() == input_dim && minus_grad.len() == input_dim {
-            let mut hessian = vec![0.0_f64; input_dim * input_dim];
-            for i in 0..input_dim {
-                hessian[i * input_dim + i] = (plus_grad[i] - minus_grad[i]) / (2.0 * epsilon);
-            }
-            return matrix_value(input_dim, input_dim, hessian);
-        }
-        // Unexpected gradient shape: use the general numerical fallback below.
-    }
-
-    // Each numerical column uses two evaluations of the actual gradient.
-    // Work thresholds choose parallelism here, never whether exact AD is tried.
-    let column = |basis_idx: usize| -> Result<Vec<f64>, AdError> {
-        let (arg_idx, local_idx) = global_basis_to_arg_index(&input_lengths, basis_idx)
-            .ok_or_else(|| {
-                AdError::EvalFailed(format!("unable to resolve basis index {basis_idx}"))
-            })?;
-
-        let mut plus_flat = base_flat_args.clone();
-        plus_flat[arg_idx][local_idx] += epsilon;
-        let plus_args = reconstruct_args_from_flat(args, &plus_flat)?;
-        let plus_flat_grad = flatten_values_to_f64(&grad_jaxpr(jaxpr, &plus_args)?)?;
-
-        let mut minus_flat = base_flat_args.clone();
-        minus_flat[arg_idx][local_idx] -= epsilon;
-        let minus_args = reconstruct_args_from_flat(args, &minus_flat)?;
-        let minus_flat_grad = flatten_values_to_f64(&grad_jaxpr(jaxpr, &minus_args)?)?;
-
-        if plus_flat_grad.len() != input_dim || minus_flat_grad.len() != input_dim {
-            return Err(AdError::EvalFailed(format!(
-                "gradient dimension mismatch for Hessian: expected {input_dim}, got plus={} minus={}",
-                plus_flat_grad.len(),
-                minus_flat_grad.len()
-            )));
-        }
-
-        let mut col = vec![0.0_f64; input_dim];
-        for row in 0..input_dim {
-            col[row] = (plus_flat_grad[row] - minus_flat_grad[row]) / (2.0 * epsilon);
-        }
-        Ok(col)
-    };
-
-    let mut hessian = vec![0.0; input_dim * input_dim];
-
-    // Keep opaque rules on the calling thread; in particular, test registries
-    // and caller-scoped derivative state must not disappear in worker threads.
-    let work = input_dim.saturating_mul(jaxpr.equations.len());
-    let n_threads = if has_runtime_custom_rules || work < HESSIAN_PARALLEL_WORK_PER_THREAD {
-        1
-    } else {
-        let cores = std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1);
-        cores.min(input_dim).max(1)
-    };
-
-    if n_threads <= 1 {
-        for basis_idx in 0..input_dim {
-            let col = column(basis_idx)?;
-            for row in 0..input_dim {
-                hessian[row * input_dim + basis_idx] = col[row];
-            }
-        }
-    } else {
-        let column = &column;
-        let chunk = input_dim.div_ceil(n_threads);
-        let chunks: Vec<(usize, usize)> = (0..n_threads)
-            .map(|t| {
-                let start = t * chunk;
-                let end = ((t + 1) * chunk).min(input_dim);
-                (start, end)
-            })
-            .filter(|(s, e)| s < e)
-            .collect();
-        type HessianChunk = Result<Vec<(usize, Vec<f64>)>, AdError>;
-        let results: Vec<HessianChunk> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .map(|&(start, end)| {
-                    scope.spawn(move || {
-                        let mut cols = Vec::with_capacity(end - start);
-                        for basis_idx in start..end {
-                            cols.push((basis_idx, column(basis_idx)?));
-                        }
-                        Ok(cols)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(AdError::EvalFailed(
-                            "Hessian worker thread panicked".to_owned(),
-                        ))
-                    })
-                })
-                .collect()
-        });
-        for chunk_result in results {
-            for (basis_idx, col) in chunk_result? {
-                for row in 0..input_dim {
-                    hessian[row * input_dim + basis_idx] = col[row];
-                }
-            }
-        }
-    }
-
-    matrix_value(input_dim, input_dim, hessian)
+    evaluate_symbolic_hessian(jaxpr, args, &input_lengths, input_dim, true)
 }
 
-/// Compute the exact analytical Hessian of a scalar-valued `Jaxpr` using
-/// symbolic forward-over-reverse differentiation (`linearize_jaxpr` + `pushforward`
-/// over `build_grad_jaxpr_with_avals`).
-/// Nested function-level runtime custom rules return an explicit error.
+/// Compute the exact analytical Hessian using explicit forward-over-reverse
+/// basis columns over a shape-aware symbolic gradient. Unsupported lowerings
+/// and opaque derivative callbacks on the original program return an error.
 pub fn symbolic_hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, AdError> {
-    if args.is_empty() {
-        return Err(AdError::InputArity {
-            expected: 1,
-            actual: 0,
-        });
-    }
-    reject_nested_hessian_custom_rules(jaxpr)?;
-    let base_flat_args = args
-        .iter()
-        .map(flatten_value_to_f64)
-        .collect::<Result<Vec<_>, _>>()?;
-    let input_lengths = base_flat_args.iter().map(Vec::len).collect::<Vec<_>>();
-    let input_dim = input_lengths.iter().sum::<usize>();
-    if input_dim == 0 {
-        return Err(AdError::EvalFailed(
-            "hessian requires at least one differentiable input dimension".to_owned(),
-        ));
-    }
+    let (input_lengths, input_dim) = hessian_input_dimensions(jaxpr, args)?;
+    evaluate_symbolic_hessian(jaxpr, args, &input_lengths, input_dim, false)
+}
+
+fn evaluate_symbolic_hessian(
+    jaxpr: &Jaxpr,
+    args: &[Value],
+    input_lengths: &[usize],
+    input_dim: usize,
+    allow_diagonal: bool,
+) -> Result<Value, AdError> {
     let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
     let input_avals = symbolic_input_avals(args);
     let grad_ir = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals)?;
     reject_nested_hessian_custom_rules(&grad_ir)?;
     let (_, linearized) = linearize_jaxpr(&grad_ir, args)?;
-    let zero_tangents: Vec<Value> = args.iter().map(zeros_like).collect();
     let mut hessian = vec![0.0_f64; input_dim * input_dim];
+
+    // For a separable sum, H·1 is exactly the diagonal. Overrides on generated
+    // gradient operations can invalidate that proof. Nonfinite products such
+    // as Inf·0 must retain the behavior of explicit exact basis columns.
+    let finite_inputs = args.iter().all(|arg| {
+        flatten_value_to_f64(arg).is_ok_and(|values| values.iter().all(|value| value.is_finite()))
+    });
+    if allow_diagonal
+        && input_dim != 0
+        && finite_inputs
+        && jaxpr_is_separable_sum(jaxpr)
+        && !hessian_has_runtime_custom_rules(&grad_ir)
+    {
+        let tangent_outs = linearized.pushforward(&[ones_like(&args[0])])?;
+        let diagonal = flatten_values_to_f64(&tangent_outs)?;
+        if diagonal.len() != input_dim {
+            return Err(AdError::EvalFailed(format!(
+                "symbolic Hessian diagonal length mismatch: expected {input_dim}, got {}",
+                diagonal.len()
+            )));
+        }
+        if diagonal.iter().all(|value| value.is_finite()) {
+            for (index, &value) in diagonal.iter().enumerate() {
+                hessian[index * input_dim + index] = value;
+            }
+            return matrix_value(input_dim, input_dim, hessian);
+        }
+    }
+
+    let zero_tangents: Vec<Value> = args.iter().map(zeros_like).collect();
     for basis_idx in 0..input_dim {
-        let (arg_idx, local_idx) = global_basis_to_arg_index(&input_lengths, basis_idx)
+        let (arg_idx, local_idx) = global_basis_to_arg_index(input_lengths, basis_idx)
             .ok_or_else(|| {
                 AdError::EvalFailed(format!("unable to resolve basis index {basis_idx}"))
             })?;
@@ -23890,79 +23705,11 @@ pub fn symbolic_hessian_jaxpr(jaxpr: &Jaxpr, args: &[Value]) -> Result<Value, Ad
                 col.len()
             )));
         }
-        for (row, &val) in col.iter().enumerate() {
-            hessian[row * input_dim + basis_idx] = val;
+        for (row, &value) in col.iter().enumerate() {
+            hessian[row * input_dim + basis_idx] = value;
         }
     }
     matrix_value(input_dim, input_dim, hessian)
-}
-
-fn try_symbolic_hessian_jaxpr(
-    jaxpr: &Jaxpr,
-    args: &[Value],
-    input_lengths: &[usize],
-    input_dim: usize,
-) -> Result<Option<Value>, AdError> {
-    if args.len() != jaxpr.invars.len() || hessian_has_runtime_custom_rules(jaxpr) {
-        return Ok(None);
-    }
-    let argnums: Vec<usize> = (0..jaxpr.invars.len()).collect();
-    let input_avals = symbolic_input_avals(args);
-    let Ok(grad_ir) = build_grad_jaxpr_with_avals(jaxpr, &argnums, &input_avals) else {
-        return Ok(None);
-    };
-    reject_nested_hessian_custom_rules(&grad_ir)?;
-    let Ok((_, linearized)) = linearize_jaxpr(&grad_ir, args) else {
-        return Ok(None);
-    };
-    let mut hessian = vec![0.0_f64; input_dim * input_dim];
-
-    // For a separable sum, H·1 is exactly the diagonal. This avoids one
-    // pushforward per coordinate without using a finite perturbation. Overrides
-    // on generated gradient operations can invalidate the diagonal proof.
-    let finite_inputs = args.iter().all(|arg| {
-        flatten_value_to_f64(arg).is_ok_and(|values| values.iter().all(|value| value.is_finite()))
-    });
-    if finite_inputs
-        && jaxpr_is_separable_sum(jaxpr)
-        && !hessian_has_runtime_custom_rules(&grad_ir)
-        && let Ok(tangent_outs) = linearized.pushforward(&[ones_like(&args[0])])
-        && let Ok(diagonal) = flatten_values_to_f64(&tangent_outs)
-        && diagonal.len() == input_dim
-        && diagonal.iter().all(|value| value.is_finite())
-    {
-        for (index, &value) in diagonal.iter().enumerate() {
-            hessian[index * input_dim + index] = value;
-        }
-        return matrix_value(input_dim, input_dim, hessian).map(Some);
-    }
-
-    // Nonfinite products such as Inf·0 and runtime JVP overrides must retain
-    // the same behavior as explicit exact basis columns.
-    let zero_tangents: Vec<Value> = args.iter().map(zeros_like).collect();
-    for basis_idx in 0..input_dim {
-        let Some((arg_idx, local_idx)) = global_basis_to_arg_index(input_lengths, basis_idx) else {
-            return Ok(None);
-        };
-        let mut tangents = zero_tangents.clone();
-        let Ok(basis_t) = basis_value_like(&args[arg_idx], local_idx) else {
-            return Ok(None);
-        };
-        tangents[arg_idx] = basis_t;
-        let Ok(tangent_outs) = linearized.pushforward(&tangents) else {
-            return Ok(None);
-        };
-        let Ok(col) = flatten_values_to_f64(&tangent_outs) else {
-            return Ok(None);
-        };
-        if col.len() != input_dim {
-            return Ok(None);
-        }
-        for (row, &val) in col.iter().enumerate() {
-            hessian[row * input_dim + basis_idx] = val;
-        }
-    }
-    matrix_value(input_dim, input_dim, hessian).map(Some)
 }
 
 #[cfg(test)]
@@ -42046,6 +41793,182 @@ mod tests {
     }
 
     #[test]
+    fn exact_curvature_preserves_half_precision_and_broadcast_cross_terms() {
+        // f(x, y) = y² (x₀² + x₁²), at x=[2,4], y=8. Every expected
+        // entry is exactly representable even in BF16; a 1e-5 perturbation
+        // would disappear entirely at these low-precision input values.
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1)],
+            vec![],
+            vec![VarId(4)],
+            vec![
+                multi_ad_equation(Primitive::Mul, &[0, 1], &[2]),
+                multi_ad_equation(Primitive::Square, &[2], &[3]),
+                multi_ad_equation(Primitive::ReduceSum, &[3], &[4]),
+            ],
+        );
+        let expected = [128.0, 0.0, 64.0, 0.0, 128.0, 128.0, 64.0, 128.0, 40.0];
+        for dtype in [DType::BF16, DType::F16, DType::F32, DType::F64] {
+            let primals = [
+                cast_ad_value(&Value::vector_f64(&[2.0, 4.0]).unwrap(), dtype).unwrap(),
+                cast_ad_value(&Value::scalar_f64(8.0), dtype).unwrap(),
+            ];
+            let direction = [
+                cast_ad_value(&Value::vector_f64(&[1.0, -1.0]).unwrap(), dtype).unwrap(),
+                cast_ad_value(&Value::scalar_f64(2.0), dtype).unwrap(),
+            ];
+            for matrix in [
+                hessian_jaxpr(&program, &primals).unwrap(),
+                symbolic_hessian_jaxpr(&program, &primals).unwrap(),
+            ] {
+                let matrix = matrix.as_tensor().unwrap();
+                assert_eq!(matrix.dtype, DType::F64);
+                assert_eq!(matrix.shape.dims, [3, 3]);
+                assert_eq!(matrix.to_f64_vec().unwrap(), expected, "{dtype:?}");
+            }
+            let product = hvp(&program, &primals, &direction).unwrap();
+            assert_eq!(product.len(), 2);
+            assert_eq!(product[0].dtype(), dtype);
+            assert_eq!(product[1].dtype(), dtype);
+            assert_eq!(product[0].as_tensor().unwrap().shape.dims, [2]);
+            product[0]
+                .as_tensor()
+                .unwrap()
+                .validate_dtype_consistency()
+                .unwrap();
+            assert_eq!(flatten_value_to_f64(&product[0]).unwrap(), [256.0, 128.0]);
+            assert_eq!(flatten_value_to_f64(&product[1]).unwrap(), [16.0]);
+        }
+    }
+
+    #[test]
+    fn hvp_validates_tangent_shapes_and_dtypes_even_for_inactive_empty_inputs() {
+        // The objective ignores its input. Activity pruning must not make
+        // malformed tangents acceptable merely because the result is zero.
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![Equation {
+                primitive: Primitive::Copy,
+                inputs: smallvec::smallvec![Atom::Lit(Literal::from_f32(7.0))],
+                outputs: smallvec::smallvec![VarId(1)],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            }],
+        );
+        let tensor = |dtype: DType, dims: &[u32]| {
+            let len = dims.iter().map(|&dim| dim as usize).product();
+            Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape {
+                        dims: dims.to_vec(),
+                    },
+                    vec![zero_literal_for_dtype(dtype); len],
+                )
+                .unwrap(),
+            )
+        };
+        let cases = [
+            (
+                tensor(DType::F32, &[2, 1]),
+                tensor(DType::F32, &[1, 2]),
+                "shape",
+            ),
+            (
+                tensor(DType::F32, &[0, 2]),
+                tensor(DType::F32, &[0, 3]),
+                "shape",
+            ),
+            (
+                tensor(DType::F32, &[2]),
+                tensor(DType::F64, &[2]),
+                "dtype",
+            ),
+            (
+                tensor(DType::F32, &[0, 2]),
+                tensor(DType::F64, &[0, 2]),
+                "dtype",
+            ),
+            (
+                Value::Scalar(Literal::from_f32(1.0)),
+                tensor(DType::F32, &[1]),
+                "shape",
+            ),
+        ];
+        for (primal, tangent, contract) in cases {
+            let error = hvp(&program, &[primal], &[tangent]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("HVP tangent 0 {contract} mismatch")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_curvature_validates_empty_objectives_and_preserves_empty_tangents() {
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(2)],
+            vec![
+                multi_ad_equation(Primitive::Square, &[0], &[1]),
+                multi_ad_equation(Primitive::ReduceSum, &[1], &[2]),
+            ],
+        );
+        let empty = Value::Tensor(
+            TensorValue::new(DType::F32, Shape { dims: vec![0, 3] }, vec![]).unwrap(),
+        );
+        for matrix in [
+            hessian_jaxpr(&program, &[empty.clone()]).unwrap(),
+            symbolic_hessian_jaxpr(&program, &[empty.clone()]).unwrap(),
+        ] {
+            let matrix = matrix.as_tensor().unwrap();
+            assert_eq!(matrix.dtype, DType::F64);
+            assert_eq!(matrix.shape.dims, [0, 0]);
+            assert!(matrix.elements.is_empty());
+        }
+        let product = hvp(&program, &[empty.clone()], &[empty.clone()]).unwrap();
+        assert_eq!(product.len(), 1);
+        assert_eq!(product[0].dtype(), DType::F32);
+        assert_eq!(product[0].as_tensor().unwrap().shape.dims, [0, 3]);
+        assert!(product[0].as_tensor().unwrap().elements.is_empty());
+
+        let vector_output = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(0)], vec![]);
+        for result in [
+            hessian_jaxpr(&vector_output, &[empty.clone()]),
+            symbolic_hessian_jaxpr(&vector_output, &[empty.clone()]),
+        ] {
+            assert_eq!(result.unwrap_err(), AdError::NonScalarGradientOutput);
+        }
+        assert_eq!(
+            hvp(&vector_output, &[empty.clone()], &[empty]).unwrap_err(),
+            AdError::NonScalarGradientOutput
+        );
+    }
+
+    #[test]
+    fn exact_curvature_propagates_unsupported_lowerings_instead_of_approximating() {
+        // The eager first derivative exists, but its shape-parameter rule
+        // currently has no symbolic second-order lowering.
+        let program = make_binary_jaxpr(Primitive::Igamma);
+        let primals = [Value::scalar_f64(2.0), Value::scalar_f64(1.0)];
+        let direction = [Value::scalar_f64(1.0), Value::scalar_f64(1.0)];
+        assert!(grad_jaxpr(&program, &primals).is_ok());
+        for error in [
+            hessian_jaxpr(&program, &primals).unwrap_err(),
+            symbolic_hessian_jaxpr(&program, &primals).unwrap_err(),
+            hvp(&program, &primals, &direction).unwrap_err(),
+        ] {
+            assert_eq!(error, AdError::UnsupportedPrimitive(Primitive::Igamma));
+        }
+    }
+
+    #[test]
     fn hessian_f32_large_separable_inputs_have_exact_curvature() {
         use fj_core::{Shape, TensorValue, VarId};
         let jaxpr = Jaxpr::new(
@@ -42122,8 +42045,7 @@ mod tests {
     }
 
     #[test]
-    fn hessian_opaque_vjp_rules_preserve_cross_coordinate_gradients() {
-        use fj_core::VarId;
+    fn exact_second_order_rejects_opaque_original_rules_without_calling_them() {
         let _guard = custom_rule_test_guard();
         let jaxpr = Jaxpr::new(
             vec![VarId(0)],
@@ -42134,31 +42056,52 @@ mod tests {
                 multi_ad_equation(Primitive::ReduceSum, &[1], &[2]),
             ],
         );
-        let args = [Value::vector_f64(&[1.0, 2.0]).unwrap()];
         for primitive_rule in [false, true] {
-            clear_custom_derivative_rules();
-            let coupled_gradient = |inputs: &[Value], cotangent: &Value| {
-                let sum = flatten_value_to_f64(&inputs[0])?.iter().sum::<f64>();
-                let scale = value_mul(cotangent, &Value::scalar_f64(2.0 * sum))?;
-                Ok(vec![value_mul(&ones_like(&inputs[0]), &scale)?])
-            };
-            if primitive_rule {
-                register_custom_vjp(Primitive::Square, move |inputs, cotangent, _| {
-                    coupled_gradient(inputs, cotangent)
-                });
-            } else {
-                register_custom_jaxpr_vjp(&jaxpr, move |inputs, _, cotangent| {
-                    coupled_gradient(inputs, cotangent)
-                });
-            }
-            let result = hessian_jaxpr(&jaxpr, &args);
-            clear_custom_derivative_rules();
-            let result = result.unwrap();
-            let matrix = result.as_tensor().unwrap();
-            assert_eq!(matrix.dtype, DType::F64);
-            assert_eq!(matrix.shape.dims, [2, 2]);
-            for value in matrix.to_f64_vec().unwrap() {
-                assert!((value - 2.0).abs() < 1e-8, "custom Hessian entry {value}");
+            for forward_rule in [false, true] {
+                clear_custom_derivative_rules();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&calls);
+                match (primitive_rule, forward_rule) {
+                    (true, true) => register_custom_jvp(Primitive::Square, move |_, _, _| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Err(AdError::EvalFailed("opaque JVP was executed".to_owned()))
+                    }),
+                    (true, false) => register_custom_vjp(Primitive::Square, move |_, _, _| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Err(AdError::EvalFailed("opaque VJP was executed".to_owned()))
+                    }),
+                    (false, true) => register_custom_jaxpr_jvp(&jaxpr, move |_, _| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Err(AdError::EvalFailed("opaque Jaxpr JVP was executed".to_owned()))
+                    }),
+                    (false, false) => register_custom_jaxpr_vjp(&jaxpr, move |_, _, _| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Err(AdError::EvalFailed("opaque Jaxpr VJP was executed".to_owned()))
+                    }),
+                }
+                for dtype in [DType::BF16, DType::F16, DType::F32, DType::F64] {
+                    let args = [cast_ad_value(
+                        &Value::vector_f64(&[1.0, 2.0]).unwrap(),
+                        dtype,
+                    )
+                    .unwrap()];
+                    let tangents = [ones_like(&args[0])];
+                    let errors = [
+                        hessian_jaxpr(&jaxpr, &args).unwrap_err(),
+                        symbolic_hessian_jaxpr(&jaxpr, &args).unwrap_err(),
+                        hvp(&jaxpr, &args, &tangents).unwrap_err(),
+                    ];
+                    for error in errors {
+                        assert!(
+                            error.to_string().contains(
+                                "cannot inline runtime custom derivative rules on the original Jaxpr"
+                            ),
+                            "{error}"
+                        );
+                    }
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                clear_custom_derivative_rules();
             }
         }
     }
@@ -42170,8 +42113,10 @@ mod tests {
         clear_custom_derivative_rules();
         register_custom_jvp(Primitive::Cos, |primals, tangents, _| {
             let sum = flatten_value_to_f64(&tangents[0])?.iter().sum::<f64>();
-            let len = flatten_value_to_f64(&primals[0])?.len();
-            value_from_flat_like(&primals[0], &vec![sum; len])
+            value_mul(
+                &ones_like(&primals[0]),
+                &scalar_constant_matching_dtype(sum, &primals[0]),
+            )
         });
         let values = [0.2_f64, 0.5];
         let args = [Value::vector_f64(&values).unwrap()];

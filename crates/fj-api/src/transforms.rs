@@ -527,9 +527,9 @@ pub fn jacrev(jaxpr: Jaxpr) -> JacobianWrapped {
 
 /// Wrap a scalar-output [`Jaxpr`] for dense Hessians and Hessian-vector products.
 ///
-/// [`HessianWrapped::call`] prefers exact differentiation. Use
-/// [`HessianWrapped::call_symbolic`] to require exact symbolic differentiation
-/// without a numerical fallback.
+/// [`HessianWrapped::call`] and [`HessianWrapped::call_symbolic`] both require
+/// exact derivative rules. Unsupported higher derivatives and opaque runtime
+/// callbacks return an error; neither method substitutes finite differences.
 #[must_use]
 pub fn hessian(jaxpr: Jaxpr) -> HessianWrapped {
     HessianWrapped { jaxpr }
@@ -2585,10 +2585,9 @@ impl JacobianWrapped {
 impl HessianWrapped {
     /// Compute a dense F64 Hessian with input coordinates flattened in argument order.
     ///
-    /// Exact differentiation is attempted regardless of input or graph size.
-    /// Programs without a supported exact lowering may use central differences
-    /// of their gradients. [`Self::call_symbolic`] requires an exact result and
-    /// returns an error when symbolic differentiation is unsupported.
+    /// Uses exact differentiation regardless of input or graph size. Unsupported
+    /// derivative rules return an error; this never substitutes finite differences.
+    /// [`Self::call_symbolic`] explicitly uses forward-over-reverse symbolic AD.
     pub fn call(&self, args: Vec<Value>) -> Result<Value, ApiError> {
         fj_ad::hessian_jaxpr(&self.jaxpr, &args).map_err(ApiError::from)
     }
