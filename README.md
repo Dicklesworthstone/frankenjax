@@ -185,6 +185,46 @@ to 128 specializations and exposes `clear_cache()`. When only `static_argnums`
 or `static_argnames` is supplied, the other is inferred from the callable's
 signature, so a selected parameter can be passed positionally or by keyword.
 
+Register custom model and optimizer containers with `fj.tree_util`. Dynamic
+fields become array leaves, while immutable, hashable metadata stays part of
+the tree structure and JIT specialization:
+
+```python
+from dataclasses import dataclass, field
+
+@fj.tree_util.register_dataclass
+@dataclass
+class Model:
+    weight: object
+    bias: object
+    activation: str = field(default="linear", metadata={"static": True})
+
+def loss(model, x):
+    prediction = x * model.weight + model.bias
+    if model.activation == "relu":
+        prediction = fj.nn.relu(prediction)
+    return (prediction * prediction).mean()
+
+model = Model(fj.asarray(2.0), fj.asarray(1.0))
+value, gradient = fj.jit(fj.value_and_grad(loss))(
+    model, fj.asarray([1.0, 2.0])
+)
+assert value.item() == 17.0
+assert isinstance(gradient, Model)
+assert gradient.weight.item() == 13.0
+assert gradient.bias.item() == 8.0
+assert gradient.activation == "linear"
+```
+
+For other classes, use `register_pytree_node(type, flatten, unflatten)` or the
+`register_pytree_node_class` decorator with `tree_flatten` and `tree_unflatten`
+methods. The flatten callback returns `(children, metadata)`; reconstruction
+receives `(metadata, children)`. Registered nodes work in argument and output
+trees, gradients, mapped axes, and control-flow carries. `tree_flatten`,
+`tree_unflatten`, `tree_leaves`, `tree_structure`, and `tree_map` use the same
+registry. Arrays belong in dynamic children; changing static metadata selects
+a separate JIT specialization even when leaf shapes and dtypes are unchanged.
+
 `fj.lax.scan(f, init, xs=None, length=None, reverse=False)` runs a sequence body
 returning `(next_carry, output)` and returns `(final_carry, stacked_outputs)`.
 The carry, sequence inputs, and outputs can be nested dictionaries, lists,

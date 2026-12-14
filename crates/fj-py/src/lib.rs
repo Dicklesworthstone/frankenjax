@@ -3,9 +3,10 @@
 use pyo3::class::basic::CompareOp;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
+use pyo3::sync::GILOnceCell;
 use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyFrozenSet, PyInt, PyList, PySet,
-    PySlice, PySliceMethods, PyTuple,
+    PySlice, PySliceMethods, PyTuple, PyType,
 };
 use std::sync::Arc;
 
@@ -34,6 +35,27 @@ enum PythonTree {
     List(Vec<Self>),
     Tuple(Vec<Self>),
     Dict(Vec<(Py<PyAny>, Self)>),
+    Custom {
+        node_type: Py<PyType>,
+        metadata: Py<PyAny>,
+        unflatten: Py<PyAny>,
+        children: Vec<Self>,
+    },
+}
+
+// Python's GIL protects dictionary access. Callbacks are obtained before being
+// invoked, so registration from a callback never holds a Rust lock or borrow.
+static PYTREE_REGISTRY: GILOnceCell<Py<PyDict>> = GILOnceCell::new();
+
+fn pytree_registry(py: Python<'_>) -> &Bound<'_, PyDict> {
+    PYTREE_REGISTRY
+        .get_or_init(py, || PyDict::new(py).unbind())
+        .bind(py)
+}
+
+#[pyclass(name = "PyTreeDef")]
+struct PyTreeDef {
+    inner: PythonTree,
 }
 
 struct PythonCallTrees {
@@ -703,6 +725,17 @@ impl PyJaxpr {
 
     fn __str__(&self) -> String {
         self.inner.canonical_fingerprint()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(trees) = &self.trees {
+            visit_python_call_trees(trees, &visit)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.trees = None;
     }
 }
 
@@ -6327,12 +6360,158 @@ fn execute_jaxpr_with_scopes(jaxpr: Jaxpr, args: Vec<Value>) -> PyResult<Vec<Val
     Ok(outputs)
 }
 
+#[pyfunction(name = "register_pytree_node")]
+fn py_register_pytree_node(
+    py: Python<'_>,
+    nodetype: &Bound<'_, PyType>,
+    flatten_func: &Bound<'_, PyAny>,
+    unflatten_func: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    if !flatten_func.is_callable() || !unflatten_func.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "pytree flatten and unflatten functions must be callable",
+        ));
+    }
+    let registry = pytree_registry(py);
+    if nodetype.is(&py.get_type::<PyList>())
+        || nodetype.is(&py.get_type::<PyTuple>())
+        || nodetype.is(&py.get_type::<PyDict>())
+        || nodetype.is(&py.None().bind(py).get_type())
+        || registry.contains(nodetype.as_ptr() as usize)?
+    {
+        return Err(value_error("duplicate custom PyTree type registration"));
+    }
+    // Metaclasses may override equality and hashing. Registry identity must
+    // still distinguish two different Python types, and retain the type so
+    // its address cannot be reused while this registration exists.
+    registry.set_item(
+        nodetype.as_ptr() as usize,
+        (nodetype, flatten_func, unflatten_func),
+    )
+}
+
+struct CustomPythonNode<'py> {
+    metadata: Bound<'py, PyAny>,
+    unflatten: Bound<'py, PyAny>,
+    children: Vec<Bound<'py, PyAny>>,
+}
+
+fn custom_python_node<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<CustomPythonNode<'py>>> {
+    let Some(callbacks) = pytree_registry(obj.py()).get_item(obj.get_type().as_ptr() as usize)?
+    else {
+        return Ok(None);
+    };
+    let callbacks = callbacks.downcast::<PyTuple>()?;
+    let result = callbacks.get_item(1)?.call1((obj,))?;
+    let result = result.downcast::<PyTuple>().map_err(|_| {
+        pyo3::exceptions::PyTypeError::new_err(
+            "custom pytree flatten must return a pair (children, metadata)",
+        )
+    })?;
+    if result.len() != 2 {
+        return Err(value_error(
+            "custom pytree flatten must return a pair (children, metadata)",
+        ));
+    }
+    let metadata = result.get_item(1)?;
+    metadata.hash().map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyTypeError>(obj.py()) {
+            pyo3::exceptions::PyTypeError::new_err(
+                "custom pytree metadata must be immutable and hashable; arrays belong in children",
+            )
+        } else {
+            error
+        }
+    })?;
+    let children = result
+        .get_item(0)?
+        .try_iter()?
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Some(CustomPythonNode {
+        metadata,
+        unflatten: callbacks.get_item(2)?,
+        children,
+    }))
+}
+
+#[pyfunction(name = "tree_flatten")]
+fn py_tree_flatten(tree: &Bound<'_, PyAny>) -> PyResult<(Vec<Py<PyAny>>, PyTreeDef)> {
+    let mut leaves = Vec::new();
+    let inner = flatten_python_tree(tree, &mut Vec::new(), &mut |leaf| {
+        leaves.push(leaf.clone().unbind());
+        Ok(())
+    })?;
+    // No array conversion occurs here: tree utilities accept arbitrary leaves.
+    Ok((leaves, PyTreeDef { inner }))
+}
+
+#[pyfunction(name = "tree_unflatten")]
+fn py_tree_unflatten(
+    py: Python<'_>,
+    treedef: &PyTreeDef,
+    leaves: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    treedef.unflatten(py, leaves)
+}
+
+#[pymethods]
+impl PyTreeDef {
+    #[getter]
+    fn num_leaves(&self) -> usize {
+        self.inner.num_leaves()
+    }
+
+    fn unflatten(&self, py: Python<'_>, leaves: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let leaves = leaves
+            .try_iter()?
+            .map(|leaf| leaf.map(Bound::unbind))
+            .collect::<PyResult<Vec<_>>>()?;
+        if leaves.len() != self.inner.num_leaves() {
+            return Err(value_error(format!(
+                "tree_unflatten expected {} leaves, got {}",
+                self.inner.num_leaves(),
+                leaves.len()
+            )));
+        }
+        self.inner.rebuild(py, &mut leaves.into_iter())
+    }
+
+    fn flatten_up_to(&self, py: Python<'_>, tree: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyAny>>> {
+        let mut leaves = Vec::new();
+        self.inner.flatten_up_to(py, tree, &mut leaves)?;
+        Ok(leaves)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(other) = other.extract::<PyRef<'_, Self>>() else {
+            return Ok(false);
+        };
+        self.inner.same_structure(&other.inner, py)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        self.inner.definition_key(py)?.bind(py).hash()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PyTreeDef(num_leaves={})", self.inner.num_leaves())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.inner.visit_keys(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.inner = PythonTree::None;
+    }
+}
+
 impl PythonTree {
     fn num_leaves(&self) -> usize {
         match self {
             Self::Leaf => 1,
             Self::None => 0,
-            Self::List(children) | Self::Tuple(children) => {
+            Self::List(children) | Self::Tuple(children) | Self::Custom { children, .. } => {
                 children.iter().map(Self::num_leaves).sum()
             }
             Self::Dict(children) => children.iter().map(|(_, tree)| tree.num_leaves()).sum(),
@@ -6348,7 +6527,7 @@ impl PythonTree {
             Self::List(children) | Self::Tuple(children) => {
                 children.iter().all(|tree| matches!(tree, Self::Leaf))
             }
-            Self::None | Self::Dict(_) => false,
+            Self::None | Self::Dict(_) | Self::Custom { .. } => false,
         }
     }
 
@@ -6374,6 +6553,33 @@ impl PythonTree {
                     if !left_key.bind(py).eq(right_key.bind(py))?
                         || !left.same_structure(right, py)?
                     {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (
+                Self::Custom {
+                    node_type: left_type,
+                    metadata: left_metadata,
+                    children: left,
+                    ..
+                },
+                Self::Custom {
+                    node_type: right_type,
+                    metadata: right_metadata,
+                    children: right,
+                    ..
+                },
+            ) => {
+                if !left_type.bind(py).is(right_type.bind(py))
+                    || !left_metadata.bind(py).eq(right_metadata.bind(py))?
+                    || left.len() != right.len()
+                {
+                    return Ok(false);
+                }
+                for (left, right) in left.iter().zip(right) {
+                    if !left.same_structure(right, py)? {
                         return Ok(false);
                     }
                 }
@@ -6414,7 +6620,140 @@ impl PythonTree {
                 }
                 Ok(result.into_any().unbind())
             }
+            Self::Custom {
+                metadata,
+                unflatten,
+                children,
+                ..
+            } => {
+                let values = children
+                    .iter()
+                    .map(|tree| tree.rebuild(py, leaves))
+                    .collect::<PyResult<Vec<_>>>()?;
+                Ok(unflatten
+                    .bind(py)
+                    .call1((metadata.bind(py), PyTuple::new(py, values)?))?
+                    .unbind())
+            }
         }
+    }
+
+    fn definition_key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let key = match self {
+            Self::Leaf => (0,).into_pyobject(py)?.into_any(),
+            Self::None => (1,).into_pyobject(py)?.into_any(),
+            Self::List(children) | Self::Tuple(children) => {
+                let children = children
+                    .iter()
+                    .map(|child| child.definition_key(py))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let tag = if matches!(self, Self::List(_)) { 2 } else { 3 };
+                (tag, PyTuple::new(py, children)?)
+                    .into_pyobject(py)?
+                    .into_any()
+            }
+            Self::Dict(children) => {
+                let keys = PyTuple::new(py, children.iter().map(|(key, _)| key.bind(py)))?;
+                let children = children
+                    .iter()
+                    .map(|(_, child)| child.definition_key(py))
+                    .collect::<PyResult<Vec<_>>>()?;
+                (4, keys, PyTuple::new(py, children)?)
+                    .into_pyobject(py)?
+                    .into_any()
+            }
+            Self::Custom {
+                node_type,
+                metadata,
+                children,
+                ..
+            } => {
+                let children = children
+                    .iter()
+                    .map(|child| child.definition_key(py))
+                    .collect::<PyResult<Vec<_>>>()?;
+                (
+                    5,
+                    node_type.as_ptr() as usize,
+                    metadata.bind(py),
+                    PyTuple::new(py, children)?,
+                )
+                    .into_pyobject(py)?
+                    .into_any()
+            }
+        };
+        Ok(key.unbind())
+    }
+
+    fn flatten_up_to(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        leaves: &mut Vec<Py<PyAny>>,
+    ) -> PyResult<()> {
+        let mismatch =
+            || value_error("tree structure or custom-node metadata does not match the tree prefix");
+        match self {
+            Self::Leaf => leaves.push(obj.clone().unbind()),
+            Self::None => {
+                if !obj.is_none() {
+                    return Err(mismatch());
+                }
+            }
+            Self::List(children) | Self::Tuple(children) => {
+                if pytree_registry(py).contains(obj.get_type().as_ptr() as usize)? {
+                    return Err(mismatch());
+                }
+                let values = if matches!(self, Self::List(_)) {
+                    obj.downcast::<PyList>()
+                        .map_err(|_| mismatch())?
+                        .iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    obj.downcast::<PyTuple>()
+                        .map_err(|_| mismatch())?
+                        .iter()
+                        .collect::<Vec<_>>()
+                };
+                if values.len() != children.len() {
+                    return Err(mismatch());
+                }
+                for (child, value) in children.iter().zip(values) {
+                    child.flatten_up_to(py, &value, leaves)?;
+                }
+            }
+            Self::Dict(children) => {
+                if pytree_registry(py).contains(obj.get_type().as_ptr() as usize)? {
+                    return Err(mismatch());
+                }
+                let values = obj.downcast::<PyDict>().map_err(|_| mismatch())?;
+                if values.len() != children.len() {
+                    return Err(mismatch());
+                }
+                for (key, child) in children {
+                    let value = values.get_item(key.bind(py))?.ok_or_else(mismatch)?;
+                    child.flatten_up_to(py, &value, leaves)?;
+                }
+            }
+            Self::Custom {
+                node_type,
+                metadata,
+                children,
+                ..
+            } => {
+                if !obj.get_type().is(node_type.bind(py)) {
+                    return Err(mismatch());
+                }
+                let node = custom_python_node(obj)?.ok_or_else(mismatch)?;
+                if !metadata.bind(py).eq(&node.metadata)? || children.len() != node.children.len() {
+                    return Err(mismatch());
+                }
+                for (child, value) in children.iter().zip(node.children) {
+                    child.flatten_up_to(py, &value, leaves)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -6431,7 +6770,18 @@ fn flatten_python_tree(
         return Err(value_error("cyclic or excessively nested Python tree"));
     }
     path.push(id);
-    let tree = if let Ok(dict) = obj.downcast::<PyDict>() {
+    let tree = if let Some(node) = custom_python_node(obj)? {
+        PythonTree::Custom {
+            node_type: obj.get_type().unbind(),
+            metadata: node.metadata.unbind(),
+            unflatten: node.unflatten.unbind(),
+            children: node
+                .children
+                .iter()
+                .map(|child| flatten_python_tree(child, path, leaf))
+                .collect::<PyResult<Vec<_>>>()?,
+        }
+    } else if let Ok(dict) = obj.downcast::<PyDict>() {
         let keys = dict.keys();
         keys.sort().map_err(|err| {
             pyo3::exceptions::PyTypeError::new_err(format!(
@@ -6479,7 +6829,7 @@ fn python_argument_value(leaf: &Bound<'_, PyAny>) -> PyResult<PyValue> {
         Ok(PyValue::from_value(py_constant_value(leaf, None)?))
     } else {
         Err(pyo3::exceptions::PyTypeError::new_err(
-            "Python argument tree leaves must be FrankenJAX arrays (PyValue) or Python bool/int/float/complex scalars; supported containers are dict, list, tuple, and None",
+            "Python argument tree leaves must be FrankenJAX arrays (PyValue) or Python bool/int/float/complex scalars; supported containers are dict, list, tuple, None, and registered custom PyTree nodes",
         ))
     }
 }
@@ -6818,11 +7168,26 @@ struct PythonJitSpecialization {
 #[pymethods]
 impl PythonJitSpecialization {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        for tree in self.trees.inputs.iter().chain([&self.trees.output]) {
-            tree.visit_keys(&visit)?;
-        }
-        Ok(())
+        visit_python_call_trees(&self.trees, &visit)
     }
+}
+
+/// Shared Rust ownership represents an external Python reference. Reporting
+/// the same PyObject edge from multiple Arc owners would overcount references
+/// during cycle collection, so only the exclusive owner traverses that edge.
+fn visit_python_call_trees(
+    trees: &Arc<PythonCallTrees>,
+    visit: &PyVisit<'_>,
+) -> Result<(), PyTraverseError> {
+    if Arc::strong_count(trees) == 1 {
+        if Arc::strong_count(&trees.inputs) == 1 {
+            for tree in trees.inputs.iter() {
+                tree.visit_keys(visit)?;
+            }
+        }
+        trees.output.visit_keys(visit)?;
+    }
+    Ok(())
 }
 
 impl PythonTree {
@@ -6835,6 +7200,19 @@ impl PythonTree {
                 }
             }
             Self::List(children) | Self::Tuple(children) => {
+                for child in children {
+                    child.visit_keys(visit)?;
+                }
+            }
+            Self::Custom {
+                node_type,
+                metadata,
+                unflatten,
+                children,
+            } => {
+                visit.call(node_type)?;
+                visit.call(metadata)?;
+                visit.call(unflatten)?;
                 for child in children {
                     child.visit_keys(visit)?;
                 }
@@ -6877,6 +7255,27 @@ impl PythonTree {
                 let keys = PyTuple::new(py, entries.iter().map(|(key, _)| key.bind(py)))?;
                 parts.push((3, keys).into_pyobject(py)?.into_any().unbind());
                 for (_, child) in entries {
+                    child.append_jit_signature(py, leaves, parts)?;
+                }
+            }
+            Self::Custom {
+                node_type,
+                metadata,
+                children,
+                ..
+            } => {
+                parts.push(
+                    (
+                        4,
+                        node_type.as_ptr() as usize,
+                        metadata.bind(py),
+                        children.len(),
+                    )
+                        .into_pyobject(py)?
+                        .into_any()
+                        .unbind(),
+                );
+                for child in children {
                     child.append_jit_signature(py, leaves, parts)?;
                 }
             }
@@ -8503,6 +8902,15 @@ fn append_python_map_axes(
         output.extend(std::iter::repeat_n(axis, tree.num_leaves()));
         return Ok(());
     }
+    if matches!(
+        tree,
+        PythonTree::List(_) | PythonTree::Tuple(_) | PythonTree::Dict(_)
+    ) && pytree_registry(py).contains(axes.get_type().as_ptr() as usize)?
+    {
+        return Err(value_error(format!(
+            "{name} registered custom node does not match the built-in container prefix"
+        )));
+    }
     match tree {
         PythonTree::Tuple(children) => {
             let axes = axes.downcast::<PyTuple>().map_err(|_| {
@@ -8552,6 +8960,28 @@ fn append_python_map_axes(
                     ))
                 })?;
                 append_python_map_axes(py, &axis, child, name, output)?;
+            }
+        }
+        PythonTree::Custom {
+            node_type,
+            metadata,
+            children,
+            ..
+        } => {
+            if !axes.get_type().is(node_type.bind(py)) {
+                return Err(value_error(format!(
+                    "{name} custom node type must match the value structure"
+                )));
+            }
+            let node = custom_python_node(axes)?
+                .ok_or_else(|| value_error(format!("{name} custom node is not registered")))?;
+            if !metadata.bind(py).eq(&node.metadata)? || children.len() != node.children.len() {
+                return Err(value_error(format!(
+                    "{name} custom node metadata and children must match the value structure"
+                )));
+            }
+            for (axis, child) in node.children.iter().zip(children) {
+                append_python_map_axes(py, axis, child, name, output)?;
             }
         }
         PythonTree::Leaf | PythonTree::None => {
@@ -11638,6 +12068,13 @@ fn py_lax_associative_scan<'py>(
 fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
 
+    let tree_mod = PyModule::new(py, "tree_util")?;
+    tree_mod.add_class::<PyTreeDef>()?;
+    tree_mod.add_function(wrap_pyfunction!(py_register_pytree_node, &tree_mod)?)?;
+    tree_mod.add_function(wrap_pyfunction!(py_tree_flatten, &tree_mod)?)?;
+    tree_mod.add_function(wrap_pyfunction!(py_tree_unflatten, &tree_mod)?)?;
+    m.add_submodule(&tree_mod)?;
+
     let lax_mod = PyModule::new(py, "lax")?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_cond, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_switch, &lax_mod)?)?;
@@ -11882,6 +12319,281 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_custom_pytrees_roundtrip_and_jit_metadata_specialization() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(r#"
+from dataclasses import dataclass, field
+
+@fj.tree_util.register_dataclass
+@dataclass
+class Model:
+    weight: object
+    bias: object
+    operation: str = field(default='add', metadata={'static': True})
+
+p = Model(fj.asarray([2., 3.]), fj.asarray(1.))
+leaves, definition = fj.tree_util.tree_flatten({'model': p, 'none': None})
+assert len(leaves) == definition.num_leaves == 2
+restored = fj.tree_util.tree_unflatten(definition, iter(leaves))
+assert isinstance(restored['model'], Model) and restored['none'] is None
+assert restored['model'].weight is p.weight and restored['model'].operation == 'add'
+assert definition == fj.tree_util.tree_structure({'none': None, 'model': p})
+assert hash(definition) == hash(fj.tree_util.tree_structure({'none': None, 'model': p}))
+assert fj.tree_util.tree_leaves(p) == [p.weight, p.bias]
+mapped = fj.tree_util.tree_map(lambda a, b: a + b, p, Model(fj.asarray([4., 5.]), fj.asarray(6.)))
+assert isinstance(mapped, Model) and mapped.weight.tolist() == [6., 8.]
+assert mapped.bias.item() == 7.
+assert fj.tree_util.tree_map(lambda a, b: (a, b), [1, 2], [[3, 4], {'x': 5}]) == [(1, [3, 4]), (2, {'x': 5})]
+
+traces = []
+@fj.jit
+def run(model, x):
+    traces.append(model.operation)
+    out = model.weight * x
+    return Model(out + model.bias if model.operation == 'add' else out - model.bias,
+                 model.bias, model.operation)
+assert run(p, fj.asarray([5., 7.])).weight.tolist() == [11., 22.]
+assert run(Model(fj.asarray([4., 5.]), fj.asarray(2.)), fj.asarray([1., 2.])).weight.tolist() == [6., 12.]
+assert traces == ['add']
+assert run(Model(p.weight, p.bias, 'sub'), fj.asarray([5., 7.])).weight.tolist() == [9., 20.]
+assert traces == ['add', 'sub']
+assert run(p, fj.asarray([1., 1.])).weight.tolist() == [3., 4.]
+assert traces == ['add', 'sub']
+
+class Metadata:
+    def __init__(self, value): self.value = value
+    def __hash__(self): return 0
+    def __eq__(self, other): return isinstance(other, Metadata) and self.value == other.value
+    def __repr__(self): return 'identical-repr'
+
+@fj.tree_util.register_pytree_node_class
+class Box:
+    def __init__(self, value, metadata): self.value, self.metadata = value, metadata
+    def tree_flatten(self): return ((self.value,), self.metadata)
+    @classmethod
+    def tree_unflatten(cls, metadata, children): return cls(children[0], metadata)
+
+metadata_traces = []
+@fj.jit
+def use_metadata(box):
+    metadata_traces.append(box.metadata.value)
+    return box.value * box.metadata.value
+assert use_metadata(Box(fj.asarray(2.), Metadata(3))).item() == 6.
+assert use_metadata(Box(fj.asarray(5.), Metadata(3))).item() == 15.
+assert use_metadata(Box(fj.asarray(2.), Metadata(7))).item() == 14.
+assert metadata_traces == [3, 7]
+
+class Static:
+    def __init__(self, name): self.name = name
+fj.tree_util.register_pytree_node(Static, lambda value: ((), value.name), lambda name, children: Static(name))
+static = fj.jit(lambda value: Static(value.name + '!'))(Static('ready'))
+assert isinstance(static, Static) and static.name == 'ready!'
+assert fj.tree_util.tree_structure(static).num_leaves == 0
+"#),
+                Some(&globals),
+                None,
+            ).unwrap();
+        });
+    }
+
+    #[test]
+    fn python_custom_pytrees_compose_with_grad_vmap_and_scan() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(r#"
+@fj.tree_util.register_pytree_node_class
+class Params:
+    def __init__(self, weight, bias, tag='linear'):
+        self.weight, self.bias, self.tag = weight, bias, tag
+    def tree_flatten(self): return ((self.weight, self.bias), self.tag)
+    @classmethod
+    def tree_unflatten(cls, tag, children): return cls(*children, tag)
+
+p = Params(fj.asarray([2., 3.]), fj.asarray(1.))
+x = fj.asarray([4., 5.])
+loss = lambda model, values: (model.weight * values + model.bias).square().sum()
+value, gradient = fj.jit(fj.value_and_grad(loss))(p, x)
+assert value.item() == 337.
+assert isinstance(gradient, Params) and gradient.tag == 'linear'
+assert gradient.weight.tolist() == [72., 160.] and gradient.bias.item() == 50.
+_, push = fj.jvp(lambda model: model.weight * model.bias, (p,), (Params(fj.asarray([1., 1.]), fj.asarray(2.)),))
+assert push.tolist() == [5., 7.]
+_, pull = fj.vjp(lambda model: model.weight * model.bias, p)
+adjoint, = pull(fj.asarray([2., 4.]))
+assert isinstance(adjoint, Params) and adjoint.weight.tolist() == [2., 4.] and adjoint.bias.item() == 16.
+
+batch = Params(fj.asarray([[1., 2.], [3., 4.]]), fj.asarray(10.))
+axes = Params(0, None)
+mapped = fj.jit(fj.vmap(lambda model: Params(model.weight + model.bias, model.bias),
+                       in_axes=(axes,), out_axes=Params(0, None)))(batch)
+assert isinstance(mapped, Params) and mapped.weight.tolist() == [[11., 12.], [13., 14.]]
+assert mapped.bias.shape == () and mapped.bias.item() == 10.
+batched_grad = fj.jit(fj.vmap(fj.grad(lambda model: model.weight.square().sum() + model.bias.square()),
+                            in_axes=(axes,), out_axes=Params(0, 0)))(batch)
+assert batched_grad.weight.tolist() == [[2., 4.], [6., 8.]]
+assert batched_grad.bias.tolist() == [20., 20.]
+
+def accumulate(model, xs):
+    def step(carry, x):
+        next_carry = Params(carry.weight + x, carry.bias + carry.weight.sum())
+        return next_carry, next_carry.bias
+    return fj.lax.scan(step, model, xs)
+state, ys = fj.jit(accumulate)(p, fj.asarray([[1., 1.], [2., 2.]]))
+assert isinstance(state, Params) and state.weight.tolist() == [5., 6.]
+assert state.bias.item() == 13. and ys.tolist() == [6., 13.]
+gradient = fj.jit(fj.grad(lambda model: accumulate(model, fj.asarray([[1., 1.], [2., 2.]]))[0].bias))(p)
+assert isinstance(gradient, Params) and gradient.weight.tolist() == [2., 2.] and gradient.bias.item() == 1.
+"#),
+                Some(&globals),
+                None,
+            ).unwrap();
+        });
+    }
+
+    #[test]
+    fn python_custom_pytrees_validate_structure_metadata_and_callback_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(r#"
+@fj.tree_util.register_pytree_node_class
+class Box:
+    def __init__(self, value, tag='a'): self.value, self.tag = value, tag
+    def tree_flatten(self): return ((self.value,), self.tag)
+    @classmethod
+    def tree_unflatten(cls, tag, children): return cls(children[0], tag)
+
+def rejects(function, message):
+    try: function()
+    except (TypeError, ValueError) as error:
+        assert message in str(error), str(error)
+    else: raise AssertionError('invalid custom pytree accepted')
+
+rejects(lambda: fj.tree_util.register_pytree_node_class(Box), 'duplicate')
+rejects(lambda: fj.tree_util.register_pytree_node(list, lambda x: (x, None), lambda a, x: list(x)), 'duplicate')
+rejects(lambda: fj.tree_util.tree_flatten(Box(1, [])), 'hashable')
+definition = fj.tree_util.tree_structure(Box(1))
+rejects(lambda: definition.unflatten([]), 'expected 1 leaves')
+rejects(lambda: definition.unflatten([1, 2]), 'expected 1 leaves')
+rejects(lambda: definition.flatten_up_to(Box(1, 'b')), 'metadata')
+rejects(lambda: fj.tree_util.tree_map(lambda a, b: a+b, Box(1), Box(2, 'b')), 'metadata')
+rejects(lambda: fj.jvp(lambda x: x.value, (Box(fj.asarray(1.)),), (Box(fj.asarray(1.), 'b'),)), 'same tree structure')
+rejects(lambda: fj.vmap(lambda x: x.value, in_axes=(Box(0, 'b'),))(Box(fj.asarray([1., 2.]))), 'metadata')
+for base in (list, tuple, dict):
+    class CustomContainer(base): pass
+    fj.tree_util.register_pytree_node(CustomContainer, lambda x: ((), 'custom'), lambda a, c: CustomContainer())
+    plain = {'x': 1} if base is dict else base([1])
+    custom = CustomContainer(plain)
+    rejects(lambda: fj.tree_util.tree_structure(plain).flatten_up_to(custom), 'tree prefix')
+    rejects(lambda: fj.tree_util.tree_map(lambda a, b: a, plain, custom), 'tree prefix')
+    batched = fj.tree_util.tree_map(lambda _: fj.asarray([1., 2.]), plain)
+    rejects(lambda: fj.vmap(lambda x: x, in_axes=(custom,))(batched), 'custom node')
+cyclic = Box(None)
+cyclic.value = cyclic
+rejects(lambda: fj.tree_util.tree_flatten(cyclic), 'cyclic')
+
+class Bad: pass
+fj.tree_util.register_pytree_node(Bad, lambda x: ([], None, 3), lambda a, c: Bad())
+rejects(lambda: fj.tree_util.tree_flatten(Bad()), 'pair')
+class Failing: pass
+def fail(value): raise LookupError('original callback error')
+fj.tree_util.register_pytree_node(Failing, fail, lambda a, c: Failing())
+try: fj.jit(lambda x: x)(Failing())
+except LookupError as error: assert str(error) == 'original callback error'
+else: raise AssertionError('custom flatten exception was swallowed')
+assert fj.jit(lambda x: x * 3)(fj.asarray(2.)).item() == 6.
+"#),
+                Some(&globals),
+                None,
+            ).unwrap();
+        });
+    }
+
+    #[test]
+    fn python_custom_pytrees_preserve_type_identity_and_cross_thread_lifetimes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import gc
+import threading
+import weakref
+
+class EqualTypes(type):
+    def __hash__(cls): return 1
+    def __eq__(cls, other): return isinstance(other, EqualTypes)
+
+class First(metaclass=EqualTypes):
+    def __init__(self, value): self.value = value
+class Second(metaclass=EqualTypes):
+    def __init__(self, value): self.value = value
+fj.tree_util.register_pytree_node(First, lambda x: ((x.value,), None), lambda a, c: First(c[0]))
+fj.tree_util.register_pytree_node(Second, lambda x: ((x.value,), None), lambda a, c: Second(c[0]))
+assert fj.tree_util.tree_structure(First(1)) != fj.tree_util.tree_structure(Second(1))
+traces = []
+@fj.jit
+def apply(value):
+    traces.append(type(value))
+    return value.value + (1 if type(value) is First else 10)
+assert apply(First(fj.asarray(2.))).item() == 3.
+assert apply(Second(fj.asarray(2.))).item() == 12.
+assert len(traces) == 2
+
+@fj.tree_util.register_pytree_node_class
+class Node:
+    def __init__(self, value, metadata=None): self.value, self.metadata = value, metadata
+    def tree_flatten(self): return ((self.value,), self.metadata)
+    @classmethod
+    def tree_unflatten(cls, metadata, children): return cls(children[0], metadata)
+
+definition = fj.tree_util.tree_structure(Node(1, 'shared'))
+results = []
+def worker():
+    value = definition.unflatten([fj.asarray(3.)])
+    results.append(fj.jit(lambda node: Node(node.value * 2, node.metadata))(value))
+thread = threading.Thread(target=worker)
+thread.start()
+thread.join()
+assert len(results) == 1 and results[0].value.item() == 6. and results[0].metadata == 'shared'
+
+class Metadata: pass
+def make_cycle():
+    metadata = Metadata()
+    metadata.definition = fj.tree_util.tree_structure(Node(1, metadata))
+    return weakref.ref(metadata)
+reference = make_cycle()
+gc.collect()
+assert reference() is None
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
 
     #[test]
     fn value_scalar_roundtrip() {

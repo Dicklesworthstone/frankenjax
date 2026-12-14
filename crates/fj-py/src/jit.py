@@ -403,3 +403,73 @@ def _with_jit_cache_reset(reset):
 clear_caches = _with_jit_cache_reset(clear_caches)
 clear_backends = _with_jit_cache_reset(clear_backends)
 clean_up = _with_jit_cache_reset(clean_up)
+
+
+def _register_pytree_node_class(cls):
+    """Register tree_flatten and tree_unflatten methods; return cls as a decorator."""
+    tree_util.register_pytree_node(
+        cls, lambda value: value.tree_flatten(), cls.tree_unflatten
+    )
+    return cls
+
+
+def _register_dataclass(nodetype, data_fields=None, meta_fields=None):
+    """Register data fields as leaves and immutable metadata as static structure.
+
+    For dataclasses, omitted field lists are inferred from init fields. Fields
+    declared with metadata={"static": True} are static; other fields are data.
+    Explicit field lists may also register other classes with keyword constructors.
+    """
+    from dataclasses import fields, is_dataclass
+
+    if (data_fields is None) != (meta_fields is None):
+        raise TypeError("data_fields and meta_fields must both be specified or omitted")
+    if data_fields is None:
+        if not is_dataclass(nodetype):
+            raise TypeError("automatic field inference requires a dataclass")
+        members = tuple(field for field in fields(nodetype) if field.init)
+        data_fields = tuple(field.name for field in members if not field.metadata.get("static", False))
+        meta_fields = tuple(field.name for field in members if field.metadata.get("static", False))
+    else:
+        data_fields, meta_fields = tuple(data_fields), tuple(meta_fields)
+    names = data_fields + meta_fields
+    if any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+        raise ValueError("dataclass field names must be distinct strings")
+    if is_dataclass(nodetype):
+        expected = {field.name for field in fields(nodetype) if field.init}
+        if set(names) != expected:
+            raise ValueError("data_fields and meta_fields must cover all dataclass init fields")
+
+    def flatten(value):
+        return (
+            tuple(getattr(value, name) for name in data_fields),
+            tuple(getattr(value, name) for name in meta_fields),
+        )
+
+    def unflatten(metadata, children):
+        return nodetype(**dict(zip(data_fields + meta_fields, tuple(children) + tuple(metadata))))
+
+    tree_util.register_pytree_node(nodetype, flatten, unflatten)
+    return nodetype
+
+
+def _tree_leaves(tree):
+    return tree_util.tree_flatten(tree)[0]
+
+
+def _tree_structure(tree):
+    return tree_util.tree_flatten(tree)[1]
+
+
+def _tree_map(function, tree, *rest):
+    """Map matching leaves; the first tree may be a prefix of subsequent trees."""
+    leaves, definition = tree_util.tree_flatten(tree)
+    others = [definition.flatten_up_to(value) for value in rest]
+    return definition.unflatten(function(*values) for values in zip(leaves, *others))
+
+
+tree_util.register_pytree_node_class = _register_pytree_node_class
+tree_util.register_dataclass = _register_dataclass
+tree_util.tree_leaves = _tree_leaves
+tree_util.tree_structure = _tree_structure
+tree_util.tree_map = _tree_map
