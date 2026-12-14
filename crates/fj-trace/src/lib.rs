@@ -14077,7 +14077,7 @@ mod tests {
 
     #[test]
     fn solve_trace_and_eval_agree_on_rhs_rank_and_complex_precision() {
-        use super::{infer_solve, make_jaxpr_fallible};
+        use super::{infer_matrix_operation, make_jaxpr_fallible};
 
         let column = Shape { dims: vec![2, 1] };
         let square = Shape { dims: vec![2, 2] };
