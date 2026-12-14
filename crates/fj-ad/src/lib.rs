@@ -16676,7 +16676,8 @@ fn emit_svd_pullback(
         .zip(seeds)
         .filter_map(|(&var, seed)| seed.map(|_| var))
         .collect();
-    linearization.equations = dce_equations(linearization.equations, &linearization.outvars);
+    linearization.equations =
+        dce_equations(linearization.equations.into_vec(), &linearization.outvars).into();
     let pullback = build_vjp_jaxpr_with_avals(&linearization, &[3], &avals)?;
     let zero_tangent = builder.emit_zeros_like(equation.inputs[0].clone());
     let bindings: Vec<_> = equation
