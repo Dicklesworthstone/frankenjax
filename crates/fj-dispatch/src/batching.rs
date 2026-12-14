@@ -3412,6 +3412,7 @@ fn batch_cholesky(
 
     if threads <= 1 {
         for b in 0..batch_size {
+            batch_execution_checkpoint()?;
             cholesky_decompose_into(
                 &all[b * matrix_len..(b + 1) * matrix_len],
                 &mut l_all[b * matrix_len..(b + 1) * matrix_len],
@@ -3564,6 +3565,7 @@ fn batch_eigh_multi(
         let mut matrix = Vec::new();
         let mut fallback_scratch = None;
         for batch in 0..batch_size {
+            batch_execution_checkpoint()?;
             let base = batch * matrix_len;
             let elements = &tensor.elements[base..base + 9];
             let a = [
@@ -3606,7 +3608,10 @@ fn batch_eigh_multi(
             .saturating_mul(m)
             .saturating_mul(m)
             .saturating_mul(m);
-        let threads = if batch_size >= 2 && total_work >= EIGH_BATCH_PARALLEL_MIN_WORK {
+        let threads = if !fj_core::execution_context_active()
+            && batch_size >= 2
+            && total_work >= EIGH_BATCH_PARALLEL_MIN_WORK
+        {
             std::thread::available_parallelism()
                 .map(|t| t.get())
                 .unwrap_or(1)
@@ -3618,6 +3623,7 @@ fn batch_eigh_multi(
         if threads <= 1 {
             let mut scratch = EighScratch::with_order(m);
             for b in 0..batch_size {
+                batch_execution_checkpoint()?;
                 let mut matrix = all[b * matrix_len..(b + 1) * matrix_len].to_vec();
                 eigh_decompose_matrix_into(&mut matrix, m, &mut scratch);
                 w_out[b * m..(b + 1) * m].copy_from_slice(&scratch.w_sorted);
@@ -4135,6 +4141,7 @@ fn batch_triangular_solve(
 
     if threads <= 1 {
         for batch in 0..batch_size {
+            batch_execution_checkpoint()?;
             let a = &a_all[batch * a_matrix_len..(batch + 1) * a_matrix_len];
             let b = &b_all[batch * b_matrix_len..(batch + 1) * b_matrix_len];
             let x = &mut out[batch * x_matrix_len..(batch + 1) * x_matrix_len];
@@ -9954,6 +9961,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovery.value, Value::vector_f64(&[3.0, 4.0]).unwrap());
+    }
+
+    #[test]
+    fn execution_budget_reaches_optimized_matrix_batch_lanes() {
+        use fj_core::{ExecutionContext, with_execution_context};
+
+        for (primitive, order) in [
+            (Primitive::Cholesky, 3_usize),
+            (Primitive::TriangularSolve, 3),
+            (Primitive::Eigh, 3),
+            (Primitive::Eigh, 32),
+        ] {
+            // Eight 32x32 matrices reach the Eigh worker threshold; 3x3
+            // matrices exercise its separate analytical implementation.
+            let batch_size = 8_usize;
+            let mut values = vec![0.0; batch_size * order * order];
+            for lane in 0..batch_size {
+                for diagonal in 0..order {
+                    values[lane * order * order + diagonal * order + diagonal] =
+                        (diagonal + 2) as f64;
+                }
+            }
+            let matrix = Value::Tensor(
+                TensorValue::new_f64_values(
+                    Shape {
+                        dims: vec![batch_size as u32, order as u32, order as u32],
+                    },
+                    values,
+                )
+                .unwrap(),
+            );
+            let input_count = if primitive == Primitive::TriangularSolve {
+                2_u32
+            } else {
+                1
+            };
+            let output_count = if primitive == Primitive::Eigh { 2 } else { 1 };
+            let invars = (0..input_count).map(VarId).collect::<Vec<_>>();
+            let outvars = (input_count..input_count + output_count)
+                .map(VarId)
+                .collect::<Vec<_>>();
+            let program = Jaxpr::new(
+                invars.clone(),
+                vec![],
+                outvars.clone(),
+                vec![Equation {
+                    primitive,
+                    inputs: invars.iter().copied().map(Atom::Var).collect(),
+                    outputs: outvars.iter().copied().collect(),
+                    params: BTreeMap::new(),
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                }],
+            );
+            let args = vec![BatchTracer::batched(matrix, 0); input_count as usize];
+            let expected = batch_eval_jaxpr(&program, &args).unwrap();
+
+            // The outer interpreter needs fewer than eight checkpoints.
+            // Exhaustion here proves the matrix lanes consume the same budget.
+            let budget = ExecutionContext::default().with_checkpoint_budget(8);
+            let error =
+                with_execution_context(&budget, || batch_eval_jaxpr(&program, &args)).unwrap_err();
+            assert_eq!(
+                error,
+                BatchError::ExecutionInterrupted(fj_core::ExecutionError::CheckpointBudgetExceeded {
+                    limit: 8,
+                }),
+                "{primitive:?}, order={order}"
+            );
+            assert!(!fj_core::execution_context_active());
+
+            let healthy = ExecutionContext::default().with_checkpoint_budget(512);
+            let actual =
+                with_execution_context(&healthy, || batch_eval_jaxpr(&program, &args)).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.value, expected.value, "{primitive:?}, order={order}");
+                assert_eq!(actual.batch_dim, expected.batch_dim);
+            }
+        }
     }
 
     #[test]
