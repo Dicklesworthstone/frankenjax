@@ -490,6 +490,30 @@ containers. Numerical leaves must be floating-point or complex, and every
 cotangent or tangent must match its primal's shape, dtype, and tree structure.
 The `PyJaxpr` and program-name forms continue to use flat lists of values.
 
+`fj.eval_shape(fun, args)` traces a callable from shape and dtype metadata
+without allocating its input arrays or running numerical kernels. Pass the
+positional arguments in a tuple or list; each argument can be a PyTree of
+`ShapeDtypeStruct` descriptors, arrays, or objects exposing `shape` and
+`dtype`. The result preserves the callable's output tree, including registered
+custom nodes and `None`:
+
+```python
+shapes = fj.eval_shape(
+    lambda x: {"features": x.square(), "total": x.sum(), "aux": None},
+    (fj.ShapeDtypeStruct((1_000_000, 64), "F32"),),
+)
+assert shapes["features"].shape == (1_000_000, 64)
+assert shapes["total"].shape == ()
+assert shapes["aux"] is None
+```
+
+Shape queries compose with traced transforms and control flow, including empty
+scans and captured constants. They validate every branch and loop body's
+shape contract even when no runtime iteration would execute. Python code runs
+during tracing, so data-dependent Python control flow still requires a traced
+control-flow operation. Captured `make_jaxpr` results retain their input and
+output trees; raw program specifications retain their flat output list.
+
 `fj.linear_transpose(fun, primals)` transposes a linear callable using only
 the shapes and dtypes of its positional argument trees. Pass example arrays
 or `ShapeDtypeStruct` metadata in a tuple or list; constructing the transpose

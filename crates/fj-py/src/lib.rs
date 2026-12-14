@@ -8255,29 +8255,37 @@ impl PythonCallArgs {
     }
 
     fn validate_for(&self, jaxpr: &PyJaxpr, py: Python<'_>) -> PyResult<()> {
-        if let Some(trees) = &jaxpr.trees {
-            if trees.inputs.len() != self.trees.len() {
+        validate_python_argument_trees(py, jaxpr, &self.trees, self.leaves.len())
+    }
+}
+
+fn validate_python_argument_trees(
+    py: Python<'_>,
+    jaxpr: &PyJaxpr,
+    inputs: &[PythonTree],
+    leaf_count: usize,
+) -> PyResult<()> {
+    if let Some(trees) = &jaxpr.trees {
+        if trees.inputs.len() != inputs.len() {
+            return Err(value_error(
+                "argument tree structure does not match the captured PyJaxpr",
+            ));
+        }
+        for (expected, actual) in trees.inputs.iter().zip(inputs) {
+            if !expected.same_structure(actual, py)? {
                 return Err(value_error(
                     "argument tree structure does not match the captured PyJaxpr",
                 ));
             }
-            for (expected, actual) in trees.inputs.iter().zip(self.trees.iter()) {
-                if !expected.same_structure(actual, py)? {
-                    return Err(value_error(
-                        "argument tree structure does not match the captured PyJaxpr",
-                    ));
-                }
-            }
         }
-        if self.leaves.len() != jaxpr.inner.invars.len() {
-            return Err(value_error(format!(
-                "PyJaxpr expects {} input leaves, got {}",
-                jaxpr.inner.invars.len(),
-                self.leaves.len()
-            )));
-        }
-        Ok(())
     }
+    if leaf_count != jaxpr.inner.invars.len() {
+        return Err(value_error(format!(
+            "PyJaxpr expects {} input leaves, got {leaf_count}",
+            jaxpr.inner.invars.len()
+        )));
+    }
+    Ok(())
 }
 
 fn python_value_leaves(py: Python<'_>, values: Vec<PyValue>) -> PyResult<Vec<Py<PyAny>>> {
@@ -9166,10 +9174,11 @@ fn linear_transpose(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyVjpPullba
     Ok(PyVjpPullback { tape })
 }
 
-/// Read metadata without converting, allocating, or retaining primal data.
-fn python_linear_transpose_aval(
+/// Read metadata without converting, allocating, or retaining array data.
+fn python_abstract_aval(
     py: Python<'_>,
     leaf: &Bound<'_, PyAny>,
+    operation: &str,
 ) -> PyResult<fj_trace::ShapedArray> {
     if let Ok(tracer) = leaf.extract::<PyRef<'_, PyTracer>>() {
         return Ok(tracer.inner.aval().clone());
@@ -9180,9 +9189,9 @@ fn python_linear_transpose_aval(
     }
     if let Ok(metadata) = leaf.extract::<PyRef<'_, PyShapeDtypeStruct>>() {
         if metadata.is_ref {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "linear_transpose does not support reference inputs",
-            ));
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{operation} does not support reference inputs"
+            )));
         }
         return Ok(fj_trace::ShapedArray {
             dtype: dtype_from_name(&metadata.dtype)?,
@@ -9202,9 +9211,9 @@ fn python_linear_transpose_aval(
     }
     let metadata_error = |error: PyErr| {
         if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) {
-            pyo3::exceptions::PyTypeError::new_err(
-                "linear_transpose primal leaves must be arrays, scalars, or objects with shape and dtype attributes",
-            )
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "{operation} primal leaves must be arrays, scalars, or objects with shape and dtype attributes"
+            ))
         } else {
             error
         }
@@ -9215,9 +9224,9 @@ fn python_linear_transpose_aval(
         .extract::<Vec<u32>>()?;
     let dtype = leaf.getattr("dtype").map_err(metadata_error)?;
     if dtype.is_none() {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            "linear_transpose primal metadata must specify a dtype",
-        ));
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{operation} primal metadata must specify a dtype"
+        )));
     }
     Ok(fj_trace::ShapedArray {
         dtype: dtype_from_py_arg(py, Some(dtype.unbind()))?,
@@ -9394,7 +9403,7 @@ fn py_linear_transpose(
     }
     let mut input_avals = Vec::new();
     let inputs = flatten_python_tree(args, &mut Vec::new(), &mut |leaf| {
-        let aval = python_linear_transpose_aval(py, leaf)?;
+        let aval = python_abstract_aval(py, leaf, "linear_transpose")?;
         validate_callable_derivative_dtype(aval.dtype, "linear_transpose", "input")?;
         input_avals.push(aval);
         Ok(())
@@ -9512,9 +9521,11 @@ fn fwd_and_bwd(jaxpr: &PyJaxpr) -> (PyForwardPass, PyBackwardPass) {
     )
 }
 
-fn eval_shape(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<Vec<PyShapeDtypeStruct>> {
-    let rust_args = py_values_to_rust(args);
-    let abstract_eval = fj_api::eval_shape(&jaxpr.inner, &rust_args).map_err(runtime_error)?;
+fn eval_shape(
+    jaxpr: &Jaxpr,
+    input_avals: &[fj_trace::ShapedArray],
+) -> PyResult<Vec<PyShapeDtypeStruct>> {
+    let abstract_eval = fj_api::eval_shape_avals(jaxpr, input_avals).map_err(runtime_error)?;
     Ok(abstract_eval
         .into_iter()
         .map(|aval| PyShapeDtypeStruct {
@@ -9530,14 +9541,76 @@ fn eval_shape(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<Vec<PyShapeDtypeS
         .collect())
 }
 
+fn render_python_shape_outputs(
+    py: Python<'_>,
+    output_tree: Option<&PythonTree>,
+    metadata: Vec<PyShapeDtypeStruct>,
+) -> PyResult<Py<PyAny>> {
+    let Some(output_tree) = output_tree else {
+        return Ok(metadata.into_pyobject(py)?.into_any().unbind());
+    };
+    if output_tree.num_leaves() != metadata.len() {
+        return Err(value_error(
+            "output leaf count does not match the captured Python tree",
+        ));
+    }
+    let leaves = metadata
+        .into_iter()
+        .map(|value| Py::new(py, value).map(Py::into_any))
+        .collect::<PyResult<Vec<_>>>()?;
+    output_tree.rebuild(py, &mut leaves.into_iter())
+}
+
+/// Infer output shapes and dtypes without executing the numerical program.
+///
+/// `args` is a tuple/list of positional argument trees. Leaves may be arrays,
+/// scalars, ShapeDtypeStruct objects, or objects exposing shape and dtype.
+/// Callable and captured PyJaxpr results preserve their exact output tree;
+/// graph targets without tree metadata return a flat list of ShapeDtypeStructs.
+/// Enclosing tracers are used only for their abstract shapes and dtypes, and
+/// no_execution(True) permits this operation.
 #[pyfunction(name = "eval_shape")]
 fn py_eval_shape(
     py: Python<'_>,
     target: &Bound<'_, PyAny>,
-    args: Vec<PyValue>,
-) -> PyResult<Vec<PyShapeDtypeStruct>> {
-    let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    eval_shape(&PyJaxpr::from_jaxpr(jaxpr), args)
+    args: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let mut input_avals = Vec::new();
+    let inputs = flatten_python_tree(args, &mut Vec::new(), &mut |leaf| {
+        input_avals.push(python_abstract_aval(py, leaf, "eval_shape")?);
+        Ok(())
+    })?;
+    let (PythonTree::List(trees) | PythonTree::Tuple(trees)) = inputs else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "eval_shape args must be a tuple or list of positional arguments",
+        ));
+    };
+    if target.is_callable() {
+        if active_scope_bool("no_tracing", false) {
+            return Err(runtime_error(
+                "tracing is disabled by active no_tracing(True) scope",
+            ));
+        }
+        let (jaxpr, output_tree, captures) =
+            trace_python_callable(py, target, &trees, input_avals.clone())?;
+        input_avals.extend(captures.iter().map(|capture| capture.aval().clone()));
+        return render_python_shape_outputs(
+            py,
+            Some(&output_tree),
+            eval_shape(&jaxpr, &input_avals)?,
+        );
+    }
+    let jaxpr = if let Ok(jaxpr) = target.extract::<PyRef<'_, PyJaxpr>>() {
+        jaxpr.clone()
+    } else {
+        PyJaxpr::from_jaxpr(resolve_target_to_jaxpr(py, target, None)?)
+    };
+    validate_python_argument_trees(py, &jaxpr, &trees, input_avals.len())?;
+    render_python_shape_outputs(
+        py,
+        jaxpr.trees.as_ref().map(|trees| &trees.output),
+        eval_shape(&jaxpr.inner, &input_avals)?,
+    )
 }
 
 #[pyfunction(name = "typeof")]
@@ -17492,15 +17565,314 @@ assert all(watch() is None for watch in watches), 'callback/key cycles were reta
     }
 
     #[test]
+    fn python_eval_shape_reads_only_metadata_and_preserves_custom_trees() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+from dataclasses import dataclass, field
+
+class ShapeOnly:
+    shape = (1_000_000_000, 3)
+    dtype = 'float32'
+    def __array__(self, *args, **kwargs):
+        raise AssertionError('eval_shape tried to materialize array data')
+    def __iter__(self):
+        raise AssertionError('eval_shape tried to iterate over array data')
+
+def summarize(x):
+    return {'transposed': x.T, 'sum': x.sum(axis=0), 'mask': x > 0.0}
+
+with fj.no_execution(True):
+    result = fj.eval_shape(summarize, (ShapeOnly(),))
+assert result['transposed'].shape == (3, 1_000_000_000)
+assert result['sum'].shape == (3,)
+assert result['sum'].dtype == result['transposed'].dtype == 'F32'
+assert result['mask'].shape == (1_000_000_000, 3)
+assert result['mask'].dtype == 'Bool'
+
+@fj.tree_util.register_dataclass
+@dataclass
+class Model:
+    weight: object
+    bias: object
+    role: str = field(default='parameter', metadata={'static': True})
+
+model = Model(fj.ShapeDtypeStruct((3, 2), 'F64'),
+              fj.ShapeDtypeStruct((2,), 'F64'))
+batch = fj.ShapeDtypeStruct((4, 3), 'F64')
+def project(model, inputs):
+    values = fj.linalg.matmul(inputs, model.weight) + model.bias
+    return Model(values, values.mean(axis=0), 'result'), {
+        'loss': values.square().sum(), 'empty': [], 'none': None
+    }
+
+with fj.no_execution(True):
+    result, auxiliary = fj.eval_shape(project, [model, batch])
+assert isinstance(result, Model) and result.role == 'result'
+assert result.weight.shape == (4, 2) and result.bias.shape == (2,)
+assert result.weight.dtype == result.bias.dtype == 'F64'
+assert auxiliary['loss'].shape == () and auxiliary['loss'].dtype == 'F64'
+assert auxiliary['empty'] == [] and auxiliary['none'] is None
+assert fj.eval_shape(lambda: {'nothing': (None, [], {})}, ()) == {
+    'nothing': (None, [], {})
+}
+
+# Concrete arrays and Python scalars use the same abstract path.
+array = fj.asarray([[1., 2.], [3., 4.]])
+with fj.no_execution(True):
+    outputs = fj.eval_shape(lambda x, y: (x + y, [x > y]), (array, 2.0))
+assert isinstance(outputs, tuple) and isinstance(outputs[1], list)
+assert outputs[0].shape == outputs[1][0].shape == (2, 2)
+assert outputs[0].dtype == 'F64' and outputs[1][0].dtype == 'Bool'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_eval_shape_covers_control_flow_empty_scans_and_transform_composition() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+shape = fj.ShapeDtypeStruct
+initial = {'total': shape((3,), 'F64'), 'steps': shape((), 'I64')}
+
+def step(carry, sample):
+    total = carry['total'] + sample['values'] * sample['weights']
+    return {'total': total, 'steps': carry['steps'] + 1}, (
+        total, sample['values'] > 0.0, None
+    )
+
+def accumulate(carry, samples):
+    return fj.lax.scan(step, carry, samples, reverse=True)
+
+for length in (5, 0):
+    samples = {'values': shape((length, 3), 'F64'),
+               'weights': shape((length,), 'F64')}
+    with fj.no_execution(True):
+        carry, ys = fj.eval_shape(accumulate, (initial, samples))
+    assert carry['total'].shape == (3,) and carry['total'].dtype == 'F64'
+    assert carry['steps'].shape == () and carry['steps'].dtype == 'I64'
+    assert ys[0].shape == ys[1].shape == (length, 3)
+    assert ys[0].dtype == 'F64' and ys[1].dtype == 'Bool' and ys[2] is None
+
+# The loop deliberately never terminates numerically. Shape evaluation must
+# inspect its body without running a single iteration.
+def loop(carry):
+    return fj.lax.while_loop(
+        lambda state: True,
+        lambda state: {'total': state['total'] * 2.0, 'steps': state['steps'] + 1},
+        carry
+    )
+
+with fj.no_execution(True):
+    loop_shape = fj.eval_shape(loop, (initial,))
+    branch_shape = fj.eval_shape(
+        lambda predicate, x: fj.lax.cond(
+            predicate, lambda value: {'x': value.square()},
+            lambda value: {'x': -value}, x
+        ),
+        (shape((), 'Bool'), shape((2, 3), 'F64'))
+    )
+assert loop_shape['total'].shape == (3,) and loop_shape['steps'].dtype == 'I64'
+assert branch_shape['x'].shape == (2, 3) and branch_shape['x'].dtype == 'F64'
+
+loss = fj.checkpoint(lambda x: x.square().sum())
+with fj.no_execution(True):
+    gradient = fj.eval_shape(fj.jit(fj.grad(loss)), (shape((4,), 'F64'),))
+    batched = fj.eval_shape(
+        fj.vmap(fj.grad(loss)), (shape((0, 4), 'F64'),)
+    )
+assert gradient.shape == (4,) and gradient.dtype == 'F64'
+assert batched.shape == (0, 4) and batched.dtype == 'F64'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_eval_shape_handles_captured_programs_and_outer_trace_metadata() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+shape = fj.ShapeDtypeStruct
+def structured(parameters, x):
+    y = x * parameters['scale']
+    return {'value': y, 'extras': (y.sum(), None)}
+
+program = fj.make_jaxpr(
+    structured, [{'scale': fj.asarray(2.)}, fj.asarray([1., 2., 3.])]
+)
+with fj.no_tracing(True), fj.no_execution(True):
+    result = fj.eval_shape(program, ({'scale': shape((), 'F64')}, shape((7,), 'F64')))
+    raw = fj.eval_shape(fj.make_jaxpr_square(), (shape((100_000_000,), 'F64'),))
+assert result['value'].shape == (7,) and result['extras'][0].shape == ()
+assert result['extras'][1] is None
+assert isinstance(raw, list) and len(raw) == 1
+assert raw[0].shape == (100_000_000,) and raw[0].dtype == 'F64'
+
+def outer(x):
+    # The inner trace captures x, but only its metadata is used. No captured
+    # primal or inner tracer may leak into the enclosing numerical graph.
+    descriptor = fj.eval_shape(
+        lambda y: y + x, (shape((2, 3), 'F64'),)
+    )
+    assert descriptor.shape == (2, 3)
+    direct = fj.eval_shape(lambda y: y.square(), (x,))
+    assert direct.shape == (3,)
+    return x * descriptor.shape[0]
+
+x = fj.asarray([1., 2., 3.])
+assert fj.jit(outer)(x).tolist() == [2., 4., 6.]
+assert fj.jit(fj.grad(lambda x: outer(x).sum()))(x).tolist() == [2., 2., 2.]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_eval_shape_rejects_invalid_metadata_and_preserves_trace_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+shape = fj.ShapeDtypeStruct
+def rejects(function, error_type, message=None):
+    try:
+        function()
+    except error_type as error:
+        if message is not None:
+            assert message in str(error), str(error)
+    else:
+        raise AssertionError('invalid abstract evaluation was accepted')
+
+rejects(lambda: fj.eval_shape(lambda x: x, shape((), 'F64')),
+        TypeError, 'positional arguments')
+rejects(lambda: fj.eval_shape(lambda x: x, (object(),)),
+        TypeError, 'shape and dtype')
+rejects(lambda: fj.eval_shape(lambda x: x, (shape((), 'not-a-dtype'),)),
+        TypeError, 'unsupported dtype')
+rejects(lambda: fj.eval_shape(lambda x: x, (shape((), 'F64', is_ref=True),)),
+        TypeError, 'reference inputs')
+
+class Metadata:
+    def __init__(self, dims, dtype):
+        self.shape, self.dtype = dims, dtype
+rejects(lambda: fj.eval_shape(lambda x: x, (Metadata((-1,), 'float64'),)),
+        (TypeError, ValueError, OverflowError))
+rejects(lambda: fj.eval_shape(lambda x: x, (Metadata((2**32,), 'float64'),)),
+        (TypeError, ValueError, OverflowError))
+rejects(lambda: fj.eval_shape(lambda x: x, (Metadata((3,), None),)),
+        TypeError, 'specify a dtype')
+
+class BrokenMetadata:
+    @property
+    def shape(self):
+        raise LookupError('metadata callback failed')
+rejects(lambda: fj.eval_shape(lambda x: x, (BrokenMetadata(),)),
+        LookupError, 'metadata callback failed')
+
+deleted = fj.asarray([1., 2.])
+deleted.delete()
+rejects(lambda: fj.eval_shape(lambda x: x, (deleted,)), RuntimeError)
+cyclic = []
+cyclic.append(cyclic)
+rejects(lambda: fj.eval_shape(lambda x: x, (cyclic,)),
+        ValueError, 'cyclic')
+
+for operation in (bool, int, float):
+    rejects(lambda: fj.eval_shape(operation, (shape((), 'F64'),)),
+            (TypeError, ValueError))
+rejects(lambda: fj.eval_shape(lambda x: x.reshape(3), (shape((2,), 'F64'),)),
+        (TypeError, ValueError, RuntimeError))
+with fj.no_tracing(True):
+    rejects(lambda: fj.eval_shape(lambda x: x, (shape((), 'F64'),)),
+            RuntimeError, 'tracing is disabled')
+
+program = fj.make_jaxpr(
+    lambda parameters: parameters['x'] * 2.0, [{'x': fj.asarray(1.)}]
+)
+rejects(lambda: fj.eval_shape(program, ({'y': shape((), 'F64')},)),
+        ValueError, 'tree structure')
+rejects(lambda: fj.eval_shape(fj.make_jaxpr_square(), ()),
+        ValueError, 'input leaves')
+
+def fail(x):
+    raise LookupError('original callable failure')
+rejects(lambda: fj.eval_shape(fail, (shape((), 'F64'),)),
+        LookupError, 'original callable failure')
+
+# Failed nested traces must restore the surrounding trace, too.
+def recover(x):
+    rejects(lambda: fj.eval_shape(fail, (x,)),
+            LookupError, 'original callable failure')
+    return x.square()
+assert fj.jit(recover)(fj.asarray(3.)).item() == 9.
+assert fj.eval_shape(lambda x: x.square(), (shape((2,), 'F64'),)).shape == (2,)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn eval_shape_returns_output_shape_dtype_metadata() {
-        let scalar_meta = eval_shape(&make_jaxpr_square(), vec![PyValue::scalar_f64(3.0)]).unwrap();
+        let scalar_meta = eval_shape(
+            &make_jaxpr_square().inner,
+            &[fj_trace::ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap();
         assert_eq!(scalar_meta.len(), 1);
         assert_eq!(scalar_meta[0].shape_vec(), Vec::<u32>::new());
         assert_eq!(scalar_meta[0].dtype(), "F64");
 
         let vector_meta = eval_shape(
-            &make_jaxpr_add_one(),
-            vec![PyValue::vector_f64(vec![1.0, 2.0, 3.0]).unwrap()],
+            &make_jaxpr_add_one().inner,
+            &[fj_trace::ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::vector(3),
+            }],
         )
         .unwrap();
         assert_eq!(vector_meta.len(), 1);
@@ -17886,10 +18258,14 @@ assert all(watch() is None for watch in watches), 'callback/key cycles were reta
             .unwrap();
             assert_eq!(vmap_out[0].as_f64_list().unwrap(), vec![4.0, 9.0, 16.0]);
 
-            let shape_out = py_eval_shape(py, &poly_fn, vec![x3]).unwrap();
-            assert_eq!(shape_out.len(), 1);
-            assert_eq!(shape_out[0].shape_vec(), Vec::<u32>::new());
-            assert_eq!(shape_out[0].dtype(), "F64");
+            let shape_args = PyTuple::new(py, [Py::new(py, x3).unwrap()]).unwrap();
+            let shape_out = py_eval_shape(py, &poly_fn, shape_args.as_any()).unwrap();
+            let shape_out = shape_out
+                .bind(py)
+                .extract::<PyRef<'_, PyShapeDtypeStruct>>()
+                .unwrap();
+            assert_eq!(shape_out.shape_vec(), Vec::<u32>::new());
+            assert_eq!(shape_out.dtype(), "F64");
 
             let bad_trace = py_make_jaxpr(py, &bad_reshape_fn, Some(vec![vec_arg]));
             assert!(

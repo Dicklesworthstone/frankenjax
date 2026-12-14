@@ -4695,3 +4695,111 @@ fn native_batched_linalg_lu_keeps_mixed_output_dtypes_in_jvp_and_empty_batches()
         }
     }
 }
+
+#[test]
+fn abstract_shape_queries_share_binding_validation_with_tracing() {
+    let scalar = fj_api::ShapedArray {
+        dtype: DType::F32,
+        shape: Shape::scalar(),
+    };
+    let duplicate_inputs = Jaxpr::new(
+        vec![VarId(0), VarId(0)],
+        vec![],
+        vec![VarId(0)],
+        vec![],
+    );
+    assert!(
+        fj_api::eval_shape_avals(&duplicate_inputs, &[scalar.clone(), scalar.clone()]).is_err()
+    );
+
+    let shadowed_input = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(0)],
+        vec![equation(Primitive::Neg, &[0], 0)],
+    );
+    assert!(fj_api::eval_shape_avals(&shadowed_input, std::slice::from_ref(&scalar)).is_err());
+
+    let mut wrong_arity = equation(Primitive::Neg, &[0], 1);
+    wrong_arity.outputs.push(VarId(2));
+    let malformed = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1), VarId(2)],
+        vec![wrong_arity],
+    );
+    assert!(fj_api::eval_shape_avals(&malformed, &[scalar]).is_err());
+}
+
+#[test]
+fn abstract_shape_queries_check_captured_scan_bodies_even_when_empty() {
+    let body = Jaxpr::new(
+        vec![VarId(1), VarId(2)],
+        vec![VarId(0)],
+        vec![VarId(5), VarId(3)],
+        vec![
+            equation(Primitive::Add, &[0, 2], 3),
+            equation(Primitive::ReduceSum, &[3], 4),
+            equation(Primitive::Add, &[1, 4], 5),
+        ],
+    );
+    let mut scan = equation(Primitive::Scan, &[0, 1, 2], 3);
+    scan.outputs.push(VarId(4));
+    scan.sub_jaxprs.push(body);
+    let program = Jaxpr::new(
+        vec![VarId(0), VarId(1), VarId(2)],
+        vec![],
+        vec![VarId(3), VarId(4)],
+        vec![scan],
+    );
+    for length in [0, 7] {
+        let input_avals = [
+            fj_api::ShapedArray {
+                dtype: DType::F32,
+                shape: Shape::vector(3),
+            },
+            fj_api::ShapedArray {
+                dtype: DType::F32,
+                shape: Shape::scalar(),
+            },
+            fj_api::ShapedArray {
+                dtype: DType::F32,
+                shape: Shape {
+                    dims: vec![length, 3],
+                },
+            },
+        ];
+        assert_eq!(
+            fj_api::eval_shape_avals(&program, &input_avals).unwrap(),
+            vec![input_avals[1].clone(), input_avals[2].clone()]
+        );
+        let mut invalid = program.clone();
+        // The body may not replace its scalar carry with a vector, even
+        // when a zero-length scan would never execute the offending body.
+        invalid.equations[0].sub_jaxprs[0].outvars[0] = VarId(3);
+        assert!(fj_api::eval_shape_avals(&invalid, &input_avals).is_err());
+    }
+}
+
+#[test]
+fn abstract_shape_queries_do_not_materialize_large_tensor_inputs() {
+    let result = fj_api::eval_shape_fn(
+        |inputs| Ok(vec![inputs[0].transpose(Some(&[1, 0]))?]),
+        &[fj_api::ShapedArray {
+            dtype: DType::F32,
+            shape: Shape {
+                dims: vec![u32::MAX, 2],
+            },
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        vec![fj_api::ShapedArray {
+            dtype: DType::F32,
+            shape: Shape {
+                dims: vec![2, u32::MAX],
+            },
+        }]
+    );
+}

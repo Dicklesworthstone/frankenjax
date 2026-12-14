@@ -692,26 +692,14 @@ pub fn eval_shape_avals(
     jaxpr: &Jaxpr,
     in_avals: &[ShapedArray],
 ) -> Result<Vec<ShapedArray>, ApiError> {
-    eval_shape_with_consts_avals(jaxpr, &[], in_avals)
-}
-
-fn eval_shape_with_consts_avals(
-    jaxpr: &Jaxpr,
-    const_avals: &[ShapedArray],
-    in_avals: &[ShapedArray],
-) -> Result<Vec<ShapedArray>, ApiError> {
-    use fj_core::{Atom, Primitive, Shape, VarId};
-
-    if const_avals.len() != jaxpr.constvars.len() {
+    if !jaxpr.constvars.is_empty() {
         return Err(ApiError::EvalError {
             detail: format!(
-                "eval_shape: expected {} constvars, got {}",
-                jaxpr.constvars.len(),
-                const_avals.len()
+                "eval_shape: expected {} constvars, got 0",
+                jaxpr.constvars.len()
             ),
         });
     }
-
     if in_avals.len() != jaxpr.invars.len() {
         return Err(ApiError::EvalError {
             detail: format!(
@@ -722,310 +710,21 @@ fn eval_shape_with_consts_avals(
         });
     }
 
-    let mut shape_env: BTreeMap<VarId, ShapedArray> = BTreeMap::new();
-
-    for (var, aval) in jaxpr.constvars.iter().zip(const_avals.iter()) {
-        shape_env.insert(*var, aval.clone());
-    }
-    for (var, aval) in jaxpr.invars.iter().zip(in_avals.iter()) {
-        shape_env.insert(*var, aval.clone());
-    }
-
-    for eqn in &jaxpr.equations {
-        let input_shapes: Vec<ShapedArray> = eqn
-            .inputs
-            .iter()
-            .map(|atom| match atom {
-                Atom::Var(v) => shape_env
-                    .get(v)
-                    .cloned()
-                    .ok_or_else(|| ApiError::EvalError {
-                        detail: format!("eval_shape: undefined variable {:?}", v),
-                    }),
-                Atom::Lit(lit) => Ok(ShapedArray::from_value(&Value::Scalar(*lit))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let output_shapes = if eqn.sub_jaxprs.is_empty() {
-            infer_primitive_shapes(eqn.primitive, &input_shapes, &eqn.params, eqn.outputs.len())?
-        } else {
-            match eqn.primitive {
-                Primitive::Cond => {
-                    if eqn.sub_jaxprs.len() != 2 {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: cond expects 2 sub_jaxprs, got {}",
-                                eqn.sub_jaxprs.len()
-                            ),
-                        });
-                    }
-                    let Some((pred, bindings)) = input_shapes.split_first() else {
-                        return Err(ApiError::EvalError {
-                            detail: "eval_shape: cond expects predicate input".to_owned(),
-                        });
-                    };
-                    if pred.shape != Shape::scalar() {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: cond predicate must be scalar, got {:?}",
-                                pred.shape.dims
-                            ),
-                        });
-                    }
-                    let true_branch = &eqn.sub_jaxprs[0];
-                    let false_branch = &eqn.sub_jaxprs[1];
-                    let true_expected = true_branch.constvars.len() + true_branch.invars.len();
-                    if bindings.len() != true_expected {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: cond branch expects {true_expected} bindings, got {}",
-                                bindings.len()
-                            ),
-                        });
-                    }
-                    let (t_consts, t_args) = bindings.split_at(true_branch.constvars.len());
-                    let true_out = eval_shape_with_consts_avals(true_branch, t_consts, t_args)?;
-
-                    let false_expected = false_branch.constvars.len() + false_branch.invars.len();
-                    if bindings.len() != false_expected {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: cond false branch expects {false_expected} bindings, got {}",
-                                bindings.len()
-                            ),
-                        });
-                    }
-                    let (f_consts, f_args) = bindings.split_at(false_branch.constvars.len());
-                    let false_out = eval_shape_with_consts_avals(false_branch, f_consts, f_args)?;
-                    if true_out != false_out {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: cond branches have mismatched output shapes/dtypes: {true_out:?} vs {false_out:?}"
-                            ),
-                        });
-                    }
-                    true_out
-                }
-                Primitive::Switch => {
-                    let Some((index, bindings)) = input_shapes.split_first() else {
-                        return Err(ApiError::EvalError {
-                            detail: "eval_shape: switch expects index input".to_owned(),
-                        });
-                    };
-                    if index.shape != Shape::scalar() {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: switch index must be scalar, got {:?}",
-                                index.shape.dims
-                            ),
-                        });
-                    }
-                    let Some(first_branch) = eqn.sub_jaxprs.first() else {
-                        return Err(ApiError::EvalError {
-                            detail: "eval_shape: switch requires at least one branch".to_owned(),
-                        });
-                    };
-                    let expected = first_branch.constvars.len() + first_branch.invars.len();
-                    if bindings.len() != expected {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: switch branch expects {expected} bindings, got {}",
-                                bindings.len()
-                            ),
-                        });
-                    }
-                    let (consts, args) = bindings.split_at(first_branch.constvars.len());
-                    let first_out = eval_shape_with_consts_avals(first_branch, consts, args)?;
-                    for (idx, branch) in eqn.sub_jaxprs.iter().enumerate().skip(1) {
-                        let branch_expected = branch.constvars.len() + branch.invars.len();
-                        if bindings.len() != branch_expected {
-                            return Err(ApiError::EvalError {
-                                detail: format!(
-                                    "eval_shape: switch branch {idx} expects {branch_expected} bindings, got {}",
-                                    bindings.len()
-                                ),
-                            });
-                        }
-                        let (b_consts, b_args) = bindings.split_at(branch.constvars.len());
-                        let branch_out = eval_shape_with_consts_avals(branch, b_consts, b_args)?;
-                        if branch_out != first_out {
-                            return Err(ApiError::EvalError {
-                                detail: format!(
-                                    "eval_shape: switch branch {idx} output {branch_out:?} != branch 0 {first_out:?}"
-                                ),
-                            });
-                        }
-                    }
-                    first_out
-                }
-                Primitive::While => {
-                    if eqn.sub_jaxprs.len() != 2 {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: while expects 2 sub_jaxprs, got {}",
-                                eqn.sub_jaxprs.len()
-                            ),
-                        });
-                    }
-                    let cond_jaxpr = &eqn.sub_jaxprs[0];
-                    let body_jaxpr = &eqn.sub_jaxprs[1];
-                    let const_count = cond_jaxpr.constvars.len() + body_jaxpr.constvars.len();
-                    if input_shapes.len() < const_count {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: while expects at least {const_count} const inputs, got {}",
-                                input_shapes.len()
-                            ),
-                        });
-                    }
-                    let (const_bindings, carry_bindings) = input_shapes.split_at(const_count);
-                    let (cond_consts, body_consts) =
-                        const_bindings.split_at(cond_jaxpr.constvars.len());
-                    let cond_out =
-                        eval_shape_with_consts_avals(cond_jaxpr, cond_consts, carry_bindings)?;
-                    if cond_out.len() != 1 || cond_out[0].shape != Shape::scalar() {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: while cond must return 1 scalar, got {cond_out:?}"
-                            ),
-                        });
-                    }
-                    let body_out =
-                        eval_shape_with_consts_avals(body_jaxpr, body_consts, carry_bindings)?;
-                    if body_out != carry_bindings {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: while body output {body_out:?} must match carry {carry_bindings:?}"
-                            ),
-                        });
-                    }
-                    carry_bindings.to_vec()
-                }
-                Primitive::Scan => {
-                    if eqn.sub_jaxprs.len() != 1 {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: scan expects 1 body sub_jaxpr, got {}",
-                                eqn.sub_jaxprs.len()
-                            ),
-                        });
-                    }
-                    let body_jaxpr = &eqn.sub_jaxprs[0];
-                    let carry_count = body_jaxpr.invars.len().checked_sub(1).ok_or_else(|| {
-                        ApiError::EvalError {
-                            detail: "eval_shape: scan body requires carry inputs plus xs input"
-                                .to_owned(),
-                        }
-                    })?;
-                    let const_count = body_jaxpr.constvars.len();
-                    let expected_bindings = const_count + carry_count + 1;
-                    if input_shapes.len() != expected_bindings {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: scan expects {expected_bindings} inputs, got {}",
-                                input_shapes.len()
-                            ),
-                        });
-                    }
-                    let (const_avals, state_avals) = input_shapes.split_at(const_count);
-                    let (carry_avals, xs_avals) = state_avals.split_at(carry_count);
-                    let xs_aval = &xs_avals[0];
-                    let Some((&scan_len, elem_dims)) = xs_aval.shape.dims.split_first() else {
-                        return Err(ApiError::EvalError {
-                            detail: "eval_shape: scan xs input must have rank >= 1".to_owned(),
-                        });
-                    };
-                    let mut body_in_avals = carry_avals.to_vec();
-                    body_in_avals.push(ShapedArray {
-                        dtype: xs_aval.dtype,
-                        shape: Shape {
-                            dims: elem_dims.to_vec(),
-                        },
-                    });
-                    let body_out =
-                        eval_shape_with_consts_avals(body_jaxpr, const_avals, &body_in_avals)?;
-                    if body_out.len() < carry_count {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: scan body returned {} outputs, expected at least {carry_count} carries",
-                                body_out.len()
-                            ),
-                        });
-                    }
-                    let (out_carries, out_ys) = body_out.split_at(carry_count);
-                    if out_carries != carry_avals {
-                        return Err(ApiError::EvalError {
-                            detail: format!(
-                                "eval_shape: scan body carry output {out_carries:?} != input carry {carry_avals:?}"
-                            ),
-                        });
-                    }
-                    let mut final_out = out_carries.to_vec();
-                    for y_aval in out_ys {
-                        let mut dims = Vec::with_capacity(1 + y_aval.shape.dims.len());
-                        dims.push(scan_len);
-                        dims.extend_from_slice(&y_aval.shape.dims);
-                        final_out.push(ShapedArray {
-                            dtype: y_aval.dtype,
-                            shape: Shape { dims },
-                        });
-                    }
-                    final_out
-                }
-                primitive => {
-                    return Err(ApiError::EvalError {
-                        detail: format!(
-                            "eval_shape: sub_jaxprs are only valid for cond, scan, while, or switch; {} received sub_jaxprs",
-                            primitive.as_str()
-                        ),
-                    });
-                }
-            }
-        };
-
-        if output_shapes.len() != eqn.outputs.len() {
-            return Err(ApiError::EvalError {
-                detail: format!(
-                    "eval_shape: primitive {:?} returned {} shapes, expected {}",
-                    eqn.primitive,
-                    output_shapes.len(),
-                    eqn.outputs.len()
-                ),
-            });
-        }
-
-        for (var, shape) in eqn.outputs.iter().zip(output_shapes) {
-            shape_env.insert(*var, shape);
-        }
-    }
-
-    let output_shapes: Result<Vec<_>, _> = jaxpr
+    // Reuse the tracer's abstract interpreter so public shape queries, staged
+    // transforms, and nested control-flow regions enforce the same rules.
+    // This also rejects shadowed bindings instead of silently replacing them.
+    let env = fj_trace::infer_jaxpr_var_avals(jaxpr, in_avals).map_err(|err| ApiError::EvalError {
+        detail: format!("eval_shape: {err}"),
+    })?;
+    jaxpr
         .outvars
         .iter()
-        .map(|v| {
-            shape_env
-                .get(v)
-                .cloned()
-                .ok_or_else(|| ApiError::EvalError {
-                    detail: format!("eval_shape: undefined output variable {:?}", v),
-                })
+        .map(|var| {
+            env.get(var).cloned().ok_or_else(|| ApiError::EvalError {
+                detail: format!("eval_shape: undefined output variable {var:?}"),
+            })
         })
-        .collect();
-
-    output_shapes
-}
-
-fn infer_primitive_shapes(
-    primitive: fj_core::Primitive,
-    inputs: &[ShapedArray],
-    params: &BTreeMap<String, String>,
-    output_arity: usize,
-) -> Result<Vec<ShapedArray>, ApiError> {
-    fj_trace::infer_output_avals_with_arity(primitive, inputs, params, output_arity).map_err(
-        |err| ApiError::EvalError {
-            detail: err.to_string(),
-        },
-    )
+        .collect()
 }
 
 fn custom_derivative_rule_key(transform: &str) -> String {
