@@ -1900,10 +1900,13 @@ fn eval_lu_complex_matrix(
     let mut perm: Vec<i64> = (0..m as i64).collect();
 
     for col in 0..k {
-        let mut max_val = complex_abs(lu[col * n + col]);
+        // LAPACK selects complex pivots by |re| + |im|; the first maximum wins.
+        let (re, im) = lu[col * n + col];
+        let mut max_val = re.abs() + im.abs();
         let mut max_row = col;
         for row in (col + 1)..m {
-            let val = complex_abs(lu[row * n + col]);
+            let (re, im) = lu[row * n + col];
+            let val = re.abs() + im.abs();
             if val > max_val {
                 max_val = val;
                 max_row = row;
@@ -11198,6 +11201,72 @@ mod tests {
         assert!((lu[1]).abs() < 1e-10, "lu[0,1] = 0");
         assert!((lu[2]).abs() < 1e-10, "lu[1,0] = 0");
         assert!((lu[3] - 1.0).abs() < 1e-10, "lu[1,1] = 1");
+    }
+
+    #[test]
+    fn lu_complex_matches_jax_cpu_pivot_selection() {
+        // Frozen JAX 0.9.2 CPU lax.linalg.lu output. The first pivot has
+        // |1| + |1| > |1.5|, although its Euclidean magnitude is smaller.
+        let a = [(1.0, 1.0), (0.2, -0.3), (1.5, 0.0), (2.0, 0.1)];
+        let expected = [(1.0, 1.0), (0.2, -0.3), (0.75, -0.75), (2.075, 0.475)];
+        for (dtype, tolerance) in [(DType::Complex64, 2e-7), (DType::Complex128, 1e-14)] {
+            let input = complex_matrix_to_value(2, 2, &a, dtype).unwrap();
+            let result = eval_lu(&[input], &BTreeMap::new()).unwrap();
+            assert_eq!(result.len(), 3);
+            let (m, n, actual, actual_dtype) =
+                extract_complex_matrix(Primitive::Lu, &result[0]).unwrap();
+            assert_eq!((m, n, actual_dtype), (2, 2, dtype));
+            for (idx, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    complex_abs(complex_sub(actual, expected)) <= tolerance,
+                    "{dtype:?} LU[{idx}]: {actual:?} != {expected:?}"
+                );
+            }
+            for indices in &result[1..] {
+                let Value::Tensor(indices) = indices else {
+                    panic!("LU indices must be tensors");
+                };
+                assert_eq!(indices.dtype, DType::I32);
+                assert_eq!(indices.shape.dims, vec![2]);
+                assert_eq!(
+                    indices
+                        .elements
+                        .iter()
+                        .map(|value| value.as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![0, 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lu_complex_keeps_first_pivot_on_abs_sum_tie() {
+        // Both candidates have |re| + |im| = 2. The signed components also
+        // ensure pivot scoring takes the absolute value of each component.
+        let a = [(-1.0, 1.0), (0.0, 0.0), (0.0, -2.0), (1.0, 0.0)];
+        let expected = [(-1.0, 1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 0.0)];
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let input = complex_matrix_to_value(2, 2, &a, dtype).unwrap();
+            let result = eval_lu(&[input], &BTreeMap::new()).unwrap();
+            let (_, _, actual, actual_dtype) =
+                extract_complex_matrix(Primitive::Lu, &result[0]).unwrap();
+            assert_eq!(actual_dtype, dtype);
+            assert_eq!(actual, expected);
+            for indices in &result[1..] {
+                let Value::Tensor(indices) = indices else {
+                    panic!("LU indices must be tensors");
+                };
+                assert_eq!(
+                    indices
+                        .elements
+                        .iter()
+                        .map(|value| value.as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![0, 1]
+                );
+            }
+        }
     }
 
     #[test]

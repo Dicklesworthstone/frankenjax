@@ -3076,88 +3076,6 @@ fn scale_hermitian_adjoint(tensor: &TensorValue, fft_length: usize) -> Result<Va
         .map_err(|e| AdError::EvalFailed(e.to_string()))
 }
 
-// ── Matrix operation helpers for multi-output VJP ───────────────
-
-/// Matrix multiply: C = A[m×k] @ B[k×n] → C[m×n].
-/// Both inputs must be rank-2 tensors stored as flat row-major.
-fn matmul_2d(a: &TensorValue, b: &TensorValue) -> Result<Value, AdError> {
-    if a.shape.rank() != 2 || b.shape.rank() != 2 {
-        return Err(AdError::EvalFailed(
-            "matmul: inputs must be rank-2".to_owned(),
-        ));
-    }
-    let m = a.shape.dims[0] as usize;
-    let k = a.shape.dims[1] as usize;
-    let k2 = b.shape.dims[0] as usize;
-    let n = b.shape.dims[1] as usize;
-    if k != k2 {
-        return Err(AdError::EvalFailed(format!(
-            "matmul: inner dims mismatch: {k} vs {k2}"
-        )));
-    }
-    let a_vals: Vec<f64> = a
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    let b_vals: Vec<f64> = b
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    // Route through fj-lax's optimized blocked/threaded/register-microkernel GEMM
-    // instead of a naive i-j-p triple loop (whose inner `b_vals[p*n+j]` strides by n
-    // and is cache-hostile). This `matmul_2d` is the hot kernel of the QR/LU/SVD VJPs
-    // (grad through a decomposition does several n×n·n×n products); the naive loop made
-    // those O(n³)-cache-bound where JAX uses GEMM. VJP/grad parity is TOLERANCE (not
-    // bit-exact), so the blocked/reassociated accumulation is legal — same lever as the
-    // conv-backward GEMM routing already in this crate. Measured (same-binary A/B
-    // `matmul_2d_gemm_routed_vs_naive`): see ledger.
-    let c_vals = fj_lax::tensor_contraction::matmul_2d(&a_vals, m, k, &b_vals, n);
-    let elements: Vec<Literal> = c_vals.into_iter().map(Literal::from_f64).collect();
-    TensorValue::new(
-        DType::F64,
-        Shape {
-            dims: vec![m as u32, n as u32],
-        },
-        elements,
-    )
-    .map(Value::Tensor)
-    .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
-/// Transpose a rank-2 tensor: A[m×n] → A^T[n×m].
-fn transpose_2d(a: &TensorValue) -> Result<Value, AdError> {
-    if a.shape.rank() != 2 {
-        return Err(AdError::EvalFailed(
-            "transpose: input must be rank-2".to_owned(),
-        ));
-    }
-    let m = a.shape.dims[0] as usize;
-    let n = a.shape.dims[1] as usize;
-    let a_vals: Vec<f64> = a
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    let mut t_vals = vec![0.0; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            t_vals[j * m + i] = a_vals[i * n + j];
-        }
-    }
-    let elements: Vec<Literal> = t_vals.into_iter().map(Literal::from_f64).collect();
-    TensorValue::new(
-        DType::F64,
-        Shape {
-            dims: vec![n as u32, m as u32],
-        },
-        elements,
-    )
-    .map(Value::Tensor)
-    .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
 // The forward dot_general result is laid out [batch, lhs free, rhs free].
 // Each transpose contracts the other operand's free axes against the corresponding
 // output axes, then moves the surviving axes back into the differentiated operand's order.
@@ -3338,59 +3256,6 @@ fn contraction_vjp(
         grads.push(grad);
     }
     Ok(grads)
-}
-
-/// Strictly-lower-triangular part (below the main diagonal) of a square matrix.
-fn tril_strict(a: &TensorValue) -> Result<TensorValue, AdError> {
-    if a.shape.rank() != 2 || a.shape.dims[0] != a.shape.dims[1] {
-        return Err(AdError::EvalFailed(
-            "tril_strict: input must be square rank-2".to_owned(),
-        ));
-    }
-    let n = a.shape.dims[0] as usize;
-    let a_vals: Vec<f64> = a
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    let mut result = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..i {
-            result[i * n + j] = a_vals[i * n + j];
-        }
-    }
-    let elements: Vec<Literal> = result.into_iter().map(Literal::from_f64).collect();
-    TensorValue::new(DType::F64, a.shape.clone(), elements)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
-/// Upper-triangular part (on and above the main diagonal) of a square matrix.
-fn triu(a: &TensorValue) -> Result<TensorValue, AdError> {
-    if a.shape.rank() != 2 || a.shape.dims[0] != a.shape.dims[1] {
-        return Err(AdError::EvalFailed(
-            "triu: input must be square rank-2".to_owned(),
-        ));
-    }
-    let n = a.shape.dims[0] as usize;
-    let a_vals: Vec<f64> = a
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    let mut result = vec![0.0; n * n];
-    for i in 0..n {
-        for j in i..n {
-            result[i * n + j] = a_vals[i * n + j];
-        }
-    }
-    let elements: Vec<Literal> = result.into_iter().map(Literal::from_f64).collect();
-    TensorValue::new(DType::F64, a.shape.clone(), elements)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
-/// Add two tensors element-wise.
-fn tensor_add(a: &TensorValue, b: &TensorValue) -> Result<Value, AdError> {
-    value_add(&Value::Tensor(a.clone()), &Value::Tensor(b.clone()))
 }
 
 fn is_zero_value(v: &Value) -> bool {
@@ -6784,143 +6649,8 @@ fn primitive_pullback(
         // Transpose the same linearized QR graph used by symbolic and eager
         // forward mode, including complex phase and the input precision.
         Primitive::Qr => evaluate_qr_derivative(inputs, output_values, gs, params, true),
-        // ── LU VJP ──
-        // PA = LU with packed output `lu` (strict-lower = L below the unit
-        // diagonal, upper+diagonal = U). The forward JVP (De Hoog, Anderssen &
-        // Lukas; cf. JAX `_lu_jvp_inner`) is
-        //     LAU   = inv(L) · P · Ȧ · inv(U)
-        //     lu̇    = L · tril(LAU, -1) + triu(LAU) · U
-        // Transposing that linear map gives the reverse-mode rule below. With
-        //     gl = tril(ḡ, -1),  gu = triu(ḡ):
-        //     LAU_bar = tril(Lᵀ · gl, -1) + triu(gu · Uᵀ)
-        //     La_bar  solves   La_bar · Uᵀ = LAU_bar      (right triangular solve)
-        //     PA_bar  solves   Lᵀ · PA_bar = La_bar       (left triangular solve)
-        //     Ā       = Pᵀ · PA_bar                        (inverse row permutation)
-        // Square inputs only (m == n); the forward decomposition is exercised on
-        // square matrices, and a clear error beats the previous silent zeros for
-        // the rectangular case.
-        Primitive::Lu => {
-            let lu_t = output_values[0].as_tensor().ok_or_else(|| {
-                AdError::EvalFailed("LU VJP: packed LU output must be a tensor".to_owned())
-            })?;
-            if lu_t.shape.rank() != 2 || lu_t.shape.dims[0] != lu_t.shape.dims[1] {
-                return Err(AdError::EvalFailed(format!(
-                    "LU VJP: only square inputs are supported, got shape {:?}",
-                    lu_t.shape.dims
-                )));
-            }
-            let n = lu_t.shape.dims[0] as usize;
-            let lu_vals: Vec<f64> = lu_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Reconstruct L (unit lower triangular) and U (upper triangular).
-            let mut l_elems = vec![0.0_f64; n * n];
-            let mut u_elems = vec![0.0_f64; n * n];
-            for i in 0..n {
-                l_elems[i * n + i] = 1.0;
-                for j in 0..i {
-                    l_elems[i * n + j] = lu_vals[i * n + j];
-                }
-                for j in i..n {
-                    u_elems[i * n + j] = lu_vals[i * n + j];
-                }
-            }
-            let square = Shape {
-                dims: vec![n as u32, n as u32],
-            };
-            let l_mat = TensorValue::new(
-                DType::F64,
-                square.clone(),
-                l_elems.iter().copied().map(Literal::from_f64).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let u_mat = TensorValue::new(
-                DType::F64,
-                square.clone(),
-                u_elems.iter().copied().map(Literal::from_f64).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            let g = gs[0].as_tensor().ok_or_else(|| {
-                AdError::EvalFailed("LU VJP: cotangent must be a tensor".to_owned())
-            })?;
-            if g.shape.dims != square.dims {
-                return Err(AdError::EvalFailed(format!(
-                    "LU VJP: cotangent shape {:?} does not match LU output {:?}",
-                    g.shape.dims, square.dims
-                )));
-            }
-
-            // LAU_bar = tril(Lᵀ · gl, -1) + triu(gu · Uᵀ)
-            let gl = tril_strict(g)?;
-            let gu = triu(g)?;
-            let l_t = tensor_value(&transpose_2d(&l_mat)?, "LU VJP transpose(L)")?.clone();
-            let u_t = tensor_value(&transpose_2d(&u_mat)?, "LU VJP transpose(U)")?.clone();
-            let lt_gl = tensor_value(&matmul_2d(&l_t, &gl)?, "LU VJP Lᵀ·gl")?.clone();
-            let gu_ut = tensor_value(&matmul_2d(&gu, &u_t)?, "LU VJP gu·Uᵀ")?.clone();
-            let lau_bar = tensor_value(
-                &tensor_add(&tril_strict(&lt_gl)?, &triu(&gu_ut)?)?,
-                "LU VJP LAU_bar",
-            )?
-            .clone();
-
-            // La_bar solves La_bar · Uᵀ = LAU_bar  ⟺  U · La_barᵀ = LAU_barᵀ.
-            let lau_bar_t = transpose_2d(&lau_bar)?;
-            let mut upper_solve = BTreeMap::new();
-            upper_solve.insert("lower".to_owned(), "false".to_owned());
-            let la_bar_t = eval_primitive(
-                Primitive::TriangularSolve,
-                &[Value::Tensor(u_mat.clone()), lau_bar_t],
-                &upper_solve,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let la_bar = transpose_2d(tensor_value(&la_bar_t, "LU VJP La_barᵀ")?)?;
-
-            // PA_bar solves Lᵀ · PA_bar = La_bar  (L unit lower triangular).
-            let mut lower_solve = BTreeMap::new();
-            lower_solve.insert("lower".to_owned(), "true".to_owned());
-            lower_solve.insert("transpose_a".to_owned(), "true".to_owned());
-            lower_solve.insert("unit_diagonal".to_owned(), "true".to_owned());
-            let pa_bar_val = eval_primitive(
-                Primitive::TriangularSolve,
-                &[Value::Tensor(l_mat.clone()), la_bar],
-                &lower_solve,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let pa_bar = tensor_value(&pa_bar_val, "LU VJP PA_bar")?;
-            let pa_bar_vals: Vec<f64> = pa_bar
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Ā = Pᵀ · PA_bar:  row perm[i] of Ā receives row i of PA_bar.
-            let perm_t = output_values[2].as_tensor().ok_or_else(|| {
-                AdError::EvalFailed("LU VJP: permutation output must be a tensor".to_owned())
-            })?;
-            let mut a_bar = vec![0.0_f64; n * n];
-            for (i, p) in perm_t.elements.iter().enumerate() {
-                let dest = p.as_f64().unwrap_or(0.0) as usize;
-                if dest >= n {
-                    return Err(AdError::EvalFailed(format!(
-                        "LU VJP: permutation index {dest} out of bounds for size {n}"
-                    )));
-                }
-                for j in 0..n {
-                    a_bar[dest * n + j] = pa_bar_vals[i * n + j];
-                }
-            }
-            let a_bar_tensor = TensorValue::new(
-                DType::F64,
-                square,
-                a_bar.into_iter().map(Literal::from_f64).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            Ok(vec![Value::Tensor(a_bar_tensor)])
-        }
+        // Transpose the shared typed LU graph, including rectangular blocks.
+        Primitive::Lu => evaluate_lu_derivative(inputs, output_values, gs, params, true),
         // ── Eig VJP ──
         // JAX registers only a forward-mode rule for eig (eig_jvp_rule) and no
         // transpose/VJP, so reverse-mode AD through a non-symmetric
@@ -12770,134 +12500,7 @@ fn jvp_rule_multi(
         Primitive::Eigh => evaluate_real_eigh_derivative(primals, primal_outputs, tangents, false),
         // QR uses the same dtype-preserving, composable rule as symbolic AD.
         Primitive::Qr => evaluate_qr_derivative(primals, primal_outputs, tangents, params, false),
-        // ── LU JVP ──
-        // PA = LU  ⟹  L' = L·tril(inv(L)·(P·dA)·inv(U), -1),
-        //              U' = triu(inv(L)·(P·dA)·inv(U))·U   (De Hoog et al.;
-        // matches JAX `_lu_jvp_inner`). The packed-LU tangent is L' + U'.
-        // Pivots/permutation are discrete: zero tangent.
-        Primitive::Lu => {
-            let lu_val = &primal_outputs[0];
-            let pivots_val = &primal_outputs[1];
-            let perm_val = &primal_outputs[2];
-
-            let lu_t = lu_val.as_tensor().ok_or_else(|| {
-                AdError::EvalFailed("LU JVP: packed LU output must be a tensor".to_owned())
-            })?;
-            if lu_t.shape.rank() != 2 || lu_t.shape.dims[0] != lu_t.shape.dims[1] {
-                return Err(AdError::EvalFailed(format!(
-                    "LU JVP: only square inputs are supported, got shape {:?}",
-                    lu_t.shape.dims
-                )));
-            }
-            let n = lu_t.shape.dims[0] as usize;
-            let da_t = tangents[0]
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("LU JVP: dA must be a tensor".to_owned()))?;
-            let square = Shape {
-                dims: vec![n as u32, n as u32],
-            };
-            if da_t.shape.dims != square.dims {
-                return Err(AdError::EvalFailed(format!(
-                    "LU JVP: dA shape {:?} does not match LU output {:?}",
-                    da_t.shape.dims, square.dims
-                )));
-            }
-
-            // Reconstruct L (unit lower triangular) and U (upper triangular).
-            let lu_vals: Vec<f64> = lu_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let mut l_elems = vec![0.0_f64; n * n];
-            let mut u_elems = vec![0.0_f64; n * n];
-            for i in 0..n {
-                l_elems[i * n + i] = 1.0;
-                for j in 0..i {
-                    l_elems[i * n + j] = lu_vals[i * n + j];
-                }
-                for j in i..n {
-                    u_elems[i * n + j] = lu_vals[i * n + j];
-                }
-            }
-            let l_mat = TensorValue::new(
-                DType::F64,
-                square.clone(),
-                l_elems.into_iter().map(Literal::from_f64).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let u_mat = TensorValue::new(
-                DType::F64,
-                square.clone(),
-                u_elems.into_iter().map(Literal::from_f64).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            // P·dA: row i of the result is row perm[i] of dA.
-            let perm_t = perm_val.as_tensor().ok_or_else(|| {
-                AdError::EvalFailed("LU JVP: permutation output must be a tensor".to_owned())
-            })?;
-            let da_vals: Vec<f64> = da_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let mut pda_vals = vec![0.0_f64; n * n];
-            for (i, p) in perm_t.elements.iter().enumerate() {
-                let src = p.as_f64().unwrap_or(0.0) as usize;
-                if src >= n {
-                    return Err(AdError::EvalFailed(format!(
-                        "LU JVP: permutation index {src} out of bounds for size {n}"
-                    )));
-                }
-                pda_vals[i * n..i * n + n].copy_from_slice(&da_vals[src * n..src * n + n]);
-            }
-            let pda = Value::Tensor(
-                TensorValue::new(
-                    DType::F64,
-                    square.clone(),
-                    pda_vals.into_iter().map(Literal::from_f64).collect(),
-                )
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-            );
-
-            // la = L⁻¹·(P·dA): solve L·la = P·dA (lower, unit diagonal).
-            let mut lower_solve = BTreeMap::new();
-            lower_solve.insert("lower".to_owned(), "true".to_owned());
-            lower_solve.insert("unit_diagonal".to_owned(), "true".to_owned());
-            let la = eval_primitive(
-                Primitive::TriangularSolve,
-                &[Value::Tensor(l_mat.clone()), pda],
-                &lower_solve,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            // lau = la·U⁻¹: lau·U = la  ⟺  Uᵀ·lauᵀ = laᵀ. Solve with transpose_a.
-            let la_t = transpose_2d(tensor_value(&la, "LU JVP la")?)?;
-            let mut upper_solve_t = BTreeMap::new();
-            upper_solve_t.insert("lower".to_owned(), "false".to_owned());
-            upper_solve_t.insert("transpose_a".to_owned(), "true".to_owned());
-            let lau_t_val = eval_primitive(
-                Primitive::TriangularSolve,
-                &[Value::Tensor(u_mat.clone()), la_t],
-                &upper_solve_t,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let lau = transpose_2d(tensor_value(&lau_t_val, "LU JVP lauᵀ")?)?;
-            let lau_t = tensor_value(&lau, "LU JVP lau")?;
-
-            // lu_dot = L·tril(lau, -1) + triu(lau)·U.
-            let lau_strict = tril_strict(lau_t)?;
-            let l_dot = matmul_2d(&l_mat, &lau_strict)?;
-            let lau_upper = triu(lau_t)?;
-            let u_dot = matmul_2d(&lau_upper, &u_mat)?;
-            let lu_dot = tensor_add(
-                tensor_value(&l_dot, "LU JVP L·tril(lau)")?,
-                tensor_value(&u_dot, "LU JVP triu(lau)·U")?,
-            )?;
-
-            Ok(vec![lu_dot, zeros_like(pivots_val), zeros_like(perm_val)])
-        }
+        Primitive::Lu => evaluate_lu_derivative(primals, primal_outputs, tangents, params, false),
         Primitive::Svd => evaluate_svd_derivative(primals, primal_outputs, tangents, params, false),
         Primitive::Slogdet => {
             require_input_arity(primals, 1)?;
@@ -17110,6 +16713,295 @@ fn evaluate_real_eigh_derivative(
     forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
 }
 
+fn symbolic_lu_matrix(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<AbstractValue, AdError> {
+    if equation.inputs.len() != 1 {
+        return Err(AdError::InputArity {
+            expected: 1,
+            actual: equation.inputs.len(),
+        });
+    }
+    if equation.outputs.len() != 3 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Lu,
+            expected: 3,
+            actual: equation.outputs.len(),
+        });
+    }
+    let avals = var_avals.ok_or(AdError::UnsupportedPrimitive(Primitive::Lu))?;
+    let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+    if input.shape.rank() != 2 || is_non_differentiable_dtype(input.dtype) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Lu));
+    }
+    Ok(input)
+}
+
+/// Linearize packed PA = LU with inputs [packed LU, permutation, dA]. Pivot
+/// choices are locally constant and the leading pivot block must be
+/// nonsingular. Only the leading k×k factors are solved;
+/// trailing rows/columns use block product rules without padding either
+/// factor to an m×m or n×n matrix. Every operation retains the input dtype.
+fn lu_linearization(input: &AbstractValue) -> (Jaxpr, Vec<AbstractValue>) {
+    let m = input.shape.dims[0];
+    let n = input.shape.dims[1];
+    let k = m.min(n);
+    let avals = vec![
+        input.clone(),
+        AbstractValue {
+            dtype: DType::I32,
+            shape: Shape::vector(m),
+        },
+        input.clone(),
+    ];
+    let mut builder = SymbolicJaxprBuilder::new(3);
+    builder.const_dtype = Some(input.dtype);
+    let packed = Atom::Var(VarId(0));
+    let tangent = Atom::Var(VarId(2));
+    let output = if k == 0 {
+        builder.emit_zeros_like(tangent)
+    } else if m == 1 {
+        // A single row has no elimination or pivot choice. Its packed factor
+        // is the input itself, even when its first entry is zero.
+        builder.emit_unary(Primitive::Copy, tangent)
+    } else {
+        let permuted = builder.emit_binary_params(
+            Primitive::Gather,
+            tangent,
+            Atom::Var(VarId(1)),
+            BTreeMap::from([("slice_sizes".to_owned(), format!("1,{n}"))]),
+        );
+        let leading = BTreeMap::from([
+            ("start_indices".to_owned(), "0,0".to_owned()),
+            ("limit_indices".to_owned(), format!("{k},{k}")),
+        ]);
+        let factors = builder.emit_unary_params(Primitive::Slice, packed.clone(), leading.clone());
+        let direction = builder.emit_unary_params(Primitive::Slice, Atom::Var(permuted), leading);
+        let lower_params = BTreeMap::from([
+            ("lower".to_owned(), "true".to_owned()),
+            ("unit_diagonal".to_owned(), "true".to_owned()),
+        ]);
+        let upper_params = BTreeMap::from([("lower".to_owned(), "false".to_owned())]);
+        let strict_lower =
+            builder.emit_triangular_mask(Atom::Var(factors), Atom::Var(factors), &lower_params);
+        let diagonal = builder.emit_diagonal_mask(k);
+        let lower = builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(diagonal),
+            builder.const_atom(1.0),
+            Atom::Var(strict_lower),
+        );
+        let upper =
+            builder.emit_triangular_mask(Atom::Var(factors), Atom::Var(factors), &upper_params);
+        let left_solved = builder.emit_binary_params(
+            Primitive::TriangularSolve,
+            Atom::Var(factors),
+            Atom::Var(direction),
+            lower_params.clone(),
+        );
+        // Right solve X U = B as U^T X^T = B^T. These are plain
+        // transposes, including for complex holomorphic LU derivatives.
+        let right_solve = |builder: &mut SymbolicJaxprBuilder, rhs: Atom| {
+            let transposed = builder.emit_unary(Primitive::Transpose, rhs);
+            let solution = builder.emit_binary_params(
+                Primitive::TriangularSolve,
+                Atom::Var(factors),
+                Atom::Var(transposed),
+                BTreeMap::from([
+                    ("lower".to_owned(), "false".to_owned()),
+                    ("transpose_a".to_owned(), "true".to_owned()),
+                ]),
+            );
+            builder.emit_unary(Primitive::Transpose, Atom::Var(solution))
+        };
+        let normalized = right_solve(&mut builder, Atom::Var(left_solved));
+        let lower_rotation = builder.emit_triangular_mask(
+            Atom::Var(normalized),
+            Atom::Var(normalized),
+            &lower_params,
+        );
+        let upper_rotation = builder.emit_triangular_mask(
+            Atom::Var(normalized),
+            Atom::Var(normalized),
+            &upper_params,
+        );
+        let d_lower =
+            builder.emit_binary(Primitive::Dot, Atom::Var(lower), Atom::Var(lower_rotation));
+        let d_upper =
+            builder.emit_binary(Primitive::Dot, Atom::Var(upper_rotation), Atom::Var(upper));
+        let leading_tangent =
+            builder.emit_binary(Primitive::Add, Atom::Var(d_lower), Atom::Var(d_upper));
+        if m == n {
+            leading_tangent
+        } else {
+            let trailing = BTreeMap::from([
+                (
+                    "start_indices".to_owned(),
+                    if m > n {
+                        format!("{k},0")
+                    } else {
+                        format!("0,{k}")
+                    },
+                ),
+                ("limit_indices".to_owned(), format!("{m},{n}")),
+            ]);
+            let tail_factor = builder.emit_unary_params(Primitive::Slice, packed, trailing.clone());
+            let tail_direction =
+                builder.emit_unary_params(Primitive::Slice, Atom::Var(permuted), trailing);
+            let tail_tangent = if m > n {
+                // dL2 = (P dA2 - L2 dU1) U1^-1.
+                let product =
+                    builder.emit_binary(Primitive::Dot, Atom::Var(tail_factor), Atom::Var(d_upper));
+                let residual = builder.emit_binary(
+                    Primitive::Sub,
+                    Atom::Var(tail_direction),
+                    Atom::Var(product),
+                );
+                right_solve(&mut builder, Atom::Var(residual))
+            } else {
+                // dU2 = L1^-1 (P dA2 - dL1 U2).
+                let product =
+                    builder.emit_binary(Primitive::Dot, Atom::Var(d_lower), Atom::Var(tail_factor));
+                let residual = builder.emit_binary(
+                    Primitive::Sub,
+                    Atom::Var(tail_direction),
+                    Atom::Var(product),
+                );
+                builder.emit_binary_params(
+                    Primitive::TriangularSolve,
+                    Atom::Var(factors),
+                    Atom::Var(residual),
+                    lower_params,
+                )
+            };
+            builder.emit(
+                Primitive::Concatenate,
+                smallvec::smallvec![Atom::Var(leading_tangent), Atom::Var(tail_tangent)],
+                BTreeMap::from([(
+                    "dimension".to_owned(),
+                    if m > n { "0" } else { "1" }.to_owned(),
+                )]),
+            )
+        }
+    };
+    (
+        Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![output],
+            builder.equations,
+        ),
+        avals,
+    )
+}
+
+fn emit_lu_pullback(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    seed: VarId,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<VarId, AdError> {
+    let input = symbolic_lu_matrix(equation, var_avals)?;
+    let (linearization, avals) = lu_linearization(&input);
+    // Only dA is transposed. The factors remain differentiable residuals for
+    // higher orders, and the discrete permutation never receives a tangent.
+    let pullback = build_vjp_jaxpr_with_avals(&linearization, &[2], &avals)?;
+    let zero = builder.emit_zeros_like(equation.inputs[0].clone());
+    Ok(builder.emit_inline(
+        &pullback,
+        &[
+            Atom::Var(equation.outputs[0]),
+            Atom::Var(equation.outputs[2]),
+            Atom::Var(zero),
+            Atom::Var(seed),
+        ],
+    )?[0])
+}
+
+fn evaluate_lu_derivative(
+    inputs: &[Value],
+    outputs: &[Value],
+    seeds: &[Value],
+    params: &BTreeMap<String, String>,
+    reverse: bool,
+) -> Result<Vec<Value>, AdError> {
+    require_input_arity(inputs, 1)?;
+    if outputs.len() != 3 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Lu,
+            expected: 3,
+            actual: outputs.len(),
+        });
+    }
+    if reverse {
+        if seeds.is_empty() || seeds.len() > 3 {
+            return Err(AdError::CotangentArity {
+                primitive: Primitive::Lu,
+                expected_at_least: 1,
+                actual: seeds.len(),
+            });
+        }
+    } else {
+        require_input_arity(seeds, 1)?;
+    }
+    let primal = if reverse { &outputs[0] } else { &inputs[0] };
+    if seeds[0].dtype() != primal.dtype()
+        || seeds[0].as_tensor().map(|tensor| &tensor.shape)
+            != primal.as_tensor().map(|tensor| &tensor.shape)
+    {
+        return Err(AdError::EvalFailed(
+            "LU derivative seed must match the primal shape and dtype".to_owned(),
+        ));
+    }
+    let arguments = [inputs, outputs, &seeds[..1]].concat();
+    let avals = symbolic_input_avals(&arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| (VarId(index as u32), aval))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive: Primitive::Lu,
+        inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+        outputs: smallvec::smallvec![VarId(1), VarId(2), VarId(3)],
+        params: params.clone(),
+        sub_jaxprs: vec![],
+        effects: vec![],
+    };
+    let input = symbolic_lu_matrix(&equation, Some(&avals))?;
+    if is_zero_value(&seeds[0]) {
+        return Ok(if reverse {
+            vec![zeros_like(&inputs[0])]
+        } else {
+            outputs.iter().map(zeros_like).collect()
+        });
+    }
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    builder.const_dtype = Some(input.dtype);
+    let outvars = if reverse {
+        vec![emit_lu_pullback(
+            &mut builder,
+            &equation,
+            VarId(4),
+            Some(&avals),
+        )?]
+    } else {
+        emit_symbolic_jvp_equation(
+            &mut builder,
+            &equation,
+            &|_, _| Atom::Var(VarId(4)),
+            Some(&avals),
+        )?
+    };
+    let program = Jaxpr::new(
+        (0..arguments.len() as u32).map(VarId).collect(),
+        vec![],
+        outvars,
+        builder.equations,
+    );
+    forward_with_tape(&program, &arguments).map(|(values, _, _)| values)
+}
+
 /// Keep the reduced QR linearization in ordinary IR so eager, reverse, and
 /// higher-order transforms share the same real and complex rules. Tall inputs
 /// require full column rank; wide inputs require a nonsingular leading block.
@@ -17361,6 +17253,20 @@ fn emit_symbolic_jvp_equation(
 
     if eqn.primitive == Primitive::Qr {
         return emit_symbolic_qr_jvp(builder, eqn, t(0), var_avals);
+    }
+
+    if eqn.primitive == Primitive::Lu {
+        let input = symbolic_lu_matrix(eqn, var_avals)?;
+        let (linearization, _) = lu_linearization(&input);
+        let mut outputs = builder.emit_inline(
+            &linearization,
+            &[Atom::Var(p_out[0]), Atom::Var(p_out[2]), t(0)],
+        )?;
+        outputs.extend([
+            builder.emit_zeros_like(Atom::Var(p_out[1])),
+            builder.emit_zeros_like(Atom::Var(p_out[2])),
+        ]);
+        return Ok(outputs);
     }
 
     if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
@@ -18531,6 +18437,13 @@ fn emit_symbolic_vjp_outputs(
             return Ok(vec![None]);
         }
         return emit_symbolic_qr_vjp(builder, eqn, output_cotangents, var_avals);
+    }
+
+    if eqn.primitive == Primitive::Lu {
+        let Some(seed) = output_cotangents[0].filter(|_| need_input[0]) else {
+            return Ok(vec![None]);
+        };
+        return Ok(vec![Some(emit_lu_pullback(builder, eqn, seed, var_avals)?)]);
     }
 
     if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
