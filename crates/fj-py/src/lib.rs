@@ -14,6 +14,106 @@ use fj_core::{DType, Jaxpr, Literal, ProgramSpec, Shape, TensorValue, Value, bui
 
 const ARRAY_API_VERSION: &str = "2024.12";
 
+pyo3::create_exception!(frankenjax, ExecutionError, pyo3::exceptions::PyRuntimeError);
+pyo3::create_exception!(frankenjax, CancelledError, ExecutionError);
+pyo3::create_exception!(frankenjax, DeadlineExceededError, ExecutionError);
+pyo3::create_exception!(frankenjax, CheckpointBudgetExceededError, ExecutionError);
+
+/// A shared cooperative cancellation signal, safe to use from another Python thread.
+#[pyclass(name = "CancellationToken", frozen)]
+#[derive(Clone, Default)]
+struct PyCancellationToken {
+    inner: fj_core::CancellationToken,
+}
+
+#[pymethods]
+impl PyCancellationToken {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[pyo3(signature = (reason="cancelled by caller"))]
+    fn cancel(&self, reason: &str) {
+        self.inner.cancel(reason);
+    }
+
+    fn reset(&self) {
+        self.inner.reset();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    #[getter]
+    fn reason(&self) -> Option<String> {
+        self.inner.reason()
+    }
+}
+
+/// Limits shared by calls using this context. A timeout starts at construction;
+/// a checkpoint budget is consumed across calls, including nested calls.
+#[pyclass(name = "ExecutionContext", frozen)]
+#[derive(Clone)]
+struct PyExecutionContext {
+    inner: fj_core::ExecutionContext,
+}
+
+#[pymethods]
+impl PyExecutionContext {
+    #[new]
+    #[pyo3(signature = (token=None, *, timeout=None, checkpoint_budget=None))]
+    fn new(
+        token: Option<&PyCancellationToken>,
+        timeout: Option<f64>,
+        checkpoint_budget: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut inner = token.map_or_else(fj_core::ExecutionContext::default, |token| {
+            fj_core::ExecutionContext::new(token.inner.clone())
+        });
+        if let Some(seconds) = timeout {
+            let duration = std::time::Duration::try_from_secs_f64(seconds)
+                .map_err(|_| value_error("timeout must be finite and nonnegative seconds"))?;
+            let deadline = std::time::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| value_error("timeout exceeds the supported deadline range"))?;
+            inner = inner.with_deadline(deadline);
+        }
+        if let Some(budget) = checkpoint_budget {
+            if budget.is_instance_of::<PyBool>() || !budget.is_instance_of::<PyInt>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "checkpoint_budget must be a nonnegative integer",
+                ));
+            }
+            let budget = budget.extract::<u64>().map_err(|_| {
+                value_error("checkpoint_budget must be between 0 and 18446744073709551615")
+            })?;
+            inner = inner.with_checkpoint_budget(budget);
+        }
+        Ok(Self { inner })
+    }
+}
+
+/// Call a function with cooperative execution limits on this thread. Nested
+/// scopes retain every parent limit, and exceptions always restore the scope.
+/// Tracing and shape inference do not consume numerical execution checkpoints.
+#[pyfunction(name = "with_execution_context", signature = (context, function, /, *args, **kwargs))]
+fn py_with_execution_context(
+    context: &PyExecutionContext,
+    function: &Bound<'_, PyAny>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    if !function.is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "function must be callable",
+        ));
+    }
+    let context = context.inner.clone();
+    fj_core::with_execution_context(&context, || function.call(args, kwargs).map(Bound::unbind))
+}
+
 #[pyclass]
 #[derive(Clone)]
 struct PyJaxpr {
@@ -4242,7 +4342,6 @@ impl PyValue {
     }
 }
 
-#[pymethods]
 impl PyCheckpoint {
     fn call(&self, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_args = py_values_to_rust(args);
@@ -4269,6 +4368,28 @@ impl PyCheckpoint {
             .map(|(values, grads)| (py_values_from_rust(values), py_values_from_rust(grads)))
             .map_err(runtime_error)
     }
+}
+
+#[pymethods]
+impl PyCheckpoint {
+    #[pyo3(name = "call")]
+    fn py_call(&self, py: Python<'_>, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        py.allow_threads(|| self.call(args))
+    }
+
+    #[pyo3(name = "grad")]
+    fn py_grad(&self, py: Python<'_>, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        py.allow_threads(|| self.grad(args))
+    }
+
+    #[pyo3(name = "value_and_grad")]
+    fn py_value_and_grad(
+        &self,
+        py: Python<'_>,
+        args: Vec<PyValue>,
+    ) -> PyResult<(Vec<PyValue>, Vec<PyValue>)> {
+        py.allow_threads(|| self.value_and_grad(args))
+    }
 
     fn memory_savings_entries(&self) -> usize {
         self.inner.memory_savings_entries()
@@ -4282,7 +4403,6 @@ impl PyCheckpoint {
     }
 }
 
-#[pymethods]
 impl PyVjpPullback {
     fn call(&self, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_cotangents = py_values_to_rust(cotangents);
@@ -4291,9 +4411,17 @@ impl PyVjpPullback {
             .map(py_values_from_rust)
             .map_err(runtime_error)
     }
+}
 
-    fn __call__(&self, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
-        self.call(cotangents)
+#[pymethods]
+impl PyVjpPullback {
+    #[pyo3(name = "call")]
+    fn py_call(&self, py: Python<'_>, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        py.allow_threads(|| self.call(cotangents))
+    }
+
+    fn __call__(&self, py: Python<'_>, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        self.py_call(py, cotangents)
     }
 
     fn __repr__(&self) -> String {
@@ -4335,7 +4463,9 @@ impl PyTreeVjpPullback {
                 .into_iter()
                 .map(PythonTraceInput::into_value)
                 .collect::<PyResult<Vec<_>>>()?;
-            let outputs = tape.backward_multi(&cotangents).map_err(runtime_error)?;
+            let outputs = py
+                .allow_threads(|| tape.backward_multi(&cotangents))
+                .map_err(runtime_error)?;
             check_debug_nans_infs(&outputs)?;
             python_value_leaves(py, py_values_from_rust(outputs))?
         };
@@ -4359,7 +4489,6 @@ impl PyTreeVjpPullback {
     }
 }
 
-#[pymethods]
 impl PyLinearizedJvp {
     fn call(&self, tangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_tangents = py_values_to_rust(tangents);
@@ -4373,9 +4502,17 @@ impl PyLinearizedJvp {
             .map(|result| py_values_from_rust(result.tangents))
             .map_err(runtime_error)
     }
+}
 
-    fn __call__(&self, tangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
-        self.call(tangents)
+#[pymethods]
+impl PyLinearizedJvp {
+    #[pyo3(name = "call")]
+    fn py_call(&self, py: Python<'_>, tangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        py.allow_threads(|| self.call(tangents))
+    }
+
+    fn __call__(&self, py: Python<'_>, tangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+        self.py_call(py, tangents)
     }
 
     fn __repr__(&self) -> String {
@@ -4437,7 +4574,9 @@ impl PyTreeLinearizedJvp {
                 .into_iter()
                 .map(PythonTraceInput::into_value)
                 .collect::<PyResult<Vec<_>>>()?;
-            let outputs = tape.pushforward(&tangents).map_err(runtime_error)?;
+            let outputs = py
+                .allow_threads(|| tape.pushforward(&tangents))
+                .map_err(runtime_error)?;
             check_debug_nans_infs(&outputs)?;
             python_value_leaves(py, py_values_from_rust(outputs))?
         };
@@ -4502,7 +4641,7 @@ impl PyTreeLinearTranspose {
             );
             python_value_leaves(
                 py,
-                py_values_from_rust(execute_jaxpr_with_scopes(self.program.clone(), operands)?),
+                py_values_from_rust(execute_python_jaxpr(py, self.program.clone(), operands)?),
             )?
         };
         self.inputs.rebuild(py, &mut outputs.into_iter())
@@ -4525,14 +4664,29 @@ impl PyTreeLinearTranspose {
     }
 }
 
-#[pymethods]
 impl PyForwardPass {
     fn call(&self, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
         vjp_outputs_and_pullback(&self.jaxpr, args)
     }
+}
 
-    fn __call__(&self, args: Vec<PyValue>) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
-        self.call(args)
+#[pymethods]
+impl PyForwardPass {
+    #[pyo3(name = "call")]
+    fn py_call(
+        &self,
+        py: Python<'_>,
+        args: Vec<PyValue>,
+    ) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
+        py.allow_threads(|| self.call(args))
+    }
+
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        args: Vec<PyValue>,
+    ) -> PyResult<(Vec<PyValue>, PyVjpPullback)> {
+        self.py_call(py, args)
     }
 
     fn __repr__(&self) -> String {
@@ -4540,18 +4694,31 @@ impl PyForwardPass {
     }
 }
 
-#[pymethods]
 impl PyBackwardPass {
     fn call(&self, residuals: &PyVjpPullback, cotangents: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         residuals.call(cotangents)
     }
+}
 
-    fn __call__(
+#[pymethods]
+impl PyBackwardPass {
+    #[pyo3(name = "call")]
+    fn py_call(
         &self,
+        py: Python<'_>,
         residuals: &PyVjpPullback,
         cotangents: Vec<PyValue>,
     ) -> PyResult<Vec<PyValue>> {
-        self.call(residuals, cotangents)
+        py.allow_threads(|| self.call(residuals, cotangents))
+    }
+
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        residuals: &PyVjpPullback,
+        cotangents: Vec<PyValue>,
+    ) -> PyResult<Vec<PyValue>> {
+        self.py_call(py, residuals, cotangents)
     }
 
     fn __repr__(&self) -> String {
@@ -6175,11 +6342,84 @@ fn vjp_outputs_and_pullback(
     Ok((py_values_from_rust(outputs), PyVjpPullback { tape }))
 }
 
-fn runtime_error(error: impl ToString) -> PyErr {
+fn execution_error_to_py(error: &fj_core::ExecutionError) -> PyErr {
+    let message = error.to_string();
+    let exception = match error {
+        fj_core::ExecutionError::Cancelled { .. } => CancelledError::new_err(message),
+        fj_core::ExecutionError::DeadlineExceeded => DeadlineExceededError::new_err(message),
+        fj_core::ExecutionError::CheckpointBudgetExceeded { .. } => {
+            CheckpointBudgetExceededError::new_err(message)
+        }
+    };
+    // This error may be created during a detached numerical call. Reacquire the
+    // GIL only to attach structured cause data, then let allow_threads restore it.
+    Python::with_gil(|py| {
+        let attached = match error {
+            fj_core::ExecutionError::Cancelled { reason } => {
+                exception.value(py).setattr("reason", reason)
+            }
+            fj_core::ExecutionError::CheckpointBudgetExceeded { limit } => {
+                exception.value(py).setattr("limit", *limit)
+            }
+            fj_core::ExecutionError::DeadlineExceeded => Ok(()),
+        };
+        match attached {
+            Ok(()) => exception,
+            Err(error) => error,
+        }
+    })
+}
+
+fn interpreter_interruption(
+    error: &fj_interpreters::InterpreterError,
+) -> Option<&fj_core::ExecutionError> {
+    match error {
+        fj_interpreters::InterpreterError::ExecutionInterrupted(error)
+        | fj_interpreters::InterpreterError::Primitive(fj_lax::EvalError::ExecutionInterrupted(
+            error,
+        )) => Some(error),
+        _ => None,
+    }
+}
+
+fn runtime_error(error: impl ToString + 'static) -> PyErr {
+    let typed = &error as &dyn std::any::Any;
+    let interruption = if let Some(error) = typed.downcast_ref::<fj_core::ExecutionError>() {
+        Some(error)
+    } else if let Some(fj_api::ApiError::ExecutionInterrupted(error)) =
+        typed.downcast_ref::<fj_api::ApiError>()
+    {
+        Some(error)
+    } else if let Some(fj_ad::AdError::ExecutionInterrupted(error)) =
+        typed.downcast_ref::<fj_ad::AdError>()
+    {
+        Some(error)
+    } else if let Some(error) = typed.downcast_ref::<fj_interpreters::InterpreterError>() {
+        interpreter_interruption(error)
+    } else if let Some(
+        fj_api::StagingError::KnownEval(error) | fj_api::StagingError::UnknownEval(error),
+    ) = typed.downcast_ref::<fj_api::StagingError>()
+    {
+        interpreter_interruption(error)
+    } else if let Some(fj_lax::EvalError::ExecutionInterrupted(error)) =
+        typed.downcast_ref::<fj_lax::EvalError>()
+    {
+        Some(error)
+    } else {
+        None
+    };
+    if let Some(error) = interruption {
+        return execution_error_to_py(error);
+    }
     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(error.to_string())
 }
 
-fn value_error(error: impl ToString) -> PyErr {
+fn value_error(error: impl ToString + 'static) -> PyErr {
+    if let Some(fj_lax::EvalError::ExecutionInterrupted(error)) =
+        (&error as &dyn std::any::Any).downcast_ref::<fj_lax::EvalError>()
+    {
+        return execution_error_to_py(error);
+    }
     PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
 }
 
@@ -7736,6 +7976,12 @@ fn check_debug_nans_infs(outputs: &[Value]) -> PyResult<()> {
     Ok(())
 }
 
+/// Numerical evaluation stays on this thread (retaining scoped limits) while
+/// releasing the GIL. Python tracing and output-tree callbacks run outside it.
+fn execute_python_jaxpr(py: Python<'_>, jaxpr: Jaxpr, args: Vec<Value>) -> PyResult<Vec<Value>> {
+    py.allow_threads(move || execute_jaxpr_with_scopes(jaxpr, args))
+}
+
 fn execute_jaxpr_with_scopes(jaxpr: Jaxpr, args: Vec<Value>) -> PyResult<Vec<Value>> {
     if active_scope_bool("no_execution", false) {
         return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
@@ -8536,6 +8782,7 @@ fn make_jaxpr_add_one() -> PyJaxpr {
     PyJaxpr::from_jaxpr(build_program(ProgramSpec::AddOne))
 }
 
+#[cfg(test)]
 fn jit(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
     let rust_args = py_values_to_rust(args);
     execute_jaxpr_with_scopes(jaxpr.inner.clone(), rust_args).map(py_values_from_rust)
@@ -8552,7 +8799,11 @@ fn py_jit_tree(
 ) -> PyResult<Py<PyAny>> {
     let args = PythonCallArgs::from_python(args)?;
     let jaxpr = resolve_python_tree_target(py, target, &args)?;
-    let values = jit(&jaxpr, args.leaves)?;
+    let values = py_values_from_rust(execute_python_jaxpr(
+        py,
+        jaxpr.inner.clone(),
+        py_values_to_rust(args.leaves),
+    )?);
     render_python_outputs(py, &jaxpr, values)
 }
 
@@ -8736,9 +8987,10 @@ fn _jit_cached(
         entry
     };
     let entry = entry.borrow(py);
-    let outputs = entry
-        .executable
-        .call(py_values_to_rust(args.leaves))
+    let executable = &entry.executable;
+    let values = py_values_to_rust(args.leaves);
+    let outputs = py
+        .allow_threads(|| executable.call(values))
         .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     let leaves = python_value_leaves(py, py_values_from_rust(outputs))?;
@@ -8811,7 +9063,8 @@ fn py_jvp(
         let primals = primals.extract::<Vec<PyValue>>()?;
         let tangents = tangents.extract::<Vec<PyValue>>()?;
         let jaxpr = resolve_target_to_jaxpr(py, target, Some(&primals))?;
-        return Ok(jvp(&PyJaxpr::from_jaxpr(jaxpr), primals, tangents)?
+        return Ok(py
+            .allow_threads(move || jvp(&PyJaxpr::from_jaxpr(jaxpr), primals, tangents))?
             .into_pyobject(py)?
             .into_any()
             .unbind());
@@ -8945,7 +9198,7 @@ fn py_jvp(
             .collect::<PyResult<Vec<_>>>()?;
         python_value_leaves(
             py,
-            py_values_from_rust(execute_jaxpr_with_scopes(program, values)?),
+            py_values_from_rust(execute_python_jaxpr(py, program, values)?),
         )?
     };
     let count = output_tree.num_leaves();
@@ -9142,7 +9395,8 @@ fn py_vjp(
     if !target.is_callable() {
         let args = args.extract::<Vec<PyValue>>()?;
         let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-        return Ok(vjp(&PyJaxpr::from_jaxpr(jaxpr), args)?
+        return Ok(py
+            .allow_threads(move || vjp(&PyJaxpr::from_jaxpr(jaxpr), args))?
             .into_pyobject(py)?
             .into_any()
             .unbind());
@@ -9154,9 +9408,11 @@ fn py_vjp(
             None,
         )
     } else {
-        let (outputs, tape) =
-            fj_ad::record_vjp_tape(&derivative.jaxpr, &derivative.primal_values()?)
-                .map_err(runtime_error)?;
+        let jaxpr = &derivative.jaxpr;
+        let primals = derivative.primal_values()?;
+        let (outputs, tape) = py
+            .allow_threads(|| fj_ad::record_vjp_tape(jaxpr, &primals))
+            .map_err(runtime_error)?;
         check_debug_nans_infs(&outputs)?;
         (
             python_value_leaves(py, py_values_from_rust(outputs))?,
@@ -9394,7 +9650,9 @@ fn py_linear_transpose(
     if !target.is_callable() {
         let args = args.extract::<Vec<PyValue>>()?;
         let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-        return Ok(Py::new(py, linear_transpose(&PyJaxpr::from_jaxpr(jaxpr), args)?)?.into_any());
+        let pullback =
+            py.allow_threads(move || linear_transpose(&PyJaxpr::from_jaxpr(jaxpr), args))?;
+        return Ok(Py::new(py, pullback)?.into_any());
     }
     if active_scope_bool("no_tracing", false) {
         return Err(runtime_error(
@@ -9482,7 +9740,8 @@ fn py_linearize(
     if !target.is_callable() {
         let args = args.extract::<Vec<PyValue>>()?;
         let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-        return Ok(linearize(&PyJaxpr::from_jaxpr(jaxpr), args)?
+        return Ok(py
+            .allow_threads(move || linearize(&PyJaxpr::from_jaxpr(jaxpr), args))?
             .into_pyobject(py)?
             .into_any()
             .unbind());
@@ -9494,9 +9753,11 @@ fn py_linearize(
             None,
         )
     } else {
-        let (outputs, tape) =
-            fj_ad::linearize_jaxpr(&derivative.jaxpr, &derivative.primal_values()?)
-                .map_err(runtime_error)?;
+        let jaxpr = &derivative.jaxpr;
+        let primals = derivative.primal_values()?;
+        let (outputs, tape) = py
+            .allow_threads(|| fj_ad::linearize_jaxpr(jaxpr, &primals))
+            .map_err(runtime_error)?;
         check_debug_nans_infs(&outputs)?;
         (
             python_value_leaves(py, py_values_from_rust(outputs))?,
@@ -10179,8 +10440,9 @@ fn py_vmap(
     if let Some(size) = axis_size {
         mapped = mapped.with_axis_size(size);
     }
-    let outputs = mapped
-        .call(py_values_to_rust(args))
+    let args = py_values_to_rust(args);
+    let outputs = py
+        .allow_threads(|| mapped.call(args))
         .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     Ok(py_values_from_rust(outputs))
@@ -10216,11 +10478,14 @@ fn py_pmap(
     devices: Option<usize>,
 ) -> PyResult<Vec<PyValue>> {
     if let Ok(py_jaxpr) = target.extract::<PyRef<'_, PyJaxpr>>() {
-        return pmap_with_devices(&py_jaxpr, args, devices);
+        let jaxpr = py_jaxpr.inner.clone();
+        return py
+            .allow_threads(move || pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, devices));
     }
     if let Ok(name) = target.extract::<String>() {
-        let jaxpr = make_jaxpr(&name)?;
-        return pmap_with_devices(&jaxpr, args, devices);
+        let jaxpr = make_jaxpr(&name)?.inner;
+        return py
+            .allow_threads(move || pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, devices));
     }
     if let Some(num_devices) = devices {
         let mut unbatched_args = Vec::with_capacity(args.len());
@@ -10238,10 +10503,12 @@ fn py_pmap(
         let jaxpr = fj_api::with_pmap_trace_context(axis_size, || {
             resolve_target_to_jaxpr(py, target, Some(&unbatched_args))
         })?;
-        return pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, Some(num_devices));
+        return py.allow_threads(move || {
+            pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, Some(num_devices))
+        });
     }
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, None)
+    py.allow_threads(move || pmap_with_devices(&PyJaxpr::from_jaxpr(jaxpr), args, None))
 }
 
 fn value_and_grad_with_argnums(
@@ -10611,7 +10878,7 @@ fn _vmap_callable(
             .collect::<PyResult<Vec<_>>>()?;
         python_value_leaves(
             py,
-            py_values_from_rust(execute_jaxpr_with_scopes(program, values)?),
+            py_values_from_rust(execute_python_jaxpr(py, program, values)?),
         )?
     };
     output_tree.rebuild(py, &mut outputs.into_iter())
@@ -10757,7 +11024,7 @@ fn _grad_callable(
             .into_iter()
             .map(PythonTraceInput::into_value)
             .collect::<PyResult<Vec<_>>>()?;
-        let outputs = execute_jaxpr_with_scopes(program, values)?;
+        let outputs = execute_python_jaxpr(py, program, values)?;
         python_value_leaves(py, py_values_from_rust(outputs))?
     };
     let mut outputs = outputs.into_iter();
@@ -11112,7 +11379,7 @@ fn _jacobian_callable(
             .collect::<PyResult<Vec<_>>>()?;
         python_value_leaves(
             py,
-            py_values_from_rust(execute_jaxpr_with_scopes(program, inputs)?),
+            py_values_from_rust(execute_python_jaxpr(py, program, inputs)?),
         )?
     };
     let mut outputs = outputs.into_iter();
@@ -11168,7 +11435,11 @@ fn differentiate_python_tree(
     let (values, grads) = if leaf_argnums.is_empty() {
         // An empty parameter tree (or explicit argnums=[]) has no cotangent
         // leaves. Do not pass [] to Rust's argnums API, where it means default.
-        let values = jit(&jaxpr, args.leaves)?;
+        let values = py_values_from_rust(execute_python_jaxpr(
+            py,
+            jaxpr.inner.clone(),
+            py_values_to_rust(args.leaves),
+        )?);
         let objective = values
             .first()
             .ok_or_else(|| value_error("missing objective output"))?;
@@ -11180,7 +11451,14 @@ fn differentiate_python_tree(
         // The Rust default already returns every leaf gradient in input order;
         // keep its compiled path available when that is exactly the selection.
         let all_leaves = leaf_argnums.iter().copied().eq(0..args.leaves.len());
-        value_and_grad_with_argnums(&jaxpr, args.leaves, (!all_leaves).then_some(leaf_argnums))?
+        let program = jaxpr.inner.clone();
+        py.allow_threads(move || {
+            value_and_grad_with_argnums(
+                &PyJaxpr::from_jaxpr(program),
+                args.leaves,
+                (!all_leaves).then_some(leaf_argnums),
+            )
+        })?
     };
     let mut leaves = python_value_leaves(py, grads)?.into_iter();
     let gradients = selected
@@ -11264,7 +11542,7 @@ fn jacobian(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
 #[pyfunction(name = "jacobian")]
 fn py_jacobian(py: Python<'_>, target: &Bound<'_, PyAny>, args: Vec<PyValue>) -> PyResult<PyValue> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    jacobian(&PyJaxpr::from_jaxpr(jaxpr), args)
+    py.allow_threads(move || jacobian(&PyJaxpr::from_jaxpr(jaxpr), args))
 }
 
 fn jacrev(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
@@ -11279,7 +11557,7 @@ fn jacrev(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
 #[pyfunction(name = "jacrev")]
 fn py_jacrev(py: Python<'_>, target: &Bound<'_, PyAny>, args: Vec<PyValue>) -> PyResult<PyValue> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    jacrev(&PyJaxpr::from_jaxpr(jaxpr), args)
+    py.allow_threads(move || jacrev(&PyJaxpr::from_jaxpr(jaxpr), args))
 }
 
 fn jacfwd(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
@@ -11294,7 +11572,7 @@ fn jacfwd(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
 #[pyfunction(name = "jacfwd")]
 fn py_jacfwd(py: Python<'_>, target: &Bound<'_, PyAny>, args: Vec<PyValue>) -> PyResult<PyValue> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    jacfwd(&PyJaxpr::from_jaxpr(jaxpr), args)
+    py.allow_threads(move || jacfwd(&PyJaxpr::from_jaxpr(jaxpr), args))
 }
 
 fn hessian(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
@@ -11309,7 +11587,7 @@ fn hessian(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
 #[pyfunction(name = "hessian")]
 fn py_hessian(py: Python<'_>, target: &Bound<'_, PyAny>, args: Vec<PyValue>) -> PyResult<PyValue> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    hessian(&PyJaxpr::from_jaxpr(jaxpr), args)
+    py.allow_threads(move || hessian(&PyJaxpr::from_jaxpr(jaxpr), args))
 }
 
 fn symbolic_hessian(jaxpr: &PyJaxpr, args: Vec<PyValue>) -> PyResult<PyValue> {
@@ -11326,7 +11604,7 @@ fn py_symbolic_hessian(
     args: Vec<PyValue>,
 ) -> PyResult<PyValue> {
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&args))?;
-    symbolic_hessian(&PyJaxpr::from_jaxpr(jaxpr), args)
+    py.allow_threads(move || symbolic_hessian(&PyJaxpr::from_jaxpr(jaxpr), args))
 }
 
 #[pyfunction(name = "hvp")]
@@ -11339,7 +11617,9 @@ fn py_hvp(
     let jaxpr = resolve_target_to_jaxpr(py, target, Some(&primals))?;
     let rust_primals = py_values_to_rust(primals);
     let rust_tangents = py_values_to_rust(tangents);
-    let outputs = fj_api::hvp(&jaxpr, &rust_primals, &rust_tangents).map_err(runtime_error)?;
+    let outputs = py
+        .allow_threads(|| fj_api::hvp(&jaxpr, &rust_primals, &rust_tangents))
+        .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     Ok(py_values_from_rust(outputs))
 }
@@ -11421,10 +11701,11 @@ struct PyStagedProgram {
 
 #[pymethods]
 impl PyStagedProgram {
-    fn execute(&self, dynamic_args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
+    fn execute(&self, py: Python<'_>, dynamic_args: Vec<PyValue>) -> PyResult<Vec<PyValue>> {
         let rust_args = py_values_to_rust(dynamic_args);
-        let outputs = fj_api::execute_staged(&self.inner, &rust_args)
-            .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
+        let outputs = py
+            .allow_threads(|| fj_api::execute_staged(&self.inner, &rust_args))
+            .map_err(runtime_error)?;
         check_debug_nans_infs(&outputs)?;
         Ok(py_values_from_rust(outputs))
     }
@@ -11469,17 +11750,19 @@ fn py_stage_jaxpr(
 ) -> PyResult<PyStagedProgram> {
     let jaxpr = resolve_target_to_jaxpr(py, target, example_args.as_deref())?;
     let rust_known = py_values_to_rust(known_args);
-    let staged = fj_api::stage_jaxpr(&jaxpr, &unknowns, &rust_known)
-        .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
+    let staged = py
+        .allow_threads(|| fj_api::stage_jaxpr(&jaxpr, &unknowns, &rust_known))
+        .map_err(runtime_error)?;
     Ok(PyStagedProgram { inner: staged })
 }
 
 #[pyfunction(name = "execute_staged")]
 fn py_execute_staged(
+    py: Python<'_>,
     staged: &PyStagedProgram,
     dynamic_args: Vec<PyValue>,
 ) -> PyResult<Vec<PyValue>> {
-    staged.execute(dynamic_args)
+    staged.execute(py, dynamic_args)
 }
 
 #[pyfunction(name = "optimize_jaxpr", signature = (target, example_args=None))]
@@ -11964,6 +12247,7 @@ fn random_gamma(key: &Bound<'_, PyAny>, alpha: f64, shape: Vec<u32>) -> PyResult
 // ── Dual-dispatch helpers for nn, linalg, and fft submodules ────────
 
 fn eval_traced_single(
+    py: Python<'_>,
     values: &[Value],
     f: impl FnOnce(&[fj_trace::TracerRef]) -> Result<fj_trace::TracerRef, fj_trace::TraceError>,
 ) -> PyResult<PyValue> {
@@ -11973,9 +12257,11 @@ fn eval_traced_single(
         .collect();
     let closed = fj_trace::make_jaxpr_fallible(|inputs| Ok(vec![f(inputs)?]), in_avals)
         .map_err(trace_error_to_py_err)?;
-    let outputs =
-        fj_interpreters::eval_jaxpr_with_consts(&closed.jaxpr, &closed.const_values, values)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let outputs = py
+        .allow_threads(|| {
+            fj_interpreters::eval_jaxpr_with_consts(&closed.jaxpr, &closed.const_values, values)
+        })
+        .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     outputs
         .into_iter()
@@ -11985,6 +12271,7 @@ fn eval_traced_single(
 }
 
 fn eval_traced_multi(
+    py: Python<'_>,
     values: &[Value],
     f: impl FnOnce(&[fj_trace::TracerRef]) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError>,
 ) -> PyResult<Vec<PyValue>> {
@@ -11993,9 +12280,11 @@ fn eval_traced_multi(
         .map(fj_trace::ShapedArray::from_value)
         .collect();
     let closed = fj_trace::make_jaxpr_fallible(f, in_avals).map_err(trace_error_to_py_err)?;
-    let outputs =
-        fj_interpreters::eval_jaxpr_with_consts(&closed.jaxpr, &closed.const_values, values)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let outputs = py
+        .allow_threads(|| {
+            fj_interpreters::eval_jaxpr_with_consts(&closed.jaxpr, &closed.const_values, values)
+        })
+        .map_err(runtime_error)?;
     check_debug_nans_infs(&outputs)?;
     Ok(py_values_from_rust(outputs))
 }
@@ -12011,7 +12300,7 @@ fn dispatch_unary_op(
     }
     if let Ok(val) = x.extract::<PyRef<'_, PyValue>>() {
         val.ensure_not_deleted()?;
-        let out = eval_traced_single(std::slice::from_ref(&val.inner), |inputs| f(&inputs[0]))?;
+        let out = eval_traced_single(py, std::slice::from_ref(&val.inner), |inputs| f(&inputs[0]))?;
         return Ok(Py::new(py, out)?.into_any());
     }
     Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
@@ -12050,7 +12339,7 @@ fn dispatch_binary_op(
             py_constant_value(a, Some(dtype))?,
             py_constant_value(b, Some(dtype))?,
         ];
-        let out = eval_traced_single(&values, |inputs| f(&inputs[0], &inputs[1]))?;
+        let out = eval_traced_single(py, &values, |inputs| f(&inputs[0], &inputs[1]))?;
         return Ok(Py::new(py, out)?.into_any());
     }
     Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
@@ -12078,7 +12367,7 @@ fn dispatch_array_operands<'py>(
         .iter()
         .map(|obj| py_constant_value(obj.as_ref(), None))
         .collect::<PyResult<Vec<_>>>()?;
-    Ok(Py::new(py, eval_traced_single(&inputs, f)?)?.into_any())
+    Ok(Py::new(py, eval_traced_single(py, &inputs, f)?)?.into_any())
 }
 
 fn dispatch_unary_pair(
@@ -12097,7 +12386,7 @@ fn dispatch_unary_pair(
     }
     if let Ok(val) = x.extract::<PyRef<'_, PyValue>>() {
         val.ensure_not_deleted()?;
-        let mut outs = eval_traced_multi(std::slice::from_ref(&val.inner), |inputs| {
+        let mut outs = eval_traced_multi(py, std::slice::from_ref(&val.inner), |inputs| {
             let (a, b) = f(&inputs[0])?;
             Ok(vec![a, b])
         })?;
@@ -12138,7 +12427,7 @@ fn dispatch_unary_triple(
     }
     if let Ok(val) = x.extract::<PyRef<'_, PyValue>>() {
         val.ensure_not_deleted()?;
-        let mut outs = eval_traced_multi(std::slice::from_ref(&val.inner), |inputs| {
+        let mut outs = eval_traced_multi(py, std::slice::from_ref(&val.inner), |inputs| {
             let (a, b, c) = f(&inputs[0])?;
             Ok(vec![a, b, c])
         })?;
@@ -12318,7 +12607,7 @@ fn py_nn_layer_norm(
         } else {
             false
         };
-        let out = eval_traced_single(&vals, |inputs| {
+        let out = eval_traced_single(py, &vals, |inputs| {
             let w_ref = if has_w { Some(&inputs[1]) } else { None };
             let b_ref = match (has_w, has_b) {
                 (true, true) => Some(&inputs[2]),
@@ -12359,7 +12648,7 @@ fn py_nn_rms_norm(
         } else {
             false
         };
-        let out = eval_traced_single(&vals, |inputs| {
+        let out = eval_traced_single(py, &vals, |inputs| {
             let w_ref = if has_w { Some(&inputs[1]) } else { None };
             fj_api::nn::rms_norm(&inputs[0], axis, eps, w_ref)
         })?;
@@ -12734,7 +13023,7 @@ fn dispatch_python_branches<'py>(
             .map(PythonTraceInput::into_value)
             .collect::<PyResult<Vec<_>>>()?;
         let closed = fj_trace::make_jaxpr_fallible(trace_branches, avals).map_err(map_error)?;
-        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        let outputs = execute_python_jaxpr(py, closed.into_executable_jaxpr(), values)?;
         python_value_leaves(py, py_values_from_rust(outputs))?
     };
     let tree = output_tree
@@ -12822,7 +13111,7 @@ fn execute_python_trace(
             .map(PythonTraceInput::into_value)
             .collect::<PyResult<Vec<_>>>()?;
         let closed = fj_trace::make_jaxpr_fallible(trace_loop, avals).map_err(map_error)?;
-        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        let outputs = execute_python_jaxpr(py, closed.into_executable_jaxpr(), values)?;
         python_value_leaves(py, py_values_from_rust(outputs))
     }
 }
@@ -13298,7 +13587,7 @@ fn py_lax_scan<'py>(
             .map(PythonTraceInput::into_value)
             .collect::<PyResult<Vec<_>>>()?;
         let closed = fj_trace::make_jaxpr_fallible(trace_scan, avals).map_err(map_error)?;
-        let outputs = execute_jaxpr_with_scopes(closed.into_executable_jaxpr(), values)?;
+        let outputs = execute_python_jaxpr(py, closed.into_executable_jaxpr(), values)?;
         python_value_leaves(py, py_values_from_rust(outputs))?
     };
     let tree = output_tree
@@ -13635,6 +13924,20 @@ fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pymodule]
 fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add_class::<PyCancellationToken>()?;
+    m.add_class::<PyExecutionContext>()?;
+    m.add("ExecutionError", py.get_type::<ExecutionError>())?;
+    m.add("CancelledError", py.get_type::<CancelledError>())?;
+    m.add(
+        "DeadlineExceededError",
+        py.get_type::<DeadlineExceededError>(),
+    )?;
+    m.add(
+        "CheckpointBudgetExceededError",
+        py.get_type::<CheckpointBudgetExceededError>(),
+    )?;
+    m.add_function(wrap_pyfunction!(py_with_execution_context, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("__array_api_version__", ARRAY_API_VERSION)?;
     m.add("__version_info__", version_info())?;
@@ -13788,6 +14091,314 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_execution_context_validates_limits_and_restores_nested_scopes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+run = fj.with_execution_context
+token = fj.CancellationToken()
+assert not token.is_cancelled() and token.reason is None
+token.cancel('caller stopped this work')
+assert token.is_cancelled() and token.reason == 'caller stopped this work'
+for invalid in (-1.0, float('nan'), float('inf'), -float('inf'), 1e300):
+    try: fj.ExecutionContext(timeout=invalid)
+    except ValueError: pass
+    else: raise AssertionError(('accepted invalid timeout', invalid))
+for invalid in (-1, 2**64, 1.5, True, '10'):
+    try: fj.ExecutionContext(checkpoint_budget=invalid)
+    except (TypeError, ValueError): pass
+    else: raise AssertionError(('accepted invalid budget', invalid))
+try: run(fj.ExecutionContext(), 7)
+except TypeError: pass
+else: raise AssertionError('accepted a noncallable')
+assert run(fj.ExecutionContext(), lambda x, *, y: (x, y), 3, y=4) == (3, 4)
+assert run(fj.ExecutionContext(), lambda **kw: kw,
+           context=1, function=2, args=3, kwargs=4) == {
+    'context': 1, 'function': 2, 'args': 3, 'kwargs': 4,
+}
+
+compiled = fj.jit(lambda x: x*x + 1)
+assert compiled(3.).item() == 10.
+cancelled = fj.ExecutionContext(token)
+try: run(cancelled, compiled, 3.)
+except fj.CancelledError as error:
+    assert isinstance(error, fj.ExecutionError) and isinstance(error, RuntimeError)
+    assert error.reason == 'caller stopped this work'
+else: raise AssertionError('cancelled cached JIT executed')
+token.reset()
+assert not token.is_cancelled() and token.reason is None
+assert run(cancelled, compiled, 3.).item() == 10.
+try: run(fj.ExecutionContext(timeout=0), compiled, 3.)
+except fj.DeadlineExceededError: pass
+else: raise AssertionError('expired deadline executed')
+
+zero = fj.ExecutionContext(checkpoint_budget=0)
+def nested():
+    try:
+        run(fj.ExecutionContext(), compiled, 3.)
+    except fj.CheckpointBudgetExceededError as error:
+        assert error.limit == 0
+    else: raise AssertionError('child scope discarded its parent budget')
+run(zero, nested)
+def raises():
+    raise LookupError('unchanged Python exception')
+try: run(zero, raises)
+except LookupError as error: assert str(error) == 'unchanged Python exception'
+else: raise AssertionError('Python exception was swallowed')
+assert compiled(4.).item() == 17., 'failed scope leaked onto the caller'
+
+def abstract_only():
+    with fj.no_execution(True):
+        return fj.eval_shape(lambda x: {'value': x*x}, [fj.ShapeDtypeStruct((3,), 'F64')])
+assert run(zero, abstract_only)['value'].shape == (3,)
+assert run(zero, lambda: 'no numerical work') == 'no numerical work'
+try: run(zero, compiled, 3.)
+except fj.CheckpointBudgetExceededError: pass
+else: raise AssertionError('zero budget executed')
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python execution context contract failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_execution_controls_cover_transforms_retained_tapes_and_warm_loops() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+run = fj.with_execution_context
+x = fj.asarray(3.)
+program = fj.make_jaxpr_square()
+compiled = fj.jit(lambda x: x*x)
+assert compiled(x).item() == 9.
+_, pullback = fj.vjp(lambda p: p['x']*p['x'], ({'x': x},))
+_, pushforward = fj.linearize(lambda p: p['x']*p['x'], ({'x': x},))
+_, flat_pullback = fj.vjp(program, [x])
+_, flat_pushforward = fj.linearize(program, [x])
+rematerialized = fj.checkpoint(program)
+staged = fj.stage_jaxpr(program, [True], [], [x])
+token = fj.CancellationToken()
+context = fj.ExecutionContext(token)
+token.cancel('stop all numerical entry points')
+evaluations = (
+    lambda: compiled(x),
+    lambda: fj.jit(program, [x]),
+    lambda: fj.grad(lambda x: x*x)(x),
+    lambda: fj.value_and_grad(program, [x]),
+    lambda: fj.jvp(program, [x], [x]),
+    lambda: fj.vjp(program, [x]),
+    lambda: fj.linearize(program, [x]),
+    lambda: pullback(x),
+    lambda: pushforward(({'x': x},)),
+    lambda: flat_pullback([x]),
+    lambda: flat_pushforward([x]),
+    lambda: fj.jacfwd(lambda x: x*x)(x),
+    lambda: fj.jacrev(lambda x: x*x)(x),
+    lambda: fj.hessian(lambda x: x*x)(x),
+    lambda: fj.hvp(program, [x], [x]),
+    lambda: rematerialized.call([x]),
+    lambda: rematerialized.grad([x]),
+    lambda: staged.execute([x]),
+    lambda: fj.stage_jaxpr(program, [False], [x], [x]),
+    lambda: x.square(),
+    lambda: fj.nn.relu(x),
+)
+for index, evaluate in enumerate(evaluations):
+    try: run(context, evaluate)
+    except fj.CancelledError as error:
+        assert error.reason == 'stop all numerical entry points'
+    else: raise AssertionError(('execution bypass', index))
+token.reset()
+assert run(context, compiled, x).item() == 9.
+assert run(context, pullback, x)[0]['x'].item() == 18.
+assert run(context, pushforward, ({'x': x},)).item() == 18.
+assert run(context, flat_pullback, [x])[0].item() == 18.
+assert run(context, flat_pushforward, [x])[0].item() == 18.
+assert run(context, staged.execute, [x])[0].item() == 9.
+known = run(context, fj.stage_jaxpr, program, [False], [x], [x])
+assert known.known_outputs()[0].item() == 9.
+
+count = fj.jit(lambda n: fj.lax.while_loop(lambda i: i < n, lambda i: i + 1, 0))
+assert count(3).item() == 3
+budget = fj.ExecutionContext(checkpoint_budget=64)
+try: run(budget, count, 1000000)
+except fj.CheckpointBudgetExceededError as error: assert error.limit == 64
+else: raise AssertionError('warm while loop ignored its budget')
+try: run(budget, compiled, x)
+except fj.CheckpointBudgetExceededError: pass
+else: raise AssertionError('reusing a context reset its consumed budget')
+assert count(4).item() == 4
+scan = fj.jit(lambda xs: fj.lax.scan(lambda c, x: (c+x, c*x), 0., xs))
+xs = fj.asarray([1., 2., 3.])
+assert scan(xs)[0].item() == 6.
+try: run(fj.ExecutionContext(checkpoint_budget=8), scan, xs)
+except fj.CheckpointBudgetExceededError: pass
+else: raise AssertionError('scan ignored its budget')
+with fj.disable_jit(True):
+    token.cancel('eager cancellation')
+    try: run(context, compiled, x)
+    except fj.CancelledError as error: assert error.reason == 'eager cancellation'
+    else: raise AssertionError('disable_jit bypassed cancellation')
+token.reset()
+assert compiled(x).item() == 9.
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python controlled numerical execution failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_thread_cancels_in_flight_rust_work_after_callback_gil_reentry() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            let started = py
+                .import("threading")
+                .unwrap()
+                .getattr("Event")
+                .unwrap()
+                .call0()
+                .unwrap();
+            globals.set_item("started", &started).unwrap();
+            let started = started.unbind();
+            let mut program = build_program(ProgramSpec::Square);
+            program.equations[0].params.insert(
+                "python_gil_rendezvous".to_owned(),
+                "execution_controls".to_owned(),
+            );
+            // A unique graph keeps this callback isolated from other tests. It
+            // signals only after numerical AD has entered the detached region.
+            fj_ad::register_custom_jaxpr_jvp(&program, move |_, _| {
+                Python::with_gil(|py| started.bind(py).call_method0("set").map(|_| ()))
+                    .map_err(|error| fj_ad::AdError::EvalFailed(error.to_string()))?;
+                // The caller provides a finite checkpoint budget. Without GIL
+                // release, the cancelling Python thread cannot run and the
+                // test gets BudgetExceeded rather than hanging or passing early.
+                for _ in 0..5_000_010 {
+                    fj_core::execution_checkpoint()
+                        .map_err(fj_ad::AdError::ExecutionInterrupted)?;
+                }
+                Err(fj_ad::AdError::EvalFailed(
+                    "execution context was not installed on the numerical thread".to_owned(),
+                ))
+            });
+            globals
+                .set_item(
+                    "program",
+                    Py::new(py, PyJaxpr::from_jaxpr(program)).unwrap(),
+                )
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import threading
+token = fj.CancellationToken()
+context = fj.ExecutionContext(token, checkpoint_budget=5_000_000)
+results = []
+def worker():
+    try:
+        fj.with_execution_context(context, fj.jvp, program, [fj.asarray(3.)], [fj.asarray(1.)])
+    except fj.CancelledError as error:
+        results.append(('cancelled', error.reason))
+    except BaseException as error:
+        results.append(('wrong error', type(error).__name__, str(error)))
+    else:
+        results.append(('uninterrupted',))
+thread = threading.Thread(target=worker)
+thread.start()
+assert started.wait(10), 'numerical callback was not entered'
+token.cancel('cancelled from another Python thread')
+thread.join(10)
+assert not thread.is_alive(), 'numerical work did not stop'
+assert results == [('cancelled', 'cancelled from another Python thread')], results
+assert fj.jit(lambda x: x+1)(4.).item() == 5., 'worker context leaked onto caller'
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python cross-thread cancellation failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_pmap_scan_collectives_obey_execution_controls() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def collective_scan(initial, xs):
+    def step(carry, x):
+        local = carry + x
+        return local.psum(), local.all_gather()
+    return fj.lax.scan(step, initial, xs)
+
+initial = fj.asarray([0., 0.])
+xs = fj.asarray([[1., 2., 3.], [10., 20., 30.]])
+carry, gathered = fj.pmap(collective_scan, [initial, xs], devices=2)
+assert carry.tolist() == [121., 121.]
+assert gathered.shape == (2, 3, 2)
+assert gathered.tolist() == [[[1., 10.], [13., 31.], [47., 74.]]] * 2
+
+long_xs = fj.asarray([[1.] * 100, [2.] * 100])
+try:
+    fj.with_execution_context(
+        fj.ExecutionContext(checkpoint_budget=64),
+        fj.pmap, collective_scan, [initial, long_xs], devices=2,
+    )
+except fj.CheckpointBudgetExceededError as error:
+    assert error.limit == 64
+else:
+    raise AssertionError('recursive SPMD scan ignored its budget')
+assert fj.pmap(collective_scan, [initial, xs], devices=2)[0].tolist() == [121., 121.]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python collective scan integration failed: {error}");
+            });
+        });
+    }
 
     #[test]
     fn python_custom_pytrees_roundtrip_and_jit_metadata_specialization() {
@@ -22262,9 +22873,9 @@ assert fj.grad(lambda p: p["x"].square(), [{"x": x}])[0]["x"].item() == 4
             assert!((staged.residuals()[0].as_f64().unwrap() - 16.0).abs() < 1e-12);
             assert!(staged.__repr__().contains("StagedProgram"));
 
-            let out1 = staged.execute(vec![PyValue::scalar_f64(5.0)]).unwrap();
+            let out1 = staged.execute(py, vec![PyValue::scalar_f64(5.0)]).unwrap();
             assert!((out1[0].as_f64().unwrap() - 26.0).abs() < 1e-12);
-            let out2 = py_execute_staged(&staged, vec![PyValue::scalar_f64(10.0)]).unwrap();
+            let out2 = py_execute_staged(py, &staged, vec![PyValue::scalar_f64(10.0)]).unwrap();
             assert!((out2[0].as_f64().unwrap() - 36.0).abs() < 1e-12);
 
             // 2. Neural-network tracer methods (silu, l2_loss, softmax) composed with grad & jit

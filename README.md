@@ -939,6 +939,32 @@ for subsequent dispatches on the calling thread. Use an explicit context when
 passing a token into a different thread. Calls without execution controls keep
 their usual optimized execution paths.
 
+Python exposes the same controls for a synchronous callable:
+
+```python
+import frankenjax as fj
+
+token = fj.CancellationToken()
+context = fj.ExecutionContext(token, timeout=2.0, checkpoint_budget=100_000)
+loss = fj.jit(lambda x: (x * x).sum())
+result = fj.with_execution_context(context, loss, fj.asarray([1., 2., 3.]))
+```
+
+A Python thread can cancel the token while Rust numerical work runs: numerical
+entry points release the GIL after tracing and argument conversion, and restore
+it before constructing Python results. Native callbacks that use Python
+reacquire the GIL. This also applies to warm JIT calls, retained derivative
+tapes, staged programs, mapped functions, and traced loops.
+
+Catch `fj.CancelledError` (with a `reason` attribute),
+`fj.DeadlineExceededError`, or `fj.CheckpointBudgetExceededError` (with a `limit`
+attribute), all subclasses of `fj.ExecutionError`. Exceptions restore the
+enclosing scope. A timeout starts when its context is constructed, and a reused
+context retains its consumed budget; create a fresh context for a fresh
+request. `token.reset()` clears cancellation without replenishing a budget or
+moving a deadline. Arbitrary Python work is outside the native checkpoint
+mechanism.
+
 ## Correctness Methodology
 
 FrankenJAX uses **four layers of correctness assurance**, each catching different classes of bugs:
