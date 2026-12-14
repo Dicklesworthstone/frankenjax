@@ -3339,31 +3339,6 @@ fn contraction_vjp(
     Ok(grads)
 }
 
-/// Extract the lower triangle (including diagonal) of a square matrix.
-/// Zeroes out the strict upper triangle.
-fn tril(a: &TensorValue) -> Result<TensorValue, AdError> {
-    if a.shape.rank() != 2 || a.shape.dims[0] != a.shape.dims[1] {
-        return Err(AdError::EvalFailed(
-            "tril: input must be square rank-2".to_owned(),
-        ));
-    }
-    let n = a.shape.dims[0] as usize;
-    let a_vals: Vec<f64> = a
-        .elements
-        .iter()
-        .map(|l| l.as_f64().unwrap_or(0.0))
-        .collect();
-    let mut result = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            result[i * n + j] = a_vals[i * n + j];
-        }
-    }
-    let elements: Vec<Literal> = result.into_iter().map(Literal::from_f64).collect();
-    TensorValue::new(DType::F64, a.shape.clone(), elements)
-        .map_err(|e| AdError::EvalFailed(e.to_string()))
-}
-
 /// Strictly-lower-triangular part (below the main diagonal) of a square matrix.
 fn tril_strict(a: &TensorValue) -> Result<TensorValue, AdError> {
     if a.shape.rank() != 2 || a.shape.dims[0] != a.shape.dims[1] {
@@ -3415,11 +3390,6 @@ fn triu(a: &TensorValue) -> Result<TensorValue, AdError> {
 /// Add two tensors element-wise.
 fn tensor_add(a: &TensorValue, b: &TensorValue) -> Result<Value, AdError> {
     value_add(&Value::Tensor(a.clone()), &Value::Tensor(b.clone()))
-}
-
-/// Subtract two tensors element-wise: a - b.
-fn tensor_sub(a: &TensorValue, b: &TensorValue) -> Result<Value, AdError> {
-    value_sub(&Value::Tensor(a.clone()), &Value::Tensor(b.clone()))
 }
 
 fn is_zero_value(v: &Value) -> bool {
@@ -6851,92 +6821,9 @@ fn primitive_pullback(
             .map_err(|e| AdError::EvalFailed(e.to_string()))?;
             Ok(vec![resize_fft_cotangent(&conjugate, input_len)?])
         }
-        // ── QR VJP ──
-        // A = QR. Given cotangents g_Q (m×n) and g_R (n×n):
-        // M = R g_R^T - g_Q^T Q
-        // M_sym = tril(M) + tril(M)^T - diag(diag(M))   [copyltu]
-        // dA = (g_Q + Q M_sym) R^{-T}
-        Primitive::Qr => {
-            let g_q = &gs[0];
-            let g_r = if gs.len() > 1 {
-                &gs[1]
-            } else {
-                &zeros_like(&output_values[1])
-            };
-
-            let q_val = &output_values[0];
-            let r_val = &output_values[1];
-            let q = q_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR VJP: Q must be tensor".to_owned()))?;
-            let r = r_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR VJP: R must be tensor".to_owned()))?;
-            let gq = g_q
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR VJP: g_Q must be tensor".to_owned()))?;
-            let gr = g_r
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR VJP: g_R must be tensor".to_owned()))?;
-
-            // M = R @ g_R^T - g_Q^T @ Q  (n×n)
-            let gr_t_val = transpose_2d(gr)?;
-            let gr_t = tensor_value(&gr_t_val, "QR VJP transpose(g_R)")?;
-            let r_gr_t = matmul_2d(r, gr_t)?;
-
-            let gq_t_val = transpose_2d(gq)?;
-            let gq_t = tensor_value(&gq_t_val, "QR VJP transpose(g_Q)")?;
-            let gq_t_q = matmul_2d(gq_t, q)?;
-
-            let m_val = tensor_sub(
-                tensor_value(&r_gr_t, "QR VJP R @ g_R^T")?,
-                tensor_value(&gq_t_q, "QR VJP g_Q^T @ Q")?,
-            )?;
-            let m = tensor_value(&m_val, "QR VJP M")?;
-
-            // M_sym = tril(M) + tril(M)^T - diag(diag(M))  [copyltu]
-            let m_lower = tril(m)?;
-            let m_lower_t_val = transpose_2d(&m_lower)?;
-            let m_lower_t = tensor_value(&m_lower_t_val, "QR VJP transpose(tril(M))")?;
-            let m_plus_mt = tensor_add(&m_lower, m_lower_t)?;
-            // Subtract diagonal (it was counted twice)
-            let n_dim = m.shape.dims[0] as usize;
-            let m_lower_vals: Vec<f64> = m_lower
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-            let mut diag_elements = vec![Literal::from_f64(0.0); n_dim * n_dim];
-            for i in 0..n_dim {
-                diag_elements[i * n_dim + i] = Literal::from_f64(m_lower_vals[i * n_dim + i]);
-            }
-            let diag_tensor = TensorValue::new(DType::F64, m.shape.clone(), diag_elements)
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let m_sym = tensor_sub(
-                tensor_value(&m_plus_mt, "QR VJP lower-triangle symmetrization")?,
-                &diag_tensor,
-            )?;
-            let m_sym_t = tensor_value(&m_sym, "QR VJP M_sym")?;
-
-            // rhs = g_Q + Q @ M_sym  (m×n)
-            let q_msym = matmul_2d(q, m_sym_t)?;
-            let rhs = tensor_add(gq, tensor_value(&q_msym, "QR VJP Q @ M_sym")?)?;
-            let rhs_t = tensor_value(&rhs, "QR VJP rhs")?;
-
-            // dA = rhs R^{-T}, so R dA^T = rhs^T.
-            let rhs_t_val = transpose_2d(rhs_t)?;
-            let mut tri_params = BTreeMap::new();
-            tri_params.insert("lower".to_owned(), "false".to_owned());
-            let solve_result = eval_primitive(
-                Primitive::TriangularSolve,
-                &[r_val.clone(), rhs_t_val],
-                &tri_params,
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-            let da = transpose_2d(tensor_value(&solve_result, "QR VJP triangular solve")?)?;
-
-            Ok(vec![da])
-        }
+        // Transpose the same linearized QR graph used by symbolic and eager
+        // forward mode, including complex phase and the input precision.
+        Primitive::Qr => evaluate_qr_derivative(inputs, output_values, gs, params, true),
         // ── LU VJP ──
         // PA = LU with packed output `lu` (strict-lower = L below the unit
         // diagonal, upper+diagonal = U). The forward JVP (De Hoog, Anderssen &
@@ -12994,129 +12881,9 @@ fn jvp_rule_multi(
         // A = V diag(w) V^T.  dA → (dw, dV)
         // M = V^T dA V;  dw = diag(M);  dV = V (F ⊙ M)
         Primitive::Eigh => evaluate_real_eigh_derivative(primals, primal_outputs, tangents, false),
-        // ── QR JVP ──
-        // A = QR.  dA → (dQ, dR)
-        // C = Q^T dA;  dR = triu(C);  Ω from lower triangle;  dQ = Q Ω
+        // QR uses the same dtype-preserving, composable rule as symbolic AD.
         Primitive::Qr => {
-            let da = &tangents[0];
-            let q_val = &primal_outputs[0];
-            let r_val = &primal_outputs[1];
-
-            let q_t = q_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR JVP: Q must be tensor".to_owned()))?;
-            let r_t = r_val
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR JVP: R must be tensor".to_owned()))?;
-            let da_t = da
-                .as_tensor()
-                .ok_or_else(|| AdError::EvalFailed("QR JVP: dA must be tensor".to_owned()))?;
-
-            let m = q_t.shape.dims[0] as usize;
-            let k = q_t.shape.dims[1] as usize; // k = min(m, n)
-            let n = r_t.shape.dims[1] as usize;
-            if k > n {
-                return Err(AdError::EvalFailed(
-                    "QR JVP requires reduced factors for tall matrices".to_owned(),
-                ));
-            }
-            let r_vals: Vec<f64> = r_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // C = Q^T dA [k×n]
-            let qt_val = transpose_2d(q_t)?;
-            let qt = tensor_value(&qt_val, "QR JVP transpose(Q)")?;
-            let c_val = matmul_2d(qt, da_t)?;
-            let c_t = tensor_value(&c_val, "QR JVP Q^T @ dA")?;
-            let c_vals: Vec<f64> = c_t
-                .elements
-                .iter()
-                .map(|l| l.as_f64().unwrap_or(0.0))
-                .collect();
-
-            // Solve for Ω from the lower triangle of C = Ω R + dR
-            // For i > j: C[i,j] = Σ_p Ω[i,p] R[p,j]
-            // Since R is upper triangular: only p ≤ j contribute
-            // Solve column by column using forward substitution
-            let mut omega = vec![0.0f64; k * k];
-            for j in 0..k {
-                for i in (j + 1)..k {
-                    let mut rhs = c_vals[i * n + j];
-                    for p in 0..j {
-                        rhs -= omega[i * k + p] * r_vals[p * n + j];
-                    }
-                    let r_jj = r_vals[j * n + j];
-                    omega[i * k + j] = if r_jj.abs() > 1e-20 { rhs / r_jj } else { 0.0 };
-                    // Antisymmetric: Ω[j,i] = -Ω[i,j]
-                    omega[j * k + i] = -omega[i * k + j];
-                }
-            }
-
-            // dR = C - Ω R, then take upper triangle
-            let omega_r = matmul_f64(k, k, n, &omega, &r_vals);
-            let mut dr_vals = vec![0.0f64; k * n];
-            for i in 0..k {
-                for j in i..n {
-                    dr_vals[i * n + j] = c_vals[i * n + j] - omega_r[i * n + j];
-                }
-            }
-            let dr = build_matrix_f64(k, n, &dr_vals)?;
-
-            // dQ = Q Ω [m×k]
-            let omega_tensor = TensorValue::new(
-                DType::F64,
-                Shape {
-                    dims: vec![k as u32, k as u32],
-                },
-                omega.iter().map(|&v| Literal::from_f64(v)).collect(),
-            )
-            .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-
-            let mut dq = matmul_2d(q_t, &omega_tensor)?;
-
-            // Extra term for m > k: dQ += (I - QQ^T) dA R^{-1}
-            if m > k {
-                let q_vals: Vec<f64> = q_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                let da_vals: Vec<f64> = da_t
-                    .elements
-                    .iter()
-                    .map(|l| l.as_f64().unwrap_or(0.0))
-                    .collect();
-                // proj = dA - Q(Q^T dA) = dA - Q C [m×n]
-                let q_c = matmul_f64(m, k, n, &q_vals, &c_vals);
-                let proj: Vec<f64> = da_vals.iter().zip(q_c.iter()).map(|(a, b)| a - b).collect();
-                // X = proj R^{-1}, so R^T X^T = proj^T.
-                let proj_val = build_matrix_f64(m, n, &proj)?;
-                let proj_t = transpose_2d(tensor_value(&proj_val, "QR JVP projected dA")?)?;
-                let mut tri_params_jvp = BTreeMap::new();
-                tri_params_jvp.insert("lower".to_owned(), "false".to_owned());
-                tri_params_jvp.insert("transpose_a".to_owned(), "true".to_owned());
-                let solve_result = eval_primitive(
-                    Primitive::TriangularSolve,
-                    &[r_val.clone(), proj_t],
-                    &tri_params_jvp,
-                )
-                .map_err(|e| AdError::EvalFailed(e.to_string()))?;
-                let extra = transpose_2d(tensor_value(
-                    &solve_result,
-                    "QR JVP triangular solve correction",
-                )?)?;
-                let next_dq = {
-                    let dq_t = tensor_value(&dq, "QR JVP dQ")?;
-                    let extra_t = tensor_value(&extra, "QR JVP extra dQ")?;
-                    tensor_add(dq_t, extra_t)?
-                };
-                dq = next_dq;
-            }
-
-            Ok(vec![dq, dr])
+            evaluate_qr_derivative(primals, primal_outputs, tangents, params, false)
         }
         // ── LU JVP ──
         // PA = LU  ⟹  L' = L·tril(inv(L)·(P·dA)·inv(U), -1),
@@ -17312,6 +17079,241 @@ fn evaluate_real_eigh_derivative(
     forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
 }
 
+/// Keep the reduced QR linearization in ordinary IR so eager, reverse, and
+/// higher-order transforms share the same real and complex rules. Tall inputs
+/// require full column rank; wide inputs require a nonsingular leading block.
+fn symbolic_qr_linearization(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<(Jaxpr, Vec<AbstractValue>), AdError> {
+    if equation.inputs.len() != 1 || equation.outputs.len() != 2 {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Qr));
+    }
+    let avals = var_avals.ok_or_else(|| {
+        AdError::EvalFailed(
+            "symbolic QR derivatives require input shapes; use an AD builder with_avals".to_owned(),
+        )
+    })?;
+    let input = symbolic_atom_aval(&equation.inputs[0], avals)?;
+    let q_aval = symbolic_atom_aval(&Atom::Var(equation.outputs[0]), avals)?;
+    let r_aval = symbolic_atom_aval(&Atom::Var(equation.outputs[1]), avals)?;
+    if input.shape.rank() != 2 || is_non_differentiable_dtype(input.dtype) {
+        return Err(AdError::UnsupportedPrimitive(Primitive::Qr));
+    }
+    let m = input.shape.dims[0];
+    let n = input.shape.dims[1];
+    let k = m.min(n);
+    if q_aval.shape.dims != [m, k]
+        || r_aval.shape.dims != [k, n]
+        || q_aval.dtype != input.dtype
+        || r_aval.dtype != input.dtype
+    {
+        return Err(AdError::EvalFailed(
+            "QR derivatives require reduced factors with matching dtypes".to_owned(),
+        ));
+    }
+    let inputs = vec![q_aval, r_aval, input.clone()];
+    let mut builder = SymbolicJaxprBuilder::new(3);
+    builder.const_dtype = Some(input.dtype);
+    let q = Atom::Var(VarId(0));
+    let r = Atom::Var(VarId(1));
+    let tangent = Atom::Var(VarId(2));
+    let outvars = if k == 0 {
+        vec![builder.emit_zeros_like(q), builder.emit_zeros_like(r)]
+    } else {
+        // Wide matrices share Q with their leading square block A1 = Q R1.
+        // Differentiate that block to obtain the unitary rotation, then apply
+        // it to every column of R. No inverse of a rectangular factor is used.
+        let (solve_r, solve_tangent) = if m < n {
+            let leading = BTreeMap::from([
+                ("start_indices".to_owned(), "0,0".to_owned()),
+                ("limit_indices".to_owned(), format!("{k},{k}")),
+            ]);
+            let r1 = builder.emit_unary_params(Primitive::Slice, r.clone(), leading.clone());
+            let da1 = builder.emit_unary_params(Primitive::Slice, tangent.clone(), leading);
+            (Atom::Var(r1), Atom::Var(da1))
+        } else {
+            (r.clone(), tangent.clone())
+        };
+        // U = dA R^-1, using a left solve of R^T U^T = dA^T.
+        // This transpose is deliberately not an adjoint, including for complex
+        // inputs; the conjugation belongs to Q^H in the next operation.
+        let tangent_transpose = builder.emit_unary(Primitive::Transpose, solve_tangent);
+        let solved = builder.emit_binary_params(
+            Primitive::TriangularSolve,
+            solve_r,
+            Atom::Var(tangent_transpose),
+            BTreeMap::from([
+                ("lower".to_owned(), "false".to_owned()),
+                ("transpose_a".to_owned(), "true".to_owned()),
+            ]),
+        );
+        let u = builder.emit_unary(Primitive::Transpose, Atom::Var(solved));
+        let q_conjugate = builder.emit_unary(Primitive::Conj, q.clone());
+        let q_adjoint = builder.emit_unary(Primitive::Transpose, Atom::Var(q_conjugate));
+        let c = builder.emit_binary(Primitive::Dot, Atom::Var(q_adjoint), Atom::Var(u));
+        let lower = builder.emit_triangular_mask(
+            Atom::Var(c),
+            Atom::Var(c),
+            &BTreeMap::from([
+                ("lower".to_owned(), "true".to_owned()),
+                ("unit_diagonal".to_owned(), "true".to_owned()),
+            ]),
+        );
+        let lower_conjugate = builder.emit_unary(Primitive::Conj, Atom::Var(lower));
+        let lower_adjoint = builder.emit_unary(Primitive::Transpose, Atom::Var(lower_conjugate));
+        let mut omega =
+            builder.emit_binary(Primitive::Sub, Atom::Var(lower), Atom::Var(lower_adjoint));
+        if is_complex_dtype(input.dtype) {
+            // Positive real R diagonals fix the complex phase. Their imaginary
+            // tangent belongs to Q, so Omega also retains i Im(diag(C)).
+            let real = builder.emit_unary(Primitive::Real, Atom::Var(c));
+            let imaginary = builder.emit_binary(Primitive::Sub, Atom::Var(c), Atom::Var(real));
+            let diagonal = builder.emit_diagonal_mask(k);
+            let phase = builder.emit_ternary(
+                Primitive::Select,
+                Atom::Var(diagonal),
+                Atom::Var(imaginary),
+                Atom::Lit(zero_literal_for_dtype(input.dtype)),
+            );
+            omega = builder.emit_binary(Primitive::Add, Atom::Var(omega), Atom::Var(phase));
+        }
+        let correction = builder.emit_binary(Primitive::Sub, Atom::Var(omega), Atom::Var(c));
+        let q_correction = builder.emit_binary(Primitive::Dot, q, Atom::Var(correction));
+        let dq = builder.emit_binary(Primitive::Add, Atom::Var(u), Atom::Var(q_correction));
+        let dr = if m < n {
+            // For square unitary Q, dR = Q^H dA - Omega R. The trailing
+            // columns contribute to R directly and to Q's pullback via R.
+            let projected = builder.emit_binary(Primitive::Dot, Atom::Var(q_adjoint), tangent);
+            let rotated = builder.emit_binary(Primitive::Dot, Atom::Var(omega), r);
+            builder.emit_binary(Primitive::Sub, Atom::Var(projected), Atom::Var(rotated))
+        } else {
+            let upper = builder.emit_binary(Primitive::Sub, Atom::Var(c), Atom::Var(omega));
+            builder.emit_binary(Primitive::Dot, Atom::Var(upper), r)
+        };
+        vec![dq, dr]
+    };
+    Ok((
+        Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            Vec::new(),
+            outvars,
+            builder.equations,
+        ),
+        inputs,
+    ))
+}
+
+fn emit_symbolic_qr_jvp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    tangent: Atom,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<VarId>, AdError> {
+    let (linearization, _) = symbolic_qr_linearization(equation, var_avals)?;
+    builder.emit_inline(
+        &linearization,
+        &[
+            Atom::Var(equation.outputs[0]),
+            Atom::Var(equation.outputs[1]),
+            tangent,
+        ],
+    )
+}
+
+fn emit_symbolic_qr_vjp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangents: &[Option<VarId>],
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<Option<VarId>>, AdError> {
+    let (mut linearization, inputs) = symbolic_qr_linearization(equation, var_avals)?;
+    linearization.outvars = linearization
+        .outvars
+        .iter()
+        .zip(cotangents)
+        .filter_map(|(&output, seed)| seed.map(|_| output))
+        .collect();
+    // Transpose only the tangent argument. Q and R are residual coefficients,
+    // not independent differentiated inputs. Existing primitive transposes
+    // preserve the bilinear complex cotangent convention throughout.
+    let pullback = build_vjp_jaxpr_with_avals(&linearization, &[2], &inputs)?;
+    let zero_tangent = builder.emit_zeros_like(equation.inputs[0].clone());
+    let mut bindings = vec![
+        Atom::Var(equation.outputs[0]),
+        Atom::Var(equation.outputs[1]),
+        Atom::Var(zero_tangent),
+    ];
+    bindings.extend(cotangents.iter().flatten().copied().map(Atom::Var));
+    builder
+        .emit_inline(&pullback, &bindings)
+        .map(|outputs| outputs.into_iter().map(Some).collect())
+}
+
+fn evaluate_qr_derivative(
+    inputs: &[Value],
+    outputs: &[Value],
+    seeds: &[Value],
+    params: &BTreeMap<String, String>,
+    reverse: bool,
+) -> Result<Vec<Value>, AdError> {
+    require_input_arity(inputs, 1)?;
+    if outputs.len() != 2 {
+        return Err(AdError::PrimitiveOutputArity {
+            primitive: Primitive::Qr,
+            expected: 2,
+            actual: outputs.len(),
+        });
+    }
+    // The public primitive VJP accepts an omitted trailing R cotangent.
+    // Complete that seed exactly as the previous QR rule did.
+    let completed_seeds = if reverse && seeds.len() == 1 {
+        Some([seeds[0].clone(), zeros_like(&outputs[1])])
+    } else {
+        None
+    };
+    let seeds = completed_seeds
+        .as_ref()
+        .map_or(seeds, |values| values.as_slice());
+    require_input_arity(seeds, if reverse { 2 } else { 1 })?;
+    let arguments = [inputs, outputs, seeds].concat();
+    let avals = symbolic_input_avals(&arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| (VarId(index as u32), aval))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive: Primitive::Qr,
+        inputs: smallvec::smallvec![Atom::Var(VarId(0))],
+        outputs: smallvec::smallvec![VarId(1), VarId(2)],
+        params: params.clone(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    builder.const_dtype = Some(inputs[0].dtype());
+    let outvars = if reverse {
+        emit_symbolic_qr_vjp(
+            &mut builder,
+            &equation,
+            &[Some(VarId(3)), Some(VarId(4))],
+            Some(&avals),
+        )?
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        emit_symbolic_qr_jvp(&mut builder, &equation, Atom::Var(VarId(3)), Some(&avals))?
+    };
+    let program = Jaxpr::new(
+        (0..arguments.len() as u32).map(VarId).collect(),
+        Vec::new(),
+        outvars,
+        builder.equations,
+    );
+    forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
+}
+
 fn emit_symbolic_jvp_equation(
     builder: &mut SymbolicJaxprBuilder,
     eqn: &fj_core::Equation,
@@ -17327,6 +17329,10 @@ fn emit_symbolic_jvp_equation(
     let params = &eqn.params;
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
+
+    if eqn.primitive == Primitive::Qr {
+        return emit_symbolic_qr_jvp(builder, eqn, t(0), var_avals);
+    }
 
     if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
         return emit_symbolic_selection_jvp(builder, eqn, &t_in, var_avals);
@@ -18460,6 +18466,13 @@ fn emit_symbolic_vjp_outputs(
             expected_at_least: p_out.len(),
             actual: output_cotangents.len(),
         });
+    }
+
+    if eqn.primitive == Primitive::Qr {
+        if !need_input[0] || output_cotangents.iter().all(Option::is_none) {
+            return Ok(vec![None]);
+        }
+        return emit_symbolic_qr_vjp(builder, eqn, output_cotangents, var_avals);
     }
 
     if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
@@ -40953,6 +40966,372 @@ mod tests {
             ),
             Err(AdError::EvalFailed(_))
         ));
+    }
+
+    fn qr_ad_tensor(dtype: DType, shape: &[u32], values: &[(f64, f64)]) -> Value {
+        let elements = values
+            .iter()
+            .map(|&(real, imaginary)| match dtype {
+                DType::F32 => Literal::from_f32(real as f32),
+                DType::F64 => Literal::from_f64(real),
+                DType::Complex64 => Literal::from_complex64(real as f32, imaginary as f32),
+                DType::Complex128 => Literal::from_complex128(real, imaginary),
+                _ => panic!("unexpected QR test dtype"),
+            })
+            .collect();
+        Value::Tensor(
+            TensorValue::new(
+                dtype,
+                Shape {
+                    dims: shape.to_vec(),
+                },
+                elements,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn qr_ad_bilinear(left: &Value, right: &Value) -> f64 {
+        extract_complex_vec(left)
+            .into_iter()
+            .zip(extract_complex_vec(right))
+            .map(|((ar, ai), (br, bi))| ar * br - ai * bi)
+            .sum()
+    }
+
+    #[test]
+    fn qr_symbolic_and_eager_ad_match_finite_differences_and_complex_pairing() {
+        let data = [
+            (2.0, 0.4),
+            (-0.5, 0.8),
+            (1.0, -0.3),
+            (3.0, 0.1),
+            (-1.0, 0.6),
+            (0.7, -0.4),
+        ];
+        let direction = [
+            (0.3, -0.2),
+            (-0.6, 0.5),
+            (0.4, 0.9),
+            (0.1, -0.7),
+            (-0.8, 0.3),
+            (0.5, 0.2),
+        ];
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let low_precision = matches!(dtype, DType::F32 | DType::Complex64);
+            let epsilon = if low_precision { 2e-3 } else { 1e-6 };
+            let tolerance = if low_precision { 3e-4 } else { 2e-8 };
+            for shape in [[2_u32, 2], [3, 2], [2, 3]] {
+                let [rows, columns] = shape;
+                let k = rows.min(columns);
+                let count = rows as usize * columns as usize;
+                let at = |step: f64| {
+                    let shifted: Vec<_> = data[..count]
+                        .iter()
+                        .zip(&direction[..count])
+                        .map(|(&(ar, ai), &(dr, di))| (ar + step * dr, ai + step * di))
+                        .collect();
+                    qr_ad_tensor(dtype, &shape, &shifted)
+                };
+                let input = at(0.0);
+                let tangent = qr_ad_tensor(dtype, &shape, &direction[..count]);
+                let params = BTreeMap::new();
+                let outputs = fj_lax::eval_primitive_multi(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    &params,
+                )
+                .unwrap();
+                let forward = jvp_rule_multi(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&tangent),
+                    &outputs,
+                    &params,
+                )
+                .unwrap();
+                let weights = [
+                    (0.4, 0.3),
+                    (-1.1, 0.2),
+                    (0.7, -0.6),
+                    (0.9, 0.5),
+                    (-0.3, 0.8),
+                    (1.2, -0.2),
+                ];
+                let seeds = [
+                    qr_ad_tensor(
+                        dtype,
+                        &[rows, k],
+                        &direction[..rows as usize * k as usize],
+                    ),
+                    qr_ad_tensor(
+                        dtype,
+                        &[k, columns],
+                        &weights[..k as usize * columns as usize],
+                    ),
+                ];
+                let reverse = vjp(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    &seeds,
+                    &outputs,
+                    &params,
+                )
+                .unwrap();
+                let program = Jaxpr::new(
+                    vec![VarId(0)],
+                    vec![],
+                    vec![VarId(1), VarId(2)],
+                    vec![multi_ad_equation(Primitive::Qr, &[0], &[1, 2])],
+                );
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let jvp_ir = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let vjp_ir = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                let symbolic_forward =
+                    fj_interpreters::eval_jaxpr(&jvp_ir, &[input.clone(), tangent.clone()])
+                        .unwrap();
+                let symbolic_reverse = fj_interpreters::eval_jaxpr(
+                    &vjp_ir,
+                    &[input, seeds[0].clone(), seeds[1].clone()],
+                )
+                .unwrap();
+                let plus =
+                    fj_lax::eval_primitive_multi(Primitive::Qr, &[at(epsilon)], &params).unwrap();
+                let minus =
+                    fj_lax::eval_primitive_multi(Primitive::Qr, &[at(-epsilon)], &params).unwrap();
+                for index in 0..2 {
+                    assert_eq!(forward[index].dtype(), dtype);
+                    assert_eq!(symbolic_forward[index + 2].dtype(), dtype);
+                    forward[index]
+                        .as_tensor()
+                        .unwrap()
+                        .validate_dtype_consistency()
+                        .unwrap();
+                    for (((actual, symbolic), plus), minus) in extract_complex_vec(&forward[index])
+                        .into_iter()
+                        .zip(extract_complex_vec(&symbolic_forward[index + 2]))
+                        .zip(extract_complex_vec(&plus[index]))
+                        .zip(extract_complex_vec(&minus[index]))
+                    {
+                        let expected = (
+                            (plus.0 - minus.0) / (2.0 * epsilon),
+                            (plus.1 - minus.1) / (2.0 * epsilon),
+                        );
+                        assert!(
+                            (actual.0 - expected.0).abs() < tolerance
+                                && (actual.1 - expected.1).abs() < tolerance,
+                            "{dtype:?} {rows}x{columns} result {index}: {actual:?} vs {expected:?}"
+                        );
+                        assert!(
+                            (actual.0 - symbolic.0).abs() < tolerance
+                                && (actual.1 - symbolic.1).abs() < tolerance
+                        );
+                    }
+                }
+                for result in [&reverse[0], &symbolic_reverse[0]] {
+                    assert_eq!(result.dtype(), dtype);
+                    result
+                        .as_tensor()
+                        .unwrap()
+                        .validate_dtype_consistency()
+                        .unwrap();
+                    let expected = qr_ad_bilinear(&forward[0], &seeds[0])
+                        + qr_ad_bilinear(&forward[1], &seeds[1]);
+                    let actual = qr_ad_bilinear(&tangent, result);
+                    assert!(
+                        (actual - expected).abs() < tolerance * 5.0,
+                        "{dtype:?} QR pairing: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qr_exact_hvp_preserves_dtype_and_both_output_paths() {
+        // ||Q||² + ||R||² = min(m,n) + ||A||², so differentiating the
+        // bilinear complex gradient gives 2 conj(D) (2 D for real inputs).
+        // Both factor outputs and their residual dependence remain live.
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(10)],
+            vec![
+                multi_ad_equation(Primitive::Qr, &[0], &[1, 2]),
+                multi_ad_equation(Primitive::Conj, &[1], &[3]),
+                multi_ad_equation(Primitive::Mul, &[1, 3], &[4]),
+                multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                multi_ad_equation(Primitive::Conj, &[2], &[6]),
+                multi_ad_equation(Primitive::Mul, &[2, 6], &[7]),
+                multi_ad_equation(Primitive::ReduceSum, &[7], &[8]),
+                multi_ad_equation(Primitive::Add, &[5, 8], &[9]),
+                multi_ad_equation(Primitive::Real, &[9], &[10]),
+            ],
+        );
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            for shape in [[3, 2], [2, 3]] {
+                let input = qr_ad_tensor(
+                    dtype,
+                    &shape,
+                    &[
+                        (2.0, 0.4),
+                        (-0.5, 0.8),
+                        (1.0, -0.3),
+                        (3.0, 0.1),
+                        (-1.0, 0.6),
+                        (0.7, -0.4),
+                    ],
+                );
+                let direction = [
+                    (0.3, -0.2),
+                    (-0.6, 0.5),
+                    (0.4, 0.9),
+                    (0.1, -0.7),
+                    (-0.8, 0.3),
+                    (0.5, 0.2),
+                ];
+                let tangent = qr_ad_tensor(dtype, &shape, &direction);
+                let expected = extract_complex_vec(&tangent);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let hvp_ir = build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                hvp_ir.validate_well_formed().unwrap();
+                let actual = fj_interpreters::eval_jaxpr(&hvp_ir, &[input, tangent]).unwrap();
+                assert_eq!(actual[0].dtype(), dtype);
+                let tolerance = if matches!(dtype, DType::F32 | DType::Complex64) {
+                    3e-5
+                } else {
+                    1e-10
+                };
+                for (actual, tangent) in extract_complex_vec(&actual[0]).into_iter().zip(expected) {
+                    assert!(
+                        (actual.0 - 2.0 * tangent.0).abs() < tolerance
+                            && (actual.1 + 2.0 * tangent.1).abs() < tolerance,
+                        "{dtype:?} {shape:?}: {actual:?} vs twice conjugate of {tangent:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qr_derivatives_handle_empty_factors_and_reject_unsupported_layouts() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            for shape in [[3, 0], [0, 3]] {
+                let input = qr_ad_tensor(dtype, &shape, &[]);
+                let outputs = fj_lax::eval_primitive_multi(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let forward = jvp_rule_multi(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&input),
+                    &outputs,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(forward, outputs);
+                let reverse = vjp(
+                    Primitive::Qr,
+                    std::slice::from_ref(&input),
+                    &outputs,
+                    &outputs,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(reverse, vec![input]);
+            }
+        }
+
+        // A tall full decomposition has an additional orthogonal complement.
+        // The reduced rule must not silently omit its cotangents.
+        let input = qr_ad_tensor(
+            DType::F64,
+            &[3, 2],
+            &[
+                (2.0, 0.0),
+                (1.0, 0.0),
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (3.0, 0.0),
+                (1.0, 0.0),
+            ],
+        );
+        let params = BTreeMap::from([("full_matrices".to_owned(), "true".to_owned())]);
+        let outputs = fj_lax::eval_primitive_multi(
+            Primitive::Qr,
+            std::slice::from_ref(&input),
+            &params,
+        )
+        .unwrap();
+        let forward = jvp_rule_multi(
+            Primitive::Qr,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&input),
+            &outputs,
+            &params,
+        );
+        let reverse = vjp(Primitive::Qr, &[input], &outputs, &outputs, &params);
+        for result in [forward, reverse] {
+            assert!(
+                matches!(result, Err(AdError::EvalFailed(message)) if message.contains("reduced factors"))
+            );
+        }
+    }
+
+    #[test]
+    fn qr_vjp_accepts_an_omitted_trailing_r_cotangent() {
+        for dtype in [DType::F64, DType::Complex128] {
+            let input = qr_ad_tensor(
+                dtype,
+                &[3, 2],
+                &[
+                    (2.0, 0.4),
+                    (-0.5, 0.8),
+                    (1.0, -0.3),
+                    (3.0, 0.1),
+                    (-1.0, 0.6),
+                    (0.7, -0.4),
+                ],
+            );
+            let outputs = fj_lax::eval_primitive_multi(
+                Primitive::Qr,
+                std::slice::from_ref(&input),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let seed = qr_ad_tensor(
+                dtype,
+                &[3, 2],
+                &[
+                    (0.3, -0.2),
+                    (-0.6, 0.5),
+                    (0.4, 0.9),
+                    (0.1, -0.7),
+                    (-0.8, 0.3),
+                    (0.5, 0.2),
+                ],
+            );
+            let partial = vjp(
+                Primitive::Qr,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&seed),
+                &outputs,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let complete = vjp(
+                Primitive::Qr,
+                &[input],
+                &[seed, zeros_like(&outputs[1])],
+                &outputs,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(partial, complete);
+        }
     }
 
     // ── LU VJP test ──
