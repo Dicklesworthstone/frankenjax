@@ -6392,11 +6392,7 @@ fn primitive_pullback(
                     }
                     let axis_size = input_t.shape.dims[input_rank - 1] as usize;
                     let k = g_t.shape.dims[g_t.shape.rank() - 1] as usize;
-                    let n_slices = if axis_size == 0 {
-                        0
-                    } else {
-                        input_t.elements.len() / axis_size
-                    };
+                    let n_slices = input_t.elements.len().checked_div(axis_size).unwrap_or(0);
                     let idx_vals: Vec<i64> = idx_t
                         .elements
                         .iter()
@@ -12268,11 +12264,7 @@ fn jvp_rule(
                     }
                     let axis_size = p_t.shape.dims[rank - 1] as usize;
                     let k = idx_t.shape.dims[idx_t.shape.rank() - 1] as usize;
-                    let n_slices = if axis_size == 0 {
-                        0
-                    } else {
-                        p_t.elements.len() / axis_size
-                    };
+                    let n_slices = p_t.elements.len().checked_div(axis_size).unwrap_or(0);
                     let idx_vals: Vec<i64> = idx_t
                         .elements
                         .iter()
