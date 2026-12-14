@@ -4380,20 +4380,10 @@ fn require_input_arity(inputs: &[Value], expected: usize) -> Result<(), AdError>
     }
 }
 
-fn is_matrix_primitive(primitive: Primitive) -> bool {
-    matches!(
-        primitive,
-        Primitive::Cholesky
-            | Primitive::Qr
-            | Primitive::Lu
-            | Primitive::Svd
-            | Primitive::Eigh
-            | Primitive::Eig
-            | Primitive::Solve
-            | Primitive::TriangularSolve
-            | Primitive::Det
-            | Primitive::Slogdet
-    )
+fn needs_primal_matrix_batch_lowering(primitive: Primitive) -> bool {
+    // The other matrix primitives map their local derivative directly, keeping
+    // first-order derivative graphs independent of the matrix batch length.
+    primitive == Primitive::Eig
 }
 
 fn matrix_batch_program(
@@ -4401,7 +4391,9 @@ fn matrix_batch_program(
     inputs: &[AbstractValue],
     params: &BTreeMap<String, String>,
 ) -> Result<Option<Jaxpr>, AdError> {
-    if !is_matrix_primitive(primitive) || inputs.iter().all(|input| input.shape.rank() <= 2) {
+    if !needs_primal_matrix_batch_lowering(primitive)
+        || inputs.iter().all(|input| input.shape.rank() <= 2)
+    {
         return Ok(None);
     }
     let inputs = inputs
@@ -4420,7 +4412,7 @@ fn matrix_batch_value_program(
     inputs: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Option<Jaxpr>, AdError> {
-    if !is_matrix_primitive(primitive)
+    if !needs_primal_matrix_batch_lowering(primitive)
         || inputs.iter().all(|input| match input {
             Value::Scalar(_) => true,
             Value::Tensor(tensor) => tensor.shape.rank() <= 2,
@@ -4474,14 +4466,12 @@ fn primitive_pullback(
         return Ok(cotangents);
     }
 
+    if let Some(cotangents) =
+        evaluate_batched_linalg_derivative(primitive, inputs, output_values, gs, params, true)?
+    {
+        return Ok(cotangents);
+    }
     if let Some(program) = matrix_batch_value_program(primitive, inputs, params)? {
-        // QR and Eigh allow an omitted trailing factor cotangent in the
-        // primitive API. Complete that seed before transposing the batch map.
-        if matches!(primitive, Primitive::Qr | Primitive::Eigh) && gs.len() == 1 {
-            let (outputs, _, _) = forward_with_tape(&program, inputs)?;
-            let seeds = [gs[0].clone(), zeros_like(&outputs[1])];
-            return vjp_jaxpr_multi(&program, inputs, &seeds);
-        }
         return vjp_jaxpr_multi(&program, inputs, gs);
     }
 
@@ -10831,18 +10821,24 @@ fn cholesky_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, AdError> {
     Ok(vec![cholesky_conjugate(&gradient)?])
 }
 
+fn triangular_bool_option(params: &BTreeMap<String, String>, key: &str, default: bool) -> bool {
+    params.get(key).map_or(default, |raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 fn triangular_mask_options(params: &BTreeMap<String, String>) -> (bool, bool) {
-    let lower = params.get("lower").is_none_or(|v| v.trim() != "false");
-    let unit_diagonal = params
-        .get("unit_diagonal")
-        .is_some_and(|v| v.trim() == "true");
-    (lower, unit_diagonal)
+    (
+        triangular_bool_option(params, "lower", true),
+        triangular_bool_option(params, "unit_diagonal", false),
+    )
 }
 
 fn solve_uses_transpose(params: &BTreeMap<String, String>) -> bool {
-    params
-        .get("transpose_a")
-        .is_some_and(|v| v.trim() == "true")
+    triangular_bool_option(params, "transpose_a", false)
 }
 
 fn transposed_triangular_solve_params(
@@ -11449,6 +11445,13 @@ fn jvp_rule(
         return custom_rule(primals, tangents, params);
     }
 
+    if let Some(outputs) =
+        evaluate_batched_linalg_derivative(primitive, primals, &[], tangents, params, false)?
+    {
+        return outputs.into_iter().next().ok_or_else(|| {
+            AdError::EvalFailed("batched matrix JVP returned no tangent".to_owned())
+        });
+    }
     if let Some(program) = matrix_batch_value_program(primitive, primals, params)? {
         let result = jvp(&program, primals, tangents)?;
         if result.tangents.len() != 1 {
@@ -12514,6 +12517,16 @@ fn jvp_rule_multi(
     primal_outputs: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, AdError> {
+    if let Some(outputs) = evaluate_batched_linalg_derivative(
+        primitive,
+        primals,
+        primal_outputs,
+        tangents,
+        params,
+        false,
+    )? {
+        return Ok(outputs);
+    }
     if let Some(program) = matrix_batch_value_program(primitive, primals, params)? {
         return jvp(&program, primals, tangents).map(|result| result.tangents);
     }
@@ -12861,6 +12874,520 @@ fn symbolic_input_avals(values: &[Value]) -> Vec<AbstractValue> {
             },
         })
         .collect()
+}
+
+fn is_batchable_linalg(primitive: Primitive) -> bool {
+    matches!(
+        primitive,
+        Primitive::Cholesky
+            | Primitive::Qr
+            | Primitive::Svd
+            | Primitive::Lu
+            | Primitive::Eigh
+            | Primitive::TriangularSolve
+            | Primitive::Solve
+            | Primitive::Det
+            | Primitive::Slogdet
+    )
+}
+
+fn symbolic_linalg_batch_layout(
+    equation: &Equation,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<Option<fj_core::MatrixBatchPlan>, AdError> {
+    if !is_batchable_linalg(equation.primitive) {
+        return Ok(None);
+    }
+    let inputs = equation
+        .inputs
+        .iter()
+        .map(|atom| symbolic_atom_aval(atom, avals))
+        .collect::<Result<Vec<_>, _>>()?;
+    fj_core::MatrixBatchPlan::for_primitive(equation.primitive, &inputs, &equation.params)
+        .map(|plan| plan.filter(|plan| !plan.batch_shape.dims.is_empty()))
+        .map_err(AdError::EvalFailed)
+}
+
+fn local_linalg_input_avals(
+    equation: &Equation,
+    plan: &fj_core::MatrixBatchPlan,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<Vec<AbstractValue>, AdError> {
+    equation
+        .inputs
+        .iter()
+        .zip(&plan.input_core_shapes)
+        .map(|(input, shape)| {
+            Ok(AbstractValue {
+                dtype: symbolic_atom_aval(input, avals)?.dtype,
+                shape: shape.clone(),
+            })
+        })
+        .collect()
+}
+
+fn local_linalg_program(equation: &Equation, layout: &fj_core::MatrixBatchPlan) -> Jaxpr {
+    let invars = (0..layout.input_core_shapes.len() as u32)
+        .map(VarId)
+        .collect::<Vec<_>>();
+    let outvars = (0..layout.output_core_avals.len() as u32)
+        .map(|index| VarId(layout.input_core_shapes.len() as u32 + index))
+        .collect::<Vec<_>>();
+    let local = Equation {
+        primitive: equation.primitive,
+        inputs: invars.iter().copied().map(Atom::Var).collect(),
+        outputs: outvars.iter().copied().collect(),
+        params: equation.params.clone(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    Jaxpr::new(invars, Vec::new(), outvars, vec![local])
+}
+
+/// Bind the already-computed matrix factors as inputs to a derivative. The
+/// ordinary rank-two AD builders still validate and type the complete rule;
+/// only its redundant primal kernel application is removed here.
+fn bind_linalg_primal_results(derivative: Jaxpr, primal: &Jaxpr, forward: bool) -> Jaxpr {
+    let mut invars = derivative.invars;
+    invars.extend_from_slice(&primal.outvars);
+    let outvars = if forward {
+        derivative.outvars[primal.outvars.len()..].to_vec()
+    } else {
+        derivative.outvars
+    };
+    let equations = derivative
+        .equations
+        .into_iter()
+        .filter(|equation| equation != &primal.equations[0])
+        .collect::<Vec<_>>();
+    Jaxpr::new(
+        invars,
+        Vec::new(),
+        outvars.clone(),
+        dce_equations(equations, &outvars),
+    )
+}
+
+/// Map a typed rank-two derivative over a common batch prefix. Captures remain
+/// separate so LU indices and real singular/eigenvalues retain their dtypes.
+/// The scan body and equation count are independent of the number of matrices.
+fn emit_linalg_batch_map(
+    builder: &mut SymbolicJaxprBuilder,
+    program: &Jaxpr,
+    bindings: &[Atom],
+    local_inputs: &[AbstractValue],
+    output_avals: &[AbstractValue],
+    batch_shape: &Shape,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<Vec<VarId>, AdError> {
+    if bindings.len() != program.invars.len() || bindings.len() != local_inputs.len() {
+        return Err(AdError::EvalFailed(
+            "matrix derivative binding arity mismatch".to_owned(),
+        ));
+    }
+    let count = batch_shape
+        .element_count()
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or_else(|| {
+            AdError::EvalFailed("matrix batch exceeds the supported scan dimension".to_owned())
+        })?;
+    let format_dims = |dims: &[u32]| {
+        dims.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    if count == 0 {
+        return output_avals
+            .iter()
+            .map(|output| {
+                let mut dims = batch_shape.dims.clone();
+                dims.extend_from_slice(&output.shape.dims);
+                let zero = if output.dtype == DType::I32 {
+                    Literal::I32(0)
+                } else {
+                    zero_literal_for_dtype(output.dtype)
+                };
+                Ok(builder.emit_unary_params(
+                    Primitive::BroadcastInDim,
+                    Atom::Lit(zero),
+                    BTreeMap::from([
+                        ("shape".to_owned(), format_dims(&dims)),
+                        ("broadcast_dimensions".to_owned(), String::new()),
+                    ]),
+                ))
+            })
+            .collect();
+    }
+    let mut body = SymbolicJaxprBuilder::new(0);
+    let index = body.fresh_var();
+    let mut captures = Vec::with_capacity(bindings.len());
+    let mut capture_vars = Vec::with_capacity(bindings.len());
+    let mut local_bindings = Vec::with_capacity(bindings.len());
+    for (binding, local) in bindings.iter().zip(local_inputs) {
+        let source = symbolic_atom_aval(binding, avals)?;
+        let capture = body.fresh_var();
+        capture_vars.push(capture);
+        if source.shape == local.shape {
+            captures.push(binding.clone());
+            local_bindings.push(Atom::Var(capture));
+            continue;
+        }
+        if source.shape.rank() < local.shape.rank()
+            || source.shape.dims[source.shape.rank() - local.shape.rank()..] != local.shape.dims
+        {
+            return Err(AdError::EvalFailed(
+                "matrix derivative operand has an inconsistent core shape".to_owned(),
+            ));
+        }
+        let mut target_dims = batch_shape.dims.clone();
+        target_dims.extend_from_slice(&local.shape.dims);
+        let rank_difference = target_dims
+            .len()
+            .checked_sub(source.shape.rank())
+            .ok_or_else(|| {
+                AdError::EvalFailed("matrix derivative batch rank mismatch".to_owned())
+            })?;
+        let expanded = if source.shape.dims == target_dims {
+            binding.clone()
+        } else {
+            Atom::Var(
+                builder.emit_unary_params(
+                    Primitive::BroadcastInDim,
+                    binding.clone(),
+                    BTreeMap::from([
+                        ("shape".to_owned(), format_dims(&target_dims)),
+                        (
+                            "broadcast_dimensions".to_owned(),
+                            (rank_difference..target_dims.len())
+                                .map(|axis| axis.to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        ),
+                    ]),
+                ),
+            )
+        };
+        let mut flat_dims = vec![count];
+        flat_dims.extend_from_slice(&local.shape.dims);
+        let flat = builder.emit_unary_params(
+            Primitive::Reshape,
+            expanded,
+            BTreeMap::from([("new_shape".to_owned(), format_dims(&flat_dims))]),
+        );
+        captures.push(Atom::Var(flat));
+        let mut slice_dims = vec![1];
+        slice_dims.extend_from_slice(&local.shape.dims);
+        let mut slice_inputs = smallvec::smallvec![Atom::Var(capture), Atom::Var(index)];
+        slice_inputs.extend(std::iter::repeat_n(
+            Atom::Lit(Literal::I64(0)),
+            local.shape.rank(),
+        ));
+        let slice = body.emit(
+            Primitive::DynamicSlice,
+            slice_inputs,
+            BTreeMap::from([("slice_sizes".to_owned(), format_dims(&slice_dims))]),
+        );
+        let value = body.emit_unary_params(
+            Primitive::Squeeze,
+            Atom::Var(slice),
+            BTreeMap::from([("dimensions".to_owned(), "0".to_owned())]),
+        );
+        local_bindings.push(Atom::Var(value));
+    }
+    let body_outputs = body.emit_inline(program, &local_bindings)?;
+    let body = Jaxpr::new(vec![index], capture_vars, body_outputs, body.equations);
+    let indices = builder.emit(
+        Primitive::Iota,
+        SmallVec::new(),
+        BTreeMap::from([
+            ("length".to_owned(), count.to_string()),
+            ("dtype".to_owned(), "I64".to_owned()),
+        ]),
+    );
+    captures.push(Atom::Var(indices));
+    let scan_outputs = output_avals
+        .iter()
+        .map(|_| builder.fresh_var())
+        .collect::<Vec<_>>();
+    builder.equations.push(Equation {
+        primitive: Primitive::Scan,
+        inputs: captures.into_iter().collect(),
+        outputs: scan_outputs.iter().copied().collect(),
+        params: BTreeMap::from([("num_carry".to_owned(), "0".to_owned())]),
+        sub_jaxprs: vec![body],
+        effects: Vec::new(),
+    });
+    Ok(scan_outputs
+        .into_iter()
+        .zip(output_avals)
+        .map(|(output, aval)| {
+            let mut dims = batch_shape.dims.clone();
+            dims.extend_from_slice(&aval.shape.dims);
+            builder.emit_unary_params(
+                Primitive::Reshape,
+                Atom::Var(output),
+                BTreeMap::from([("new_shape".to_owned(), format_dims(&dims))]),
+            )
+        })
+        .collect())
+}
+
+fn emit_batched_linalg_jvp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    tangents: &[Atom],
+    layout: &fj_core::MatrixBatchPlan,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<Vec<VarId>, AdError> {
+    let primal = local_linalg_program(equation, layout);
+    let primal_inputs = local_linalg_input_avals(equation, layout, avals)?;
+    let derivative = build_jvp_jaxpr_with_avals(&primal, &primal_inputs)?;
+    let derivative = bind_linalg_primal_results(derivative, &primal, true);
+    let bindings = equation
+        .inputs
+        .iter()
+        .chain(tangents)
+        .cloned()
+        .chain(equation.outputs.iter().copied().map(Atom::Var))
+        .collect::<Vec<_>>();
+    let local_inputs = primal_inputs
+        .iter()
+        .chain(&primal_inputs)
+        .chain(&layout.output_core_avals)
+        .cloned()
+        .collect::<Vec<_>>();
+    let derivative_avals = infer_symbolic_primal_avals(&derivative, &local_inputs)?;
+    let output_avals = derivative
+        .outvars
+        .iter()
+        .map(|&output| symbolic_atom_aval(&Atom::Var(output), &derivative_avals))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Tangents can have been emitted immediately before this rule. Their
+    // signatures are known from their corresponding primal operands.
+    let mut bindings_avals = avals.clone();
+    for (tangent, primal) in tangents.iter().zip(&equation.inputs) {
+        if let Atom::Var(var) = tangent {
+            bindings_avals.insert(*var, symbolic_atom_aval(primal, avals)?);
+        }
+    }
+    emit_linalg_batch_map(
+        builder,
+        &derivative,
+        &bindings,
+        &local_inputs,
+        &output_avals,
+        &layout.batch_shape,
+        &bindings_avals,
+    )
+}
+
+fn emit_batched_linalg_vjp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangents: &[Option<VarId>],
+    need_input: &[bool],
+    layout: &fj_core::MatrixBatchPlan,
+    avals: &BTreeMap<VarId, AbstractValue>,
+) -> Result<Vec<Option<VarId>>, AdError> {
+    let selected = need_input
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &needed)| needed.then_some(index))
+        .collect::<Vec<_>>();
+    let seeded = cotangents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, seed)| seed.map(|_| index))
+        .collect::<Vec<_>>();
+    let mut result = vec![None; equation.inputs.len()];
+    if selected.is_empty() || seeded.is_empty() {
+        return Ok(result);
+    }
+    let primal = local_linalg_program(equation, layout);
+    let primal_inputs = local_linalg_input_avals(equation, layout, avals)?;
+    let local_avals = infer_symbolic_primal_avals(&primal, &primal_inputs)?;
+    let dtypes = local_avals
+        .iter()
+        .map(|(&var, aval)| (var, aval.dtype))
+        .collect();
+    let derivative = build_reverse_jaxpr_internal(
+        &primal,
+        &selected,
+        false,
+        Some(&seeded),
+        &dtypes,
+        Some(&local_avals),
+    )?;
+    let derivative = bind_linalg_primal_results(derivative, &primal, false);
+    let mut bindings = equation.inputs.to_vec();
+    bindings.extend(cotangents.iter().flatten().copied().map(Atom::Var));
+    bindings.extend(equation.outputs.iter().copied().map(Atom::Var));
+    let local_inputs = primal_inputs
+        .iter()
+        .cloned()
+        .chain(
+            seeded
+                .iter()
+                .map(|&index| layout.output_core_avals[index].clone()),
+        )
+        .chain(layout.output_core_avals.iter().cloned())
+        .collect::<Vec<_>>();
+    let derivative_avals = infer_symbolic_primal_avals(&derivative, &local_inputs)?;
+    let local_outputs = derivative
+        .outvars
+        .iter()
+        .map(|&output| symbolic_atom_aval(&Atom::Var(output), &derivative_avals))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut bindings_avals = avals.clone();
+    for (&output, &seed) in equation.outputs.iter().zip(cotangents) {
+        if let Some(seed) = seed {
+            bindings_avals.insert(seed, symbolic_atom_aval(&Atom::Var(output), avals)?);
+        }
+    }
+    let gradients = emit_linalg_batch_map(
+        builder,
+        &derivative,
+        &bindings,
+        &local_inputs,
+        &local_outputs,
+        &layout.batch_shape,
+        &bindings_avals,
+    )?;
+    for ((index, gradient), local) in selected.into_iter().zip(gradients).zip(local_outputs) {
+        let mut dims = layout.batch_shape.dims.clone();
+        dims.extend_from_slice(&local.shape.dims);
+        let input = equation.inputs[index].clone();
+        let target = symbolic_atom_aval(&input, avals)?;
+        result[index] =
+            Some(builder.emit_unbroadcast_to(gradient, &Shape { dims }, input, &target.shape)?);
+    }
+    Ok(result)
+}
+
+/// Eager tape AD uses the same typed, mapped derivative as symbolic AD, so
+/// matrix batches never accidentally reach rank-two-only concrete helpers.
+fn evaluate_batched_linalg_derivative(
+    primitive: Primitive,
+    inputs: &[Value],
+    outputs: &[Value],
+    directions: &[Value],
+    params: &BTreeMap<String, String>,
+    transpose: bool,
+) -> Result<Option<Vec<Value>>, AdError> {
+    if !is_batchable_linalg(primitive) {
+        return Ok(None);
+    }
+    let Some(layout) =
+        fj_core::MatrixBatchPlan::for_primitive(primitive, &symbolic_input_avals(inputs), params)
+            .map_err(AdError::EvalFailed)?
+            .filter(|plan| !plan.batch_shape.dims.is_empty())
+    else {
+        return Ok(None);
+    };
+    let recomputed;
+    let outputs = if outputs.len() == layout.output_core_avals.len() {
+        outputs
+    } else {
+        recomputed = eval_primitive_multi(primitive, inputs, params)
+            .map_err(|error| AdError::EvalFailed(error.to_string()))?;
+        &recomputed
+    };
+    let references = if transpose { outputs } else { inputs };
+    if (!transpose && directions.len() != inputs.len())
+        || directions.len() > references.len()
+        || (transpose && primitive == Primitive::Slogdet && directions.len() < 2)
+    {
+        return Err(AdError::EvalFailed(
+            "matrix derivative direction arity mismatch".to_owned(),
+        ));
+    }
+    // LU's pivot and permutation results are discrete; its rank-two rule
+    // ignores their cotangents, including their representation.
+    let directions = if transpose && primitive == Primitive::Lu {
+        &directions[..directions.len().min(1)]
+    } else {
+        directions
+    };
+    if matches!(primitive, Primitive::Lu | Primitive::Svd)
+        && directions
+            .iter()
+            .zip(references)
+            .any(|(direction, primal)| direction.dtype() != primal.dtype())
+    {
+        return Err(AdError::EvalFailed(
+            "matrix derivative direction dtype mismatch".to_owned(),
+        ));
+    }
+    if directions
+        .iter()
+        .zip(references)
+        .any(|(direction, primal)| {
+            symbolic_input_avals(std::slice::from_ref(direction))[0].shape
+                != symbolic_input_avals(std::slice::from_ref(primal))[0].shape
+        })
+    {
+        return Err(AdError::EvalFailed(
+            "matrix derivative direction shape mismatch".to_owned(),
+        ));
+    }
+    let arguments = inputs
+        .iter()
+        .chain(outputs)
+        .chain(directions)
+        .cloned()
+        .collect::<Vec<_>>();
+    let invars = (0..arguments.len() as u32).map(VarId).collect::<Vec<_>>();
+    let avals = invars
+        .iter()
+        .copied()
+        .zip(symbolic_input_avals(&arguments))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive,
+        inputs: invars[..inputs.len()]
+            .iter()
+            .copied()
+            .map(Atom::Var)
+            .collect(),
+        outputs: invars[inputs.len()..inputs.len() + outputs.len()]
+            .iter()
+            .copied()
+            .collect(),
+        params: params.clone(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    let direction_vars = &invars[inputs.len() + outputs.len()..];
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    let outvars = if transpose {
+        let cotangents = (0..outputs.len())
+            .map(|index| direction_vars.get(index).copied())
+            .collect::<Vec<_>>();
+        emit_batched_linalg_vjp(
+            &mut builder,
+            &equation,
+            &cotangents,
+            &vec![true; inputs.len()],
+            &layout,
+            &avals,
+        )?
+        .into_iter()
+        .enumerate()
+        .map(|(index, output)| {
+            output.unwrap_or_else(|| builder.emit_zeros_like(equation.inputs[index].clone()))
+        })
+        .collect()
+    } else {
+        let tangents = direction_vars
+            .iter()
+            .copied()
+            .map(Atom::Var)
+            .collect::<Vec<_>>();
+        emit_batched_linalg_jvp(&mut builder, &equation, &tangents, &layout, &avals)?
+    };
+    let program = Jaxpr::new(invars, Vec::new(), outvars, builder.equations);
+    forward_with_tape(&program, &arguments).map(|(values, _, _)| Some(values))
 }
 
 struct SymbolicShapeContext {
@@ -17543,7 +18070,12 @@ fn emit_symbolic_jvp_equation(
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
 
-    if is_matrix_primitive(eqn.primitive)
+    if let Some(avals) = var_avals
+        && let Some(layout) = symbolic_linalg_batch_layout(eqn, avals)?
+    {
+        return emit_batched_linalg_jvp(builder, eqn, &t_in, &layout, avals);
+    }
+    if needs_primal_matrix_batch_lowering(eqn.primitive)
         && let Some(avals) = var_avals
     {
         let inputs = p_in
@@ -18752,7 +19284,19 @@ fn emit_symbolic_vjp_outputs(
         });
     }
 
-    if is_matrix_primitive(eqn.primitive)
+    if let Some(avals) = var_avals
+        && let Some(layout) = symbolic_linalg_batch_layout(eqn, avals)?
+    {
+        return emit_batched_linalg_vjp(
+            builder,
+            eqn,
+            output_cotangents,
+            need_input,
+            &layout,
+            avals,
+        );
+    }
+    if needs_primal_matrix_batch_lowering(eqn.primitive)
         && let Some(avals) = var_avals
     {
         let inputs = p_in
@@ -19616,8 +20160,16 @@ fn emit_symbolic_vjp_equation(
             let z =
                 builder.emit_binary_params(Primitive::TriangularSolve, p(0), g(), transpose_params);
             let g0 = need_input[0].then(|| {
-                let xt = builder.emit_unary(Primitive::Transpose, Atom::Var(p_out[0]));
-                let z_xt = builder.emit_binary(Primitive::Dot, Atom::Var(z), Atom::Var(xt));
+                let z_xt = if let Some(output) = var_avals.and_then(|avals| avals.get(&p_out[0])) {
+                    builder.emit_binary_params(
+                        Primitive::DotGeneral,
+                        Atom::Var(z),
+                        Atom::Var(p_out[0]),
+                        solve_outer_product_dims(output.shape.rank()),
+                    )
+                } else {
+                    builder.emit_solve_outer_product(Atom::Var(z), Atom::Var(p_out[0]), p(0))
+                };
                 let raw_da = if was_transposed {
                     builder.emit_unary(Primitive::Transpose, Atom::Var(z_xt))
                 } else {
@@ -23503,6 +24055,529 @@ mod tests {
             params: BTreeMap::new(),
             sub_jaxprs: Vec::new(),
             effects: Vec::new(),
+        }
+    }
+
+    fn batched_linalg_test_program(primitive: Primitive, inputs: usize, outputs: usize) -> Jaxpr {
+        let input_ids = (0..inputs as u32).collect::<Vec<_>>();
+        let output_ids = (inputs as u32..(inputs + outputs) as u32).collect::<Vec<_>>();
+        Jaxpr::new(
+            input_ids.iter().copied().map(VarId).collect(),
+            Vec::new(),
+            output_ids.iter().copied().map(VarId).collect(),
+            vec![multi_ad_equation(primitive, &input_ids, &output_ids)],
+        )
+    }
+
+    fn batched_linalg_test_lane(value: &Value, batch_rank: usize, lane: usize) -> Value {
+        let tensor = value.as_tensor().unwrap();
+        let shape = Shape {
+            dims: tensor.shape.dims[batch_rank..].to_vec(),
+        };
+        let count = shape.element_count().unwrap() as usize;
+        if shape.dims.is_empty() {
+            return Value::Scalar(tensor.elements[lane]);
+        }
+        let elements =
+            LiteralBuffer::from_concat_slices(vec![(tensor.elements.clone(), lane * count, count)])
+                .unwrap();
+        Value::Tensor(TensorValue::new_with_literal_buffer(tensor.dtype, shape, elements).unwrap())
+    }
+
+    fn assert_batched_linalg_close(actual: &Value, expected: &Value, tolerance: f64) {
+        assert_eq!(actual.dtype(), expected.dtype());
+        assert_eq!(
+            symbolic_input_avals(std::slice::from_ref(actual)),
+            symbolic_input_avals(std::slice::from_ref(expected))
+        );
+        assert_eigh_pairs(
+            &extract_complex_vec(actual),
+            &extract_complex_vec(expected),
+            tolerance,
+        );
+    }
+
+    #[test]
+    fn batched_linalg_derivatives_match_independent_matrix_rules() {
+        let params = BTreeMap::new();
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let tolerance = if matches!(dtype, DType::F32 | DType::Complex64) {
+                4e-4
+            } else {
+                2e-9
+            };
+            let matrix_data = (0..4)
+                .flat_map(|lane| {
+                    [
+                        (4.0 + f64::from(lane) * 0.3, 0.0),
+                        (0.5, 0.2),
+                        (0.5, -0.2),
+                        (2.0 + f64::from(lane) * 0.2, 0.0),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let direction_data = [(0.2, 0.0), (-0.1, 0.3), (-0.1, -0.3), (0.4, 0.0)].repeat(4);
+            let matrix = svd_ad_tensor(dtype, &[2, 2, 2, 2], &matrix_data);
+            let direction = svd_ad_tensor(dtype, &[2, 2, 2, 2], &direction_data);
+            for primitive in [
+                Primitive::Cholesky,
+                Primitive::Qr,
+                Primitive::Svd,
+                Primitive::Lu,
+                Primitive::Eigh,
+                Primitive::Solve,
+                Primitive::TriangularSolve,
+                Primitive::Det,
+                Primitive::Slogdet,
+            ] {
+                let mut inputs = vec![matrix.clone()];
+                let mut tangents = vec![direction.clone()];
+                if matches!(primitive, Primitive::Solve | Primitive::TriangularSolve) {
+                    inputs.push(svd_ad_tensor(
+                        dtype,
+                        &[2, 2, 2, 1],
+                        &[(0.7, 0.2), (1.2, -0.1)].repeat(4),
+                    ));
+                    tangents.push(svd_ad_tensor(
+                        dtype,
+                        &[2, 2, 2, 1],
+                        &[(0.1, -0.2), (-0.3, 0.4)].repeat(4),
+                    ));
+                }
+                let outputs = eval_primitive_multi(primitive, &inputs, &params).unwrap();
+                let program = batched_linalg_test_program(primitive, inputs.len(), outputs.len());
+                let seeds = outputs.iter().map(ones_like).collect::<Vec<_>>();
+                let avals = symbolic_input_avals(&inputs);
+                let pushed = jvp(&program, &inputs, &tangents).unwrap();
+                let pulled = vjp(primitive, &inputs, &seeds, &outputs, &params).unwrap();
+                let jvp_program = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let vjp_program = build_vjp_jaxpr_with_avals(
+                    &program,
+                    &(0..inputs.len()).collect::<Vec<_>>(),
+                    &avals,
+                )
+                .unwrap();
+                jvp_program.validate_well_formed().unwrap();
+                vjp_program.validate_well_formed().unwrap();
+                let staged_forward = fj_interpreters::eval_jaxpr(
+                    &jvp_program,
+                    &[inputs.clone(), tangents.clone()].concat(),
+                )
+                .unwrap();
+                let staged_reverse = fj_interpreters::eval_jaxpr(
+                    &vjp_program,
+                    &[inputs.clone(), seeds.clone()].concat(),
+                )
+                .unwrap();
+                for (staged, eager) in staged_forward[outputs.len()..].iter().zip(&pushed.tangents)
+                {
+                    assert_batched_linalg_close(staged, eager, tolerance);
+                }
+                for (staged, eager) in staged_reverse.iter().zip(&pulled) {
+                    assert_batched_linalg_close(staged, eager, tolerance);
+                }
+                for lane in 0..4 {
+                    let local_inputs = inputs
+                        .iter()
+                        .map(|value| batched_linalg_test_lane(value, 2, lane))
+                        .collect::<Vec<_>>();
+                    let local_tangents = tangents
+                        .iter()
+                        .map(|value| batched_linalg_test_lane(value, 2, lane))
+                        .collect::<Vec<_>>();
+                    let local_outputs = outputs
+                        .iter()
+                        .map(|value| batched_linalg_test_lane(value, 2, lane))
+                        .collect::<Vec<_>>();
+                    let local_seeds = seeds
+                        .iter()
+                        .map(|value| batched_linalg_test_lane(value, 2, lane))
+                        .collect::<Vec<_>>();
+                    let independent_forward =
+                        jvp(&program, &local_inputs, &local_tangents).unwrap();
+                    let independent_reverse = vjp(
+                        primitive,
+                        &local_inputs,
+                        &local_seeds,
+                        &local_outputs,
+                        &params,
+                    )
+                    .unwrap();
+                    for (batch, local) in pushed.tangents.iter().zip(&independent_forward.tangents)
+                    {
+                        assert_batched_linalg_close(
+                            &batched_linalg_test_lane(batch, 2, lane),
+                            local,
+                            tolerance,
+                        );
+                    }
+                    for (batch, local) in pulled.iter().zip(&independent_reverse) {
+                        assert_batched_linalg_close(
+                            &batched_linalg_test_lane(batch, 2, lane),
+                            local,
+                            tolerance,
+                        );
+                    }
+                }
+                if primitive == Primitive::Lu {
+                    for tangent in &pushed.tangents[1..] {
+                        assert_eq!(tangent.dtype(), DType::I32);
+                        assert!(is_zero_value(tangent));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_linalg_empty_derivatives_preserve_typed_outputs_and_core_shapes() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            for dims in [[3, 0, 2, 2], [2, 1, 0, 0]] {
+                let input = svd_ad_tensor(dtype, &dims, &[]);
+                for primitive in [
+                    Primitive::Cholesky,
+                    Primitive::Qr,
+                    Primitive::Svd,
+                    Primitive::Lu,
+                    Primitive::Eigh,
+                    Primitive::Det,
+                    Primitive::Slogdet,
+                ] {
+                    let outputs = eval_primitive_multi(
+                        primitive,
+                        std::slice::from_ref(&input),
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    let program = batched_linalg_test_program(primitive, 1, outputs.len());
+                    let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                    let pushed = jvp(
+                        &program,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&input),
+                    )
+                    .unwrap();
+                    let jvp_program = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                    let staged =
+                        fj_interpreters::eval_jaxpr(&jvp_program, &[input.clone(), input.clone()])
+                            .unwrap();
+                    for (slot, expected) in outputs.iter().enumerate() {
+                        assert_eq!(pushed.tangents[slot].dtype(), expected.dtype());
+                        assert_eq!(staged[outputs.len() + slot].dtype(), expected.dtype());
+                        assert!(is_zero_value(&pushed.tangents[slot]));
+                        assert_batched_linalg_close(
+                            &staged[outputs.len() + slot],
+                            &pushed.tangents[slot],
+                            0.0,
+                        );
+                    }
+                    let seeds = outputs.iter().map(ones_like).collect::<Vec<_>>();
+                    let pulled = vjp(
+                        primitive,
+                        std::slice::from_ref(&input),
+                        &seeds,
+                        &outputs,
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    assert_batched_linalg_close(&pulled[0], &input, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_linalg_symbolic_derivative_size_is_independent_of_batch_length() {
+        fn equation_count(program: &Jaxpr) -> usize {
+            program
+                .equations
+                .iter()
+                .map(|equation| {
+                    1 + equation
+                        .sub_jaxprs
+                        .iter()
+                        .map(equation_count)
+                        .sum::<usize>()
+                })
+                .sum()
+        }
+        let mut sizes = Vec::new();
+        for batch in [2, 1000] {
+            let avals = [AbstractValue {
+                dtype: DType::Complex64,
+                shape: Shape {
+                    dims: vec![batch, 3, 2],
+                },
+            }];
+            let program = fj_trace::make_jaxpr_fallible(
+                |inputs| {
+                    let (_, values, _) = inputs[0].svd(false)?;
+                    Ok(vec![values.square()?.reduce_sum(None)?])
+                },
+                vec![fj_trace::ShapedArray {
+                    dtype: avals[0].dtype,
+                    shape: avals[0].shape.clone(),
+                }],
+            )
+            .unwrap()
+            .into_executable_jaxpr();
+            assert!(
+                program
+                    .equations
+                    .iter()
+                    .any(|equation| equation.primitive == Primitive::Svd)
+            );
+            let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let reverse = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            assert!(
+                forward
+                    .equations
+                    .iter()
+                    .any(|equation| equation.primitive == Primitive::Scan)
+            );
+            assert!(
+                reverse
+                    .equations
+                    .iter()
+                    .any(|equation| equation.primitive == Primitive::Scan)
+            );
+            sizes.push((equation_count(&forward), equation_count(&reverse)));
+        }
+        assert_eq!(sizes[0], sizes[1]);
+    }
+
+    #[test]
+    fn batched_linalg_decomposition_seed_dtypes_follow_rank_two_validation() {
+        for batch in [0, 2] {
+            let data = [(4.0, 0.0), (0.0, 0.0), (0.0, 0.0), (2.0, 0.0)].repeat(batch as usize);
+            let input = svd_ad_tensor(DType::F32, &[batch, 2, 2], &data);
+            let wrong_tangent = svd_ad_tensor(DType::F64, &[batch, 2, 2], &data);
+            for primitive in [Primitive::Lu, Primitive::Svd] {
+                let program = batched_linalg_test_program(primitive, 1, 3);
+                assert!(
+                    jvp(
+                        &program,
+                        std::slice::from_ref(&input),
+                        std::slice::from_ref(&wrong_tangent)
+                    )
+                    .is_err()
+                );
+                let outputs =
+                    eval_primitive_multi(primitive, std::slice::from_ref(&input), &BTreeMap::new())
+                        .unwrap();
+                let mut seeds = outputs.iter().map(ones_like).collect::<Vec<_>>();
+                seeds[0] = wrong_tangent.clone();
+                assert!(
+                    vjp(
+                        primitive,
+                        std::slice::from_ref(&input),
+                        &seeds,
+                        &outputs,
+                        &BTreeMap::new()
+                    )
+                    .is_err()
+                );
+                if primitive == Primitive::Lu {
+                    seeds[0] = ones_like(&outputs[0]);
+                    seeds[1] = Value::scalar_f64(f64::NAN);
+                    seeds[2] = Value::scalar_f64(f64::NAN);
+                    let result = vjp(
+                        primitive,
+                        std::slice::from_ref(&input),
+                        &seeds,
+                        &outputs,
+                        &BTreeMap::new(),
+                    )
+                    .unwrap();
+                    assert_eq!(result[0].dtype(), DType::F32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_linalg_mixed_dtype_solve_adjoints_reduce_broadcast_prefixes() {
+        let lhs = svd_ad_tensor(
+            DType::F32,
+            &[2, 1, 2, 2],
+            &[
+                (2.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (8.0, 0.0),
+            ],
+        );
+        let rhs = svd_ad_tensor(
+            DType::Complex128,
+            &[1, 3, 2, 1],
+            &[
+                (2.0, 1.0),
+                (4.0, -0.5),
+                (3.0, 2.0),
+                (5.0, 1.0),
+                (1.0, -1.0),
+                (2.0, 0.5),
+            ],
+        );
+        let expected_rhs = svd_ad_tensor(
+            DType::Complex128,
+            &[1, 3, 2, 1],
+            &[(0.75, 0.0), (0.375, 0.0)].repeat(3),
+        );
+        for primitive in [Primitive::Solve, Primitive::TriangularSolve] {
+            let inputs = [lhs.clone(), rhs.clone()];
+            let program = batched_linalg_test_program(primitive, 2, 1);
+            let outputs = eval_primitive_multi(primitive, &inputs, &BTreeMap::new()).unwrap();
+            assert_eq!(outputs[0].as_tensor().unwrap().shape.dims, [2, 3, 2, 1]);
+            assert_eq!(outputs[0].dtype(), DType::Complex128);
+            let seeds = [ones_like(&outputs[0])];
+            let reverse =
+                build_vjp_jaxpr_with_avals(&program, &[0, 1], &symbolic_input_avals(&inputs))
+                    .unwrap();
+            let staged =
+                fj_interpreters::eval_jaxpr(&reverse, &[inputs.to_vec(), seeds.to_vec()].concat())
+                    .unwrap();
+            let eager = vjp(primitive, &inputs, &seeds, &outputs, &BTreeMap::new()).unwrap();
+            let triangular = primitive == Primitive::TriangularSolve;
+            let expected_lhs = svd_ad_tensor(
+                DType::F32,
+                &[2, 1, 2, 2],
+                &[
+                    (-1.5, 0.0),
+                    (if triangular { 0.0 } else { -1.375 }, 0.0),
+                    (-0.75, 0.0),
+                    (-0.6875, 0.0),
+                    (-0.375, 0.0),
+                    (if triangular { 0.0 } else { -0.34375 }, 0.0),
+                    (-0.1875, 0.0),
+                    (-0.171875, 0.0),
+                ],
+            );
+            for gradients in [&staged, &eager] {
+                assert_batched_linalg_close(&gradients[0], &expected_lhs, 0.0);
+                assert_batched_linalg_close(&gradients[1], &expected_rhs, 0.0);
+            }
+            let empty = svd_ad_tensor(DType::F32, &[0, 1, 2, 2], &[]);
+            let empty_inputs = [empty.clone(), rhs.clone()];
+            let empty_outputs =
+                eval_primitive_multi(primitive, &empty_inputs, &BTreeMap::new()).unwrap();
+            let empty_seeds = [ones_like(&empty_outputs[0])];
+            let empty_reverse =
+                build_vjp_jaxpr_with_avals(&program, &[0, 1], &symbolic_input_avals(&empty_inputs))
+                    .unwrap();
+            let gradients = fj_interpreters::eval_jaxpr(
+                &empty_reverse,
+                &[empty_inputs.to_vec(), empty_seeds.to_vec()].concat(),
+            )
+            .unwrap();
+            assert_batched_linalg_close(&gradients[0], &empty, 0.0);
+            assert_batched_linalg_close(&gradients[1], &zeros_like(&rhs), 0.0);
+        }
+    }
+
+    #[test]
+    fn batched_linalg_triangular_vector_rhs_and_boolean_aliases_have_exact_derivatives() {
+        for dtype in [DType::F32, DType::F64] {
+            let array = |dims: &[u32], values: &[f64]| {
+                svd_ad_tensor(
+                    dtype,
+                    dims,
+                    &values.iter().map(|&value| (value, 0.0)).collect::<Vec<_>>(),
+                )
+            };
+            for (options, matrix, rhs, expected_push, expected_a, expected_b) in [
+                (
+                    vec![],
+                    [2.0, 0.0, 1.0, 4.0],
+                    [2.0, 5.0],
+                    [-0.5, -0.125],
+                    [-0.375, 0.0, -0.25, -0.25],
+                    [0.375, 0.25],
+                ),
+                (
+                    vec![("lower", "0")],
+                    [2.0, 1.0, 0.0, 4.0],
+                    [3.0, 4.0],
+                    [-0.375, -0.25],
+                    [-0.5, -0.5, 0.0, -0.125],
+                    [0.5, 0.125],
+                ),
+                (
+                    vec![("transpose_a", "yes")],
+                    [2.0, 0.0, 1.0, 4.0],
+                    [3.0, 4.0],
+                    [-0.375, -0.25],
+                    [-0.5, 0.0, -0.5, -0.125],
+                    [0.5, 0.125],
+                ),
+                (
+                    vec![("unit_diagonal", "1")],
+                    [9.0, 0.0, 2.0, 9.0],
+                    [3.0, 8.0],
+                    [0.0, 0.0],
+                    [0.0, 0.0, -3.0, 0.0],
+                    [-1.0, 1.0],
+                ),
+            ] {
+                let params = options
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect::<BTreeMap<_, _>>();
+                let mut equation = multi_ad_equation(Primitive::TriangularSolve, &[0, 1], &[2]);
+                equation.params = params.clone();
+                let program = Jaxpr::new(
+                    vec![VarId(0), VarId(1)],
+                    Vec::new(),
+                    vec![VarId(2)],
+                    vec![equation],
+                );
+                let inputs = [array(&[1, 2, 2], &matrix), array(&[2], &rhs)];
+                let tangents = [
+                    array(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]),
+                    array(&[2], &[0.0, 0.0]),
+                ];
+                let eager = jvp(&program, &inputs, &tangents).unwrap();
+                assert_batched_linalg_close(
+                    &eager.tangents[0],
+                    &array(&[1, 2], &expected_push),
+                    0.0,
+                );
+                let avals = symbolic_input_avals(&inputs);
+                let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let staged = fj_interpreters::eval_jaxpr(
+                    &pushforward,
+                    &[inputs.to_vec(), tangents.to_vec()].concat(),
+                )
+                .unwrap();
+                assert_batched_linalg_close(&staged[1], &eager.tangents[0], 0.0);
+                let seeds = [ones_like(&eager.primals[0])];
+                let eager_reverse = vjp(
+                    Primitive::TriangularSolve,
+                    &inputs,
+                    &seeds,
+                    &eager.primals,
+                    &params,
+                )
+                .unwrap();
+                let pullback = build_vjp_jaxpr_with_avals(&program, &[0, 1], &avals).unwrap();
+                let staged_reverse = fj_interpreters::eval_jaxpr(
+                    &pullback,
+                    &[inputs.to_vec(), seeds.to_vec()].concat(),
+                )
+                .unwrap();
+                for gradients in [&eager_reverse, &staged_reverse] {
+                    assert_batched_linalg_close(
+                        &gradients[0],
+                        &array(&[1, 2, 2], &expected_a),
+                        0.0,
+                    );
+                    assert_batched_linalg_close(&gradients[1], &array(&[2], &expected_b), 0.0);
+                }
+            }
         }
     }
 

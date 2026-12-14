@@ -4445,3 +4445,253 @@ fn large_scatter_products_compose_with_jit_vmap_and_zero_safe_hvp() {
         assert_values(&curvature[1], &expected_curvature);
     }
 }
+
+fn assert_native_linalg_array(value: &Value, dtype: DType, dims: &[u32], expected: &[f64]) {
+    assert_eq!(value.dtype(), dtype);
+    let array = value.as_tensor().unwrap();
+    assert_eq!(array.shape.dims, dims);
+    array.validate_dtype_consistency().unwrap();
+    assert_values(value, expected);
+}
+
+#[test]
+fn native_batched_linalg_solve_and_inverse_have_shared_rhs_adjoints_and_exact_hvp() {
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(3)],
+        vec![
+            equation(Primitive::Solve, &[0, 1], 2),
+            equation(Primitive::ReduceSum, &[2], 3),
+        ],
+    );
+    for dtype in [DType::F32, DType::F64] {
+        let matrices = tensor(dtype, &[2, 1, 2, 2], &[2., 1., 0., 4., 4., 0., 2., 2.]);
+        let rhs = tensor(dtype, &[2], &[2., 4.]);
+        let inputs = vec![matrices.clone(), rhs.clone()];
+        let primal = fj_api::trace_jaxpr_for_values(
+            |args| Ok(vec![args[0].solve(&args[1])?, args[0].inv()?]),
+            &inputs,
+        )
+        .unwrap();
+        let output = jit(primal).call_with_evidence(inputs.clone()).unwrap();
+        output.composition_proof.verify().unwrap();
+        assert_native_linalg_array(&output.outputs[0], dtype, &[2, 1, 2], &[0.5, 1., 0.5, 1.5]);
+        assert_native_linalg_array(
+            &output.outputs[1],
+            dtype,
+            &[2, 1, 2, 2],
+            &[0.5, -0.125, 0., 0.25, 0.25, 0., -0.25, 0.5],
+        );
+
+        // For L=sum(A^-1 b), each matrix contributes -z*x^T to dA and z
+        // to the shared db, where x=A^-1 b and z=A^-T [1,1].
+        let gradient = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+            .with_grad_argnums(&[0, 1])
+            .with_finite_diff_grad_fallback(false)
+            .call_with_evidence(inputs.clone())
+            .unwrap();
+        gradient.composition_proof.verify().unwrap();
+        assert_native_linalg_array(
+            &gradient.outputs[0],
+            dtype,
+            &[2, 1, 2, 2],
+            &[-0.25, -0.5, -0.0625, -0.125, 0., 0., -0.25, -0.75],
+        );
+        assert_native_linalg_array(&gradient.outputs[1], dtype, &[2], &[0.5, 0.625]);
+
+        // Along dA=I and db=0, x'=-A^-1 x and z'=-A^-T z. These
+        // rational entries check curvature and the reduction into shared db.
+        let hvp =
+            fj_api::build_hvp_jaxpr_with_avals(&loss, &[0, 1], &input_avals(&inputs)).unwrap();
+        let curvature = jit(hvp)
+            .with_compile_option("allow_finite_diff_grad_fallback", "false")
+            .call(vec![
+                matrices.clone(),
+                rhs.clone(),
+                tensor(dtype, &[2, 1, 2, 2], &[1., 0., 0., 1., 1., 0., 0., 1.]),
+                tensor(dtype, &[2], &[0., 0.]),
+            ])
+            .unwrap();
+        assert_native_linalg_array(
+            &curvature[0],
+            dtype,
+            &[2, 1, 2, 2],
+            &[0.1875, 0.375, 0., 0., -0.0625, -0.1875, 0.1875, 0.6875],
+        );
+        assert_native_linalg_array(&curvature[1], dtype, &[2], &[-0.125, -0.21875]);
+
+        let inverse_loss = fj_api::trace_jaxpr_for_values(
+            |args| Ok(vec![args[0].inv()?.reduce_sum(None)?]),
+            std::slice::from_ref(&matrices),
+        )
+        .unwrap();
+        let inverse_gradient = compose(inverse_loss, vec![Transform::Jit, Transform::Grad])
+            .with_finite_diff_grad_fallback(false)
+            .call(vec![matrices])
+            .unwrap();
+        assert_native_linalg_array(
+            &inverse_gradient[0],
+            dtype,
+            &[2, 1, 2, 2],
+            &[-0.1875, -0.125, -0.046875, -0.03125, 0., 0., -0.125, -0.125],
+        );
+
+        // An empty batch contributes nothing to a shared, nonempty RHS.
+        // Its transpose must restore the original RHS shape instead of
+        // returning a zero with the empty broadcast batch prefix attached.
+        let empty_inputs = vec![tensor(dtype, &[2, 0, 2, 2], &[]), rhs];
+        assert_values(
+            &jit(loss.clone()).call(empty_inputs.clone()).unwrap()[0],
+            &[0.],
+        );
+        let empty_gradient = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+            .with_grad_argnums(&[0, 1])
+            .with_finite_diff_grad_fallback(false)
+            .call(empty_inputs)
+            .unwrap();
+        assert_native_linalg_array(&empty_gradient[0], dtype, &[2, 0, 2, 2], &[]);
+        assert_native_linalg_array(&empty_gradient[1], dtype, &[2], &[0., 0.]);
+    }
+}
+
+#[test]
+fn native_batched_linalg_cholesky_grad_and_hvp_compose_with_an_outer_vmap() {
+    let loss = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(4)],
+        vec![
+            equation(Primitive::Cholesky, &[0], 2),
+            equation(Primitive::Mul, &[2, 1], 3),
+            equation(Primitive::ReduceSum, &[3], 4),
+        ],
+    );
+    let diagonal_matrices = [4., 0., 0., 16., 16., 0., 0., 64.];
+    let expected_gradient = [0.25, 0., 0., 0.125, 0.125, 0., 0., 0.0625];
+    for dtype in [DType::F32, DType::F64] {
+        let matrices = tensor(dtype, &[2, 2, 2], &diagonal_matrices);
+        let diagonal_mask = tensor(dtype, &[2, 2], &[1., 0., 0., 1.]);
+        let inputs = vec![matrices.clone(), diagonal_mask.clone()];
+        assert_values(&jit(loss.clone()).call(inputs.clone()).unwrap()[0], &[18.]);
+        let gradient = compose(loss.clone(), vec![Transform::Jit, Transform::Grad])
+            .with_grad_argnums(&[0])
+            .with_finite_diff_grad_fallback(false)
+            .call_with_evidence(inputs.clone())
+            .unwrap();
+        gradient.composition_proof.verify().unwrap();
+        assert_native_linalg_array(&gradient.outputs[0], dtype, &[2, 2, 2], &expected_gradient);
+
+        // Restricted to diagonal SPD matrices, this objective is sum sqrt(a).
+        // The identity direction therefore gives -1/(4*a^(3/2)) on each
+        // diagonal and zero elsewhere, with no numerical-difference oracle.
+        let hvp = fj_api::build_hvp_jaxpr_with_avals(&loss, &[0], &input_avals(&inputs)).unwrap();
+        let curvature = jit(hvp)
+            .with_compile_option("allow_finite_diff_grad_fallback", "false")
+            .call(vec![
+                matrices,
+                diagonal_mask.clone(),
+                tensor(dtype, &[2, 2, 2], &[1., 0., 0., 1., 1., 0., 0., 1.]),
+                tensor(dtype, &[2, 2], &[0.; 4]),
+            ])
+            .unwrap();
+        assert_native_linalg_array(
+            &curvature[0],
+            dtype,
+            &[2, 2, 2],
+            &[
+                -1. / 32.,
+                0.,
+                0.,
+                -1. / 256.,
+                -1. / 256.,
+                0.,
+                0.,
+                -1. / 2048.,
+            ],
+        );
+
+        // Each mapped invocation still receives a native batch of two
+        // matrices. Scaling the second batch by four halves its gradient.
+        let outer_matrices = diagonal_matrices
+            .into_iter()
+            .chain(diagonal_matrices.map(|value| 4. * value))
+            .collect::<Vec<_>>();
+        let mapped = compose(
+            loss.clone(),
+            vec![Transform::Jit, Transform::Vmap, Transform::Grad],
+        )
+        .with_grad_argnums(&[0])
+        .with_vmap_in_axes("0,none")
+        .with_vmap_out_axes("0")
+        .with_finite_diff_grad_fallback(false)
+        .call_with_evidence(vec![
+            tensor(dtype, &[2, 2, 2, 2], &outer_matrices),
+            diagonal_mask,
+        ])
+        .unwrap();
+        mapped.composition_proof.verify().unwrap();
+        let expected = expected_gradient
+            .into_iter()
+            .chain(expected_gradient.map(|value| value / 2.))
+            .collect::<Vec<_>>();
+        assert_native_linalg_array(&mapped.outputs[0], dtype, &[2, 2, 2, 2], &expected);
+    }
+}
+
+#[test]
+fn native_batched_linalg_lu_keeps_mixed_output_dtypes_in_jvp_and_empty_batches() {
+    for dtype in [DType::F32, DType::F64] {
+        let matrices = tensor(dtype, &[2, 2, 2], &[0., 2., 1., 3., 4., 0., 2., 3.]);
+        let program = fj_api::trace_jaxpr_for_values(
+            |args| {
+                let (packed, pivots, permutation) = args[0].lu()?;
+                Ok(vec![packed, pivots, permutation])
+            },
+            std::slice::from_ref(&matrices),
+        )
+        .unwrap();
+        let primal = jit(program.clone()).call(vec![matrices.clone()]).unwrap();
+        assert_native_linalg_array(
+            &primal[0],
+            dtype,
+            &[2, 2, 2],
+            &[1., 3., 0., 2., 4., 0., 0.5, 3.],
+        );
+        assert_native_linalg_array(&primal[1], DType::I32, &[2, 2], &[1., 1., 0., 1.]);
+        assert_native_linalg_array(&primal[2], DType::I32, &[2, 2], &[1., 0., 0., 1.]);
+
+        // Positive rescaling preserves pivots and the unit-diagonal L;
+        // only the upper-triangular U entries scale in the packed factors.
+        let forward = fj_api::build_jvp_jaxpr_with_avals(
+            &program,
+            &input_avals(std::slice::from_ref(&matrices)),
+        )
+        .unwrap();
+        let outputs = jit(forward).call(vec![matrices.clone(), matrices]).unwrap();
+        assert_eq!(outputs.len(), 6);
+        assert_native_linalg_array(
+            &outputs[3],
+            dtype,
+            &[2, 2, 2],
+            &[1., 3., 0., 2., 4., 0., 0., 3.],
+        );
+        assert_native_linalg_array(&outputs[4], DType::I32, &[2, 2], &[0.; 4]);
+        assert_native_linalg_array(&outputs[5], DType::I32, &[2, 2], &[0.; 4]);
+
+        let empty = tensor(dtype, &[3, 0, 2, 2], &[]);
+        let forward = fj_api::build_jvp_jaxpr_with_avals(
+            &program,
+            &input_avals(std::slice::from_ref(&empty)),
+        )
+        .unwrap();
+        let outputs = jit(forward).call(vec![empty.clone(), empty]).unwrap();
+        assert_eq!(outputs.len(), 6);
+        for index in [0, 3] {
+            assert_native_linalg_array(&outputs[index], dtype, &[3, 0, 2, 2], &[]);
+        }
+        for index in [1, 2, 4, 5] {
+            assert_native_linalg_array(&outputs[index], DType::I32, &[3, 0, 2], &[]);
+        }
+    }
+}

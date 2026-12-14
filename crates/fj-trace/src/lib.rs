@@ -1342,16 +1342,16 @@ impl SimpleTraceContext {
                 let dtype = promote_dtype(inputs[0].dtype, inputs[1].dtype);
                 Ok(vec![ShapedArray { dtype, shape }])
             }
-            Primitive::Cholesky => infer_cholesky(inputs),
-            Primitive::Lu => infer_lu(inputs),
-            Primitive::Qr => infer_qr(inputs, params),
-            Primitive::Svd => infer_svd(inputs, params),
-            Primitive::TriangularSolve => infer_triangular_solve(inputs),
-            Primitive::Eigh => infer_eigh(inputs),
-            Primitive::Det => infer_det(inputs),
-            Primitive::Slogdet => infer_slogdet(inputs),
-            Primitive::Eig => infer_eig(inputs),
-            Primitive::Solve => infer_solve(inputs),
+            Primitive::Cholesky
+            | Primitive::Lu
+            | Primitive::Qr
+            | Primitive::Svd
+            | Primitive::TriangularSolve
+            | Primitive::Eigh
+            | Primitive::Det
+            | Primitive::Slogdet
+            | Primitive::Eig
+            | Primitive::Solve => infer_matrix_operation(primitive, inputs, params),
             Primitive::Fft | Primitive::Ifft => infer_complex_fft(primitive, inputs, params),
             Primitive::Rfft => infer_rfft(inputs, params),
             Primitive::Irfft => infer_irfft(inputs, params),
@@ -3300,7 +3300,12 @@ impl TraceContext for SimpleTraceContext {
             .map(|tracer_id| self.tracer_aval(*tracer_id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
 
-        if let Some(program) = lower_matrix_batch_primitive(primitive, &input_avals, &params)? {
+        // Keep native matrix equations until differentiation: their AD rules
+        // map an already-built local derivative in a compact scan. Lowering
+        // the primal first would force ordinary Scan AD to unroll every lane.
+        if primitive == Primitive::Eig
+            && let Some(program) = lower_matrix_batch_primitive(primitive, &input_avals, &params)?
+        {
             return self.inline_program(&program, input_ids, &input_avals);
         }
         let output_avals = Self::infer_primitive_output_avals(primitive, &input_avals, &params)?;
@@ -3483,45 +3488,6 @@ fn infer_reduce_sum(
         dtype: input.dtype,
         shape: Shape { dims: out_dims },
     }])
-}
-
-fn expect_single_matrix_input(
-    primitive: Primitive,
-    inputs: &[ShapedArray],
-) -> Result<&ShapedArray, TraceError> {
-    if inputs.len() != 1 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!("expected 1 input, got {}", inputs.len()),
-        });
-    }
-    let input = &inputs[0];
-    if input.shape.rank() < 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "expected rank >= 2 matrix input, got rank {}",
-                input.shape.rank()
-            ),
-        });
-    }
-    Ok(input)
-}
-
-fn expect_square_trailing_dims(
-    primitive: Primitive,
-    input: &ShapedArray,
-) -> Result<u32, TraceError> {
-    let rank = input.shape.rank();
-    let rows = input.shape.dims[rank - 2];
-    let cols = input.shape.dims[rank - 1];
-    if rows != cols {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!("expected square trailing dims, got ({rows}, {cols})"),
-        });
-    }
-    Ok(rows)
 }
 
 fn parse_bool_param(
@@ -3747,347 +3713,42 @@ fn to_real_dtype(dtype: DType) -> DType {
     }
 }
 
-fn infer_cholesky(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Cholesky;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    let _ = expect_square_trailing_dims(primitive, input)?;
-    Ok(vec![input.clone()])
-}
-
-fn infer_lu(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Lu;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    let rank = input.shape.rank();
-    let m = input.shape.dims[rank - 2];
-    let n = input.shape.dims[rank - 1];
-    let k = m.min(n);
-    let batch_dims = &input.shape.dims[..rank - 2];
-
-    let mut pivot_dims = batch_dims.to_vec();
-    pivot_dims.push(k);
-
-    let mut perm_dims = batch_dims.to_vec();
-    perm_dims.push(m);
-
-    Ok(vec![
-        input.clone(),
-        ShapedArray {
-            dtype: DType::I32,
-            shape: Shape { dims: pivot_dims },
-        },
-        ShapedArray {
-            dtype: DType::I32,
-            shape: Shape { dims: perm_dims },
-        },
-    ])
-}
-
-fn infer_qr(
+fn infer_matrix_operation(
+    primitive: Primitive,
     inputs: &[ShapedArray],
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Qr;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    let full_matrices = parse_bool_param(primitive, params, "full_matrices", false)?;
-
-    let rank = input.shape.rank();
-    let m = input.shape.dims[rank - 2];
-    let n = input.shape.dims[rank - 1];
-    let k = m.min(n);
-    let batch_dims = &input.shape.dims[..rank - 2];
-
-    let mut q_dims = batch_dims.to_vec();
-    let mut r_dims = batch_dims.to_vec();
-    if full_matrices {
-        q_dims.extend([m, m]);
-        r_dims.extend([m, n]);
-    } else {
-        q_dims.extend([m, k]);
-        r_dims.extend([k, n]);
+    // Keep the established structured parameter errors while sharing matrix
+    // shape validation, broadcasting, and result dtypes with native execution.
+    if matches!(primitive, Primitive::Qr | Primitive::Svd) {
+        parse_bool_param(primitive, params, "full_matrices", false)?;
     }
-
-    Ok(vec![
-        ShapedArray {
+    if primitive == Primitive::TriangularSolve {
+        parse_bool_param(primitive, params, "lower", true)?;
+        parse_bool_param(primitive, params, "transpose_a", false)?;
+        parse_bool_param(primitive, params, "unit_diagonal", false)?;
+    }
+    let inputs = inputs
+        .iter()
+        .map(|input| fj_core::AbstractValue {
             dtype: input.dtype,
-            shape: Shape { dims: q_dims },
-        },
-        ShapedArray {
-            dtype: input.dtype,
-            shape: Shape { dims: r_dims },
-        },
-    ])
-}
-
-fn infer_svd(
-    inputs: &[ShapedArray],
-    params: &BTreeMap<String, String>,
-) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Svd;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    let full_matrices = parse_bool_param(primitive, params, "full_matrices", false)?;
-
-    let rank = input.shape.rank();
-    let m = input.shape.dims[rank - 2];
-    let n = input.shape.dims[rank - 1];
-    let k = m.min(n);
-    let batch_dims = &input.shape.dims[..rank - 2];
-
-    let mut u_dims = batch_dims.to_vec();
-    let mut s_dims = batch_dims.to_vec();
-    let mut vt_dims = batch_dims.to_vec();
-
-    if full_matrices {
-        u_dims.extend([m, m]);
-        vt_dims.extend([n, n]);
-    } else {
-        u_dims.extend([m, k]);
-        vt_dims.extend([k, n]);
-    }
-    s_dims.push(k);
-
-    Ok(vec![
-        ShapedArray {
-            dtype: input.dtype,
-            shape: Shape { dims: u_dims },
-        },
-        ShapedArray {
-            dtype: to_real_dtype(input.dtype),
-            shape: Shape { dims: s_dims },
-        },
-        ShapedArray {
-            dtype: input.dtype,
-            shape: Shape { dims: vt_dims },
-        },
-    ])
-}
-
-fn infer_triangular_solve(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::TriangularSolve;
-    if inputs.len() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
+            shape: input.shape.clone(),
+        })
+        .collect::<Vec<_>>();
+    let plan = fj_core::MatrixBatchPlan::for_primitive(primitive, &inputs, params)
+        .map_err(|detail| TraceError::ShapeInferenceFailed { primitive, detail })?
+        .ok_or_else(|| TraceError::ShapeInferenceFailed {
             primitive,
-            detail: format!("expected 2 inputs, got {}", inputs.len()),
-        });
-    }
-
-    let lhs = &inputs[0];
-    let rhs = &inputs[1];
-    if lhs.shape.rank() < 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!("lhs must be rank >= 2, got {}", lhs.shape.rank()),
-        });
-    }
-    let lhs_batch_rank = lhs.shape.rank() - 2;
-    if rhs.shape.rank() < lhs_batch_rank + 1 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "rhs rank {} is incompatible with lhs batch rank {}",
-                rhs.shape.rank(),
-                lhs_batch_rank
-            ),
-        });
-    }
-
-    let lhs_batch_dims = &lhs.shape.dims[..lhs_batch_rank];
-    let rhs_batch_dims = &rhs.shape.dims[..lhs_batch_rank];
-    if lhs_batch_dims != rhs_batch_dims {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "lhs/rhs batch dims mismatch: lhs={:?}, rhs={:?}",
-                lhs_batch_dims, rhs_batch_dims
-            ),
-        });
-    }
-
-    let n = expect_square_trailing_dims(primitive, lhs)?;
-    let rhs_contract_dim = rhs.shape.dims[lhs_batch_rank];
-    if rhs_contract_dim != n {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "rhs leading matrix dim {} must match lhs size {}",
-                rhs_contract_dim, n
-            ),
-        });
-    }
-
-    let trailing = rhs.shape.rank() - lhs_batch_rank;
-    if trailing != 1 && trailing != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "rhs must be batched vector or matrix (trailing dims 1 or 2), got {}",
-                trailing
-            ),
-        });
-    }
-
-    Ok(vec![ShapedArray {
-        dtype: promote_dtype(lhs.dtype, rhs.dtype),
-        shape: rhs.shape.clone(),
-    }])
-}
-
-fn infer_eigh(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Eigh;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    let n = expect_square_trailing_dims(primitive, input)?;
-
-    let rank = input.shape.rank();
-    let batch_dims = &input.shape.dims[..rank - 2];
-
-    let mut eigenvalues_dims = batch_dims.to_vec();
-    eigenvalues_dims.push(n);
-
-    Ok(vec![
-        ShapedArray {
-            dtype: to_real_dtype(input.dtype),
-            shape: Shape {
-                dims: eigenvalues_dims,
-            },
-        },
-        input.clone(),
-    ])
-}
-
-/// Determinant scalar dtype, matching eval_det: complex -> same complex dtype;
-/// real float (f32/bf16/f16/f64) -> same float dtype; integer -> F64 (int linalg
-/// promotes to float). Keeps the three layers (eval / fj-trace / partial_eval) in
-/// agreement (the prior hardcoded F64 widened f32 determinants in inference).
-fn det_scalar_dtype(input: DType) -> DType {
-    match input {
-        DType::Complex64 => DType::Complex64,
-        DType::Complex128 => DType::Complex128,
-        DType::F32 => DType::F32,
-        DType::BF16 => DType::BF16,
-        DType::F16 => DType::F16,
-        _ => DType::F64,
-    }
-}
-
-/// slogdet's logabsdet is always real: complex -> its real component float
-/// (Complex64 -> F32, Complex128 -> F64); otherwise same as `det_scalar_dtype`.
-fn slogdet_logabsdet_dtype(input: DType) -> DType {
-    match input {
-        DType::Complex64 => DType::F32,
-        DType::Complex128 => DType::F64,
-        other => det_scalar_dtype(other),
-    }
-}
-
-fn infer_det(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Det;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    if input.shape.rank() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "det expects a 2-D square matrix, got rank {}",
-                input.shape.rank()
-            ),
-        });
-    }
-    expect_square_trailing_dims(primitive, input)?;
-    // eval_det preserves the input's float/complex dtype (int -> F64).
-    Ok(vec![ShapedArray {
-        dtype: det_scalar_dtype(input.dtype),
-        shape: Shape { dims: Vec::new() },
-    }])
-}
-
-fn infer_slogdet(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Slogdet;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    if input.shape.rank() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "slogdet expects a 2-D square matrix, got rank {}",
-                input.shape.rank()
-            ),
-        });
-    }
-    expect_square_trailing_dims(primitive, input)?;
-    // eval_slogdet preserves dtype: sign keeps det_scalar_dtype (complex for complex
-    // input, float for real); logabsdet is real (complex -> real-component float).
-    Ok(vec![
-        ShapedArray {
-            dtype: det_scalar_dtype(input.dtype),
-            shape: Shape { dims: Vec::new() },
-        },
-        ShapedArray {
-            dtype: slogdet_logabsdet_dtype(input.dtype),
-            shape: Shape { dims: Vec::new() },
-        },
-    ])
-}
-
-fn infer_eig(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Eig;
-    let input = expect_single_matrix_input(primitive, inputs)?;
-    if input.shape.rank() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "eig expects a 2-D square matrix, got rank {}",
-                input.shape.rank()
-            ),
-        });
-    }
-    let n = expect_square_trailing_dims(primitive, input)?;
-    // eval_eig returns (eigenvalues [n], eigenvectors [n, n]) as Complex128.
-    Ok(vec![
-        ShapedArray {
-            dtype: DType::Complex128,
-            shape: Shape { dims: vec![n] },
-        },
-        ShapedArray {
-            dtype: DType::Complex128,
-            shape: Shape { dims: vec![n, n] },
-        },
-    ])
-}
-
-fn infer_solve(inputs: &[ShapedArray]) -> Result<Vec<ShapedArray>, TraceError> {
-    let primitive = Primitive::Solve;
-    if inputs.len() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!("expected 2 inputs (A, b), got {}", inputs.len()),
-        });
-    }
-    let a = &inputs[0];
-    let b = &inputs[1];
-    if a.shape.rank() != 2 {
-        return Err(TraceError::ShapeInferenceFailed {
-            primitive,
-            detail: format!(
-                "solve expects a 2-D square matrix A, got rank {}",
-                a.shape.rank()
-            ),
-        });
-    }
-    let n = expect_square_trailing_dims(primitive, a)?;
-    let shape = match b.shape.dims.as_slice() {
-        [] if n == 1 => Shape::vector(1),
-        [rows] | [rows, _] if *rows == n => b.shape.clone(),
-        _ => {
-            return Err(TraceError::ShapeInferenceFailed {
-                primitive,
-                detail: format!(
-                    "solve: expected RHS shape [{n}] or [{n}, k], got {:?}",
-                    b.shape.dims
-                ),
-            });
-        }
-    };
-    Ok(vec![ShapedArray {
-        dtype: fj_core::solve_result_dtype(a.dtype, b.dtype),
-        shape,
-    }])
+            detail: "primitive has no matrix shape rule".to_owned(),
+        })?;
+    Ok(plan
+        .output_avals()
+        .into_iter()
+        .map(|output| ShapedArray {
+            dtype: output.dtype,
+            shape: output.shape,
+        })
+        .collect())
 }
 
 fn infer_top_k(
@@ -14467,7 +14128,14 @@ mod tests {
             dtype: DType::F64,
             shape: Shape { dims },
         };
-        assert!(infer_solve(&[aval(vec![2, 2]), aval(vec![2, 1, 1])]).is_err());
+        assert!(
+            infer_matrix_operation(
+                Primitive::Solve,
+                &[aval(vec![2, 2]), aval(vec![2, 1, 1])],
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]

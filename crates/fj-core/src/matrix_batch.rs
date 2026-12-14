@@ -141,27 +141,30 @@ impl MatrixBatchPlan {
                 let rhs = &inputs[1];
                 let batch_rank = plan.batch_shape.rank();
                 let rhs_rank = rhs.shape.rank();
-                if rhs_rank != batch_rank + 1 && rhs_rank != batch_rank + 2 {
+                // Keep matching-prefix vectors ahead of matrices when both
+                // interpretations are possible. Otherwise a shared matrix
+                // such as [n, k] must not be mistaken for a batch of vectors.
+                let batched_vector = rhs_rank == batch_rank + 1
+                    && rhs.shape.dims.last() == Some(&n)
+                    && broadcast_batches(&plan.batch_shape.dims, &rhs.shape.dims[..rhs_rank - 1])
+                        .is_ok();
+                let (batch, core) = if (rhs_rank == 1 && rhs.shape.dims.first() == Some(&n))
+                    || batched_vector
+                {
+                    (rhs.shape.dims[..rhs_rank - 1].to_vec(), vec![n])
+                } else if rhs_rank >= 2 && rhs.shape.dims[rhs_rank - 2] == n {
+                    (
+                        rhs.shape.dims[..rhs_rank - 2].to_vec(),
+                        rhs.shape.dims[rhs_rank - 2..].to_vec(),
+                    )
+                } else {
                     return Err(format!(
-                        "triangular_solve RHS must have {batch_rank} batch dimensions followed by a vector or matrix, got {:?}",
+                        "triangular_solve: expected RHS shape [{n}], a matching batch of vectors, or [..., {n}, k], got {:?}",
                         rhs.shape.dims
                     ));
-                }
-                if rhs.shape.dims[..batch_rank] != plan.batch_shape.dims {
-                    return Err(format!(
-                        "triangular_solve lhs/rhs batch dims mismatch: lhs={:?}, rhs={:?}",
-                        plan.batch_shape.dims,
-                        &rhs.shape.dims[..batch_rank]
-                    ));
-                }
-                if rhs.shape.dims[batch_rank] != n {
-                    return Err(format!(
-                        "triangular_solve RHS leading matrix dimension must match lhs size {n}, got {:?}",
-                        rhs.shape.dims
-                    ));
-                }
-                let core = rhs.shape.dims[batch_rank..].to_vec();
-                plan.input_batch_shapes.push(plan.batch_shape.clone());
+                };
+                plan.batch_shape.dims = broadcast_batches(&plan.batch_shape.dims, &batch)?;
+                plan.input_batch_shapes.push(Shape { dims: batch });
                 plan.input_core_shapes.push(Shape { dims: core.clone() });
                 vec![aval(promote_triangular_dtype(dtype, rhs.dtype), core)]
             }
@@ -360,6 +363,43 @@ mod tests {
                 aval(DType::I32, &[0, 3]),
                 aval(DType::I32, &[0, 4]),
             ]
+        );
+    }
+
+    #[test]
+    fn matrix_batch_plan_broadcasts_triangular_matrix_and_vector_operands() {
+        for (lhs, rhs, core, output) in [
+            (vec![2, 3, 3], vec![3, 2], vec![3, 2], vec![2, 3, 2]),
+            (vec![5, 3, 3], vec![3, 2], vec![3, 2], vec![5, 3, 2]),
+            (
+                vec![2, 1, 3, 3],
+                vec![4, 3, 2],
+                vec![3, 2],
+                vec![2, 4, 3, 2],
+            ),
+            (vec![2, 1, 3, 3], vec![1, 4, 3], vec![3], vec![2, 4, 3]),
+            (vec![2, 1, 3, 3], vec![3], vec![3], vec![2, 1, 3]),
+            // This ambiguous RHS retains the existing vector interpretation.
+            (vec![3, 3, 3], vec![3, 3], vec![3], vec![3, 3]),
+            (vec![0, 3, 3], vec![3, 2], vec![3, 2], vec![0, 3, 2]),
+        ] {
+            let plan = MatrixBatchPlan::for_primitive(
+                Primitive::TriangularSolve,
+                &[aval(DType::F64, &lhs), aval(DType::F32, &rhs)],
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(plan.input_core_shapes[1].dims, core);
+            assert_eq!(plan.output_avals(), vec![aval(DType::F64, &output)]);
+        }
+        assert!(
+            MatrixBatchPlan::for_primitive(
+                Primitive::TriangularSolve,
+                &[aval(DType::F64, &[5, 3, 3]), aval(DType::F64, &[2, 3, 2]),],
+                &BTreeMap::new(),
+            )
+            .is_err()
         );
     }
 

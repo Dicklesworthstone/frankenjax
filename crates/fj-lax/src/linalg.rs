@@ -7865,6 +7865,318 @@ mod tests {
     use crate::tensor_contraction::matmul_2d;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn native_batched_linalg_matches_independent_matrices() {
+        for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+            let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+            let matrix = |scale: f64| {
+                complex_matrix_to_value(
+                    2,
+                    2,
+                    &[
+                        (4.0 + scale, 0.0),
+                        (1.0, if complex { -0.5 } else { 0.0 }),
+                        (1.0, if complex { 0.5 } else { 0.0 }),
+                        (3.0 + scale, 0.0),
+                    ],
+                    dtype,
+                )
+                .unwrap()
+            };
+            let lanes = [matrix(0.0), matrix(1.0), matrix(2.0), matrix(3.0)];
+            let stacked = TensorValue::stack_axis0(&lanes).unwrap();
+            let batched = Value::Tensor(
+                TensorValue::new_with_literal_buffer(
+                    dtype,
+                    Shape {
+                        dims: vec![2, 2, 2, 2],
+                    },
+                    stacked.elements,
+                )
+                .unwrap(),
+            );
+            for primitive in [
+                Primitive::Cholesky,
+                Primitive::Qr,
+                Primitive::Svd,
+                Primitive::Lu,
+                Primitive::Eigh,
+                Primitive::Det,
+                Primitive::Slogdet,
+            ] {
+                let params = BTreeMap::from([("full_matrices".to_owned(), "false".to_owned())]);
+                let outputs =
+                    crate::eval_primitive_multi(primitive, std::slice::from_ref(&batched), &params)
+                        .unwrap();
+                for (index, lane) in lanes.iter().enumerate() {
+                    let expected =
+                        crate::eval_primitive_multi(primitive, std::slice::from_ref(lane), &params)
+                            .unwrap();
+                    for (output, expected) in outputs.iter().zip(expected) {
+                        let first = output.as_tensor().unwrap().slice_axis0(index / 2).unwrap();
+                        let actual = first.as_tensor().unwrap().slice_axis0(index % 2).unwrap();
+                        assert_eq!(actual, expected, "{primitive:?} {dtype:?} lane {index}");
+                        if let Value::Tensor(tensor) = actual {
+                            tensor.validate_dtype_consistency().unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_batched_linalg_rectangular_factors_and_full_matrices() {
+        for (m, n) in [(3, 2), (2, 3)] {
+            let data = (0..m * n)
+                .map(|index| (index as f64 * 0.3 + 1.0, index as f64 * 0.1))
+                .collect::<Vec<_>>();
+            let first = complex_matrix_to_value(m, n, &data, DType::Complex64).unwrap();
+            let second = complex_matrix_to_value(
+                m,
+                n,
+                &data
+                    .iter()
+                    .map(|&(re, im)| (re + 0.2, im - 0.1))
+                    .collect::<Vec<_>>(),
+                DType::Complex64,
+            )
+            .unwrap();
+            let lanes = [first, second];
+            let batch = Value::Tensor(TensorValue::stack_axis0(&lanes).unwrap());
+            for primitive in [Primitive::Qr, Primitive::Svd, Primitive::Lu] {
+                for full in [false, true] {
+                    let params = BTreeMap::from([("full_matrices".to_owned(), full.to_string())]);
+                    let outputs = crate::eval_primitive_multi(
+                        primitive,
+                        std::slice::from_ref(&batch),
+                        &params,
+                    )
+                    .unwrap();
+                    for (index, lane) in lanes.iter().enumerate() {
+                        let local = crate::eval_primitive_multi(
+                            primitive,
+                            std::slice::from_ref(lane),
+                            &params,
+                        )
+                        .unwrap();
+                        for (output, expected) in outputs.iter().zip(local) {
+                            assert_eq!(
+                                output.as_tensor().unwrap().slice_axis0(index).unwrap(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_batched_solves_broadcast_prefixes_and_preserve_vector_rhs() {
+        let a = Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape {
+                    dims: vec![2, 1, 2, 2],
+                },
+                vec![2.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 8.0],
+            )
+            .unwrap(),
+        );
+        let b = Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape {
+                    dims: vec![1, 3, 2, 1],
+                },
+                vec![2.0, 8.0, 4.0, 12.0, 6.0, 16.0],
+            )
+            .unwrap(),
+        );
+        let expected = Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape {
+                    dims: vec![2, 3, 2, 1],
+                },
+                vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 0.5, 1.0, 1.0, 1.5, 1.5, 2.0],
+            )
+            .unwrap(),
+        );
+        for primitive in [Primitive::Solve, Primitive::TriangularSolve] {
+            assert_eq!(
+                crate::eval_primitive(primitive, &[a.clone(), b.clone()], &BTreeMap::new())
+                    .unwrap(),
+                expected
+            );
+            let vector = Value::vector_f64(&[2.0, 8.0]).unwrap();
+            let output =
+                crate::eval_primitive(primitive, &[a.clone(), vector], &BTreeMap::new()).unwrap();
+            let tensor = output.as_tensor().unwrap();
+            assert_eq!(tensor.shape.dims, [2, 1, 2]);
+            assert_eq!(tensor.to_f64_vec().unwrap(), [1.0, 2.0, 0.5, 1.0]);
+        }
+        let vector_batch = Value::Tensor(
+            TensorValue::new_f64_values(
+                Shape {
+                    dims: vec![2, 1, 2],
+                },
+                vec![2.0, 8.0, 4.0, 16.0],
+            )
+            .unwrap(),
+        );
+        let output = crate::eval_primitive(
+            Primitive::TriangularSolve,
+            &[a, vector_batch],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.as_tensor().unwrap().to_f64_vec().unwrap(),
+            [1.0, 2.0, 1.0, 2.0]
+        );
+        for batch in [2, 5] {
+            let matrices = Value::Tensor(
+                TensorValue::new_f64_values(
+                    Shape {
+                        dims: vec![batch, 3, 3],
+                    },
+                    [2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 8.0].repeat(batch as usize),
+                )
+                .unwrap(),
+            );
+            let shared = Value::Tensor(
+                TensorValue::new_f64_values(
+                    Shape { dims: vec![3, 2] },
+                    vec![2.0, 4.0, 8.0, 12.0, 24.0, 32.0],
+                )
+                .unwrap(),
+            );
+            let output = crate::eval_primitive(
+                Primitive::TriangularSolve,
+                &[matrices, shared],
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(output.as_tensor().unwrap().shape.dims, [batch, 3, 2]);
+            assert_eq!(
+                output.as_tensor().unwrap().to_f64_vec().unwrap(),
+                [1.0, 2.0, 2.0, 3.0, 3.0, 4.0].repeat(batch as usize)
+            );
+        }
+    }
+
+    #[test]
+    fn native_batched_linalg_empty_batches_keep_signatures_and_validate_requests() {
+        let empty = |dtype, dims| {
+            Value::Tensor(TensorValue::new(dtype, Shape { dims }, Vec::new()).unwrap())
+        };
+        let matrix = empty(DType::Complex64, vec![2, 0, 3, 3]);
+        for (primitive, suffixes, dtypes) in [
+            (
+                Primitive::Cholesky,
+                vec![vec![3, 3]],
+                vec![DType::Complex64],
+            ),
+            (
+                Primitive::Qr,
+                vec![vec![3, 3], vec![3, 3]],
+                vec![DType::Complex64, DType::Complex64],
+            ),
+            (
+                Primitive::Svd,
+                vec![vec![3, 3], vec![3], vec![3, 3]],
+                vec![DType::Complex64, DType::F32, DType::Complex64],
+            ),
+            (
+                Primitive::Lu,
+                vec![vec![3, 3], vec![3], vec![3]],
+                vec![DType::Complex64, DType::I32, DType::I32],
+            ),
+            (
+                Primitive::Eigh,
+                vec![vec![3], vec![3, 3]],
+                vec![DType::F32, DType::Complex64],
+            ),
+            (Primitive::Det, vec![vec![]], vec![DType::Complex64]),
+            (
+                Primitive::Slogdet,
+                vec![vec![], vec![]],
+                vec![DType::Complex64, DType::F32],
+            ),
+        ] {
+            let outputs = crate::eval_primitive_multi(
+                primitive,
+                std::slice::from_ref(&matrix),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            for ((output, suffix), dtype) in outputs.iter().zip(suffixes).zip(dtypes) {
+                let tensor = output.as_tensor().unwrap();
+                assert_eq!(tensor.dtype, dtype);
+                assert_eq!(tensor.shape.dims, [vec![2, 0], suffix].concat());
+                assert!(tensor.is_empty());
+                tensor.validate_dtype_consistency().unwrap();
+            }
+        }
+        let nonsquare = empty(DType::F64, vec![0, 2, 3]);
+        for primitive in [
+            Primitive::Cholesky,
+            Primitive::Eigh,
+            Primitive::Det,
+            Primitive::Slogdet,
+        ] {
+            assert!(
+                crate::eval_primitive_multi(
+                    primitive,
+                    std::slice::from_ref(&nonsquare),
+                    &BTreeMap::new()
+                )
+                .is_err()
+            );
+        }
+        let bad_params = BTreeMap::from([("full_matrices".to_owned(), "invalid".to_owned())]);
+        assert!(
+            crate::eval_primitive_multi(Primitive::Svd, std::slice::from_ref(&matrix), &bad_params)
+                .is_err()
+        );
+        assert!(
+            crate::eval_primitive(
+                Primitive::Solve,
+                &[
+                    empty(DType::F64, vec![0, 2, 2]),
+                    empty(DType::F64, vec![0, 3, 1])
+                ],
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            crate::eval_primitive(
+                Primitive::Cholesky,
+                &[empty(DType::Bool, vec![0, 2, 2])],
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+        for primitive in [
+            Primitive::Cholesky,
+            Primitive::Qr,
+            Primitive::Svd,
+            Primitive::Lu,
+            Primitive::Eigh,
+            Primitive::Det,
+            Primitive::Slogdet,
+        ] {
+            let matrices = empty(DType::F64, vec![2, 0, 0]);
+            let outputs =
+                crate::eval_primitive_multi(primitive, &[matrices], &BTreeMap::new()).unwrap();
+            assert!(
+                outputs
+                    .iter()
+                    .all(|output| output.as_tensor().unwrap().shape.dims[0] == 2)
+            );
+        }
+    }
+
     /// Deterministic Hermitian n×n test matrix (H = (M + Mᴴ)/2, real diagonal).
     fn hermitian_test_matrix(n: usize) -> Vec<(f64, f64)> {
         let rnd = |i: usize, j: usize, salt: u64| -> f64 {
