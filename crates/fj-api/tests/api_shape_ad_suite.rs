@@ -4803,3 +4803,169 @@ fn abstract_shape_queries_do_not_materialize_large_tensor_inputs() {
         }]
     );
 }
+
+#[test]
+fn execution_scopes_interrupt_warm_public_transform_wrappers() {
+    use fj_api::{CancellationToken, ExecutionContext, with_execution_context};
+
+    let program = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![equation(Primitive::Square, &[0], 1)],
+    );
+    let compiled = jit(program.clone());
+    let gradient = grad(program.clone());
+    let value_gradient = fj_api::value_and_grad(program);
+    let args = vec![Value::scalar_f64(3.0)];
+    assert_eq!(compiled.call(args.clone()).unwrap(), vec![Value::scalar_f64(9.0)]);
+    assert_eq!(gradient.call(args.clone()).unwrap(), vec![Value::scalar_f64(6.0)]);
+    value_gradient.call(args.clone()).unwrap();
+
+    let token = CancellationToken::new();
+    token.cancel("api-warm-scope");
+    let cancelled = ExecutionContext::new(token);
+    let errors = with_execution_context(&cancelled, || {
+        vec![
+            compiled.call(args.clone()).unwrap_err(),
+            gradient.call(args.clone()).unwrap_err(),
+            value_gradient.call(args.clone()).unwrap_err(),
+        ]
+    });
+    assert!(errors.iter().all(|error| matches!(
+        error,
+        fj_api::ApiError::ExecutionInterrupted(fj_api::ExecutionError::Cancelled { reason })
+            if reason == "api-warm-scope"
+    )));
+
+    let expired = ExecutionContext::new(CancellationToken::new())
+        .with_deadline(std::time::Instant::now());
+    assert!(with_execution_context(&expired, || compiled.call(args.clone())).is_err());
+    let exhausted = ExecutionContext::new(CancellationToken::new()).with_checkpoint_budget(0);
+    assert!(with_execution_context(&exhausted, || gradient.call(args.clone())).is_err());
+
+    // An interrupted invocation does not poison an already compiled wrapper.
+    assert_eq!(compiled.call(args.clone()).unwrap(), vec![Value::scalar_f64(9.0)]);
+    assert_eq!(gradient.call(args.clone()).unwrap(), vec![Value::scalar_f64(6.0)]);
+    assert_eq!(
+        value_gradient.call(args).unwrap(),
+        (vec![Value::scalar_f64(9.0)], vec![Value::scalar_f64(6.0)])
+    );
+}
+
+#[test]
+fn execution_budget_interrupts_a_cached_while_loop_and_restores_the_caller() {
+    use fj_api::{CancellationToken, ExecutionContext, with_execution_context};
+
+    let condition = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Lt,
+            inputs: smallvec![Atom::Var(VarId(0)), Atom::Lit(Literal::I64(128))],
+            outputs: smallvec![VarId(1)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let body = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![Equation {
+            primitive: Primitive::Add,
+            inputs: smallvec![Atom::Var(VarId(0)), Atom::Lit(Literal::I64(1))],
+            outputs: smallvec![VarId(1)],
+            params: Default::default(),
+            effects: vec![],
+            sub_jaxprs: vec![],
+        }],
+    );
+    let mut iteration = equation(Primitive::While, &[0], 1);
+    iteration.sub_jaxprs = vec![condition, body];
+    let program = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![iteration],
+    );
+    let compiled = jit(program).with_egraph_optimization(false);
+    let expected = vec![Value::scalar_i64(128)];
+    assert_eq!(compiled.call(vec![Value::scalar_i64(0)]).unwrap(), expected);
+
+    let context = ExecutionContext::new(CancellationToken::new()).with_checkpoint_budget(16);
+    let error = with_execution_context(&context, || {
+        compiled.call(vec![Value::scalar_i64(0)])
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        fj_api::ApiError::ExecutionInterrupted(
+            fj_api::ExecutionError::CheckpointBudgetExceeded { limit: 16 }
+        )
+    ));
+    assert!(!fj_api::execution_context_active());
+    assert_eq!(compiled.call(vec![Value::scalar_i64(0)]).unwrap(), expected);
+}
+
+#[test]
+fn legacy_dispatch_token_observes_cancellation_inside_a_derivative_callback() {
+    fj_api::reset_dispatch_governance();
+    let token = fj_api::dispatch_cancellation_token();
+    let key = "api-cancellation-during-custom-derivative";
+    fj_ad::register_custom_jaxpr_vjp_with_key(key, move |_, _, cotangent| {
+        token.cancel("cancelled-inside-derivative");
+        Ok(vec![cotangent.clone()])
+    });
+    let program = Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![VarId(1)],
+        vec![equation(Primitive::Square, &[0], 1)],
+    );
+    let result = grad(program)
+        .with_compile_option("custom_vjp_rule_key", key)
+        .call(vec![Value::scalar_f64(3.0)]);
+    fj_api::reset_dispatch_governance();
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error,
+        fj_api::ApiError::ExecutionInterrupted(fj_api::ExecutionError::Cancelled { reason })
+            if reason == "cancelled-inside-derivative"
+    ));
+}
+
+#[test]
+fn execution_budget_reaches_the_direct_integer_vmap_dot_loop() {
+    use fj_api::{ExecutionContext, with_execution_context};
+
+    let program = Jaxpr::new(
+        vec![VarId(0), VarId(1)],
+        vec![],
+        vec![VarId(2)],
+        vec![equation(Primitive::Dot, &[0, 1], 2)],
+    );
+    let input = Value::Tensor(
+        TensorValue::new_i64_values(Shape { dims: vec![64, 2] }, vec![1; 128]).unwrap(),
+    );
+    let batched = fj_api::vmap(program);
+    let expected = vec![Value::vector_i64(&[2; 64]).unwrap()];
+    assert_eq!(
+        batched.call(vec![input.clone(), input.clone()]).unwrap(),
+        expected
+    );
+    let context = ExecutionContext::default().with_checkpoint_budget(16);
+    let error = with_execution_context(&context, || {
+        batched.call(vec![input.clone(), input.clone()])
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        fj_api::ApiError::ExecutionInterrupted(
+            fj_api::ExecutionError::CheckpointBudgetExceeded { limit: 16 }
+        )
+    ));
+    assert_eq!(batched.call(vec![input.clone(), input]).unwrap(), expected);
+}

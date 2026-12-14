@@ -6,6 +6,10 @@
 //!
 //! Contract: p2c006.strict.inv001 (CPU always available).
 
+use fj_core::execution::{
+    current_execution_context, execution_checkpoint, execution_context_active,
+    with_execution_context_snapshot,
+};
 use fj_core::{Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Value, VarId};
 use fj_interpreters::{InterpreterError, eval_equation_outputs, eval_equation_single};
 use fj_runtime::backend::{Backend, BackendCapabilities, BackendError};
@@ -315,15 +319,19 @@ fn execute_ready_wave(
         // The shared borrow is released after collect() before we mutate env below.
         let env_ref = &*env;
         let policy = fj_core::current_precision_policy();
+        let context = current_execution_context();
         let mut evaluated = ready_indices
             .par_iter()
             .map(|idx| {
-                fj_core::with_precision_policy(policy, || {
-                    let eqn = &jaxpr.equations[*idx];
-                    let output = evaluate_equation(eqn, env_ref)?;
-                    let out_var = single_output_var(eqn)?;
-                    Ok((*idx, out_var, output))
-                })
+                let evaluate = || {
+                    fj_core::with_precision_policy(policy, || {
+                        let eqn = &jaxpr.equations[*idx];
+                        let output = evaluate_equation(eqn, env_ref)?;
+                        let out_var = single_output_var(eqn)?;
+                        Ok((*idx, out_var, output))
+                    })
+                };
+                with_execution_context_snapshot(context.as_ref(), evaluate)
             })
             .collect::<Result<Vec<_>, InterpreterError>>()?;
 
@@ -430,15 +438,17 @@ fn execute_pure_segment(
     max_ready_wave: &mut usize,
 ) -> Result<(), InterpreterError> {
     let segment_len = segment_end - segment_start;
-    if execute_linear_topological_segment(
-        jaxpr,
-        segment_start,
-        segment_end,
-        env,
-        executed,
-        remaining,
-        max_ready_wave,
-    )? {
+    if !execution_context_active()
+        && execute_linear_topological_segment(
+            jaxpr,
+            segment_start,
+            segment_end,
+            env,
+            executed,
+            remaining,
+            max_ready_wave,
+        )?
+    {
         return Ok(());
     }
 
@@ -1333,6 +1343,7 @@ fn evaluate_jaxpr_parallel_inner_with_consts_and_options(
     max_ready_wave: &mut usize,
     enable_exact_affine_f64_tensor_add: bool,
 ) -> Result<Vec<Value>, InterpreterError> {
+    execution_checkpoint()?;
     if const_values.len() != jaxpr.constvars.len() {
         return Err(InterpreterError::ConstArity {
             expected: jaxpr.constvars.len(),
@@ -1363,6 +1374,7 @@ fn evaluate_jaxpr_parallel_inner_with_consts_and_options(
     let mut next_pending = 0_usize;
 
     while remaining > 0 {
+        execution_checkpoint()?;
         while next_pending < executed.len() && executed[next_pending] {
             next_pending += 1;
         }
@@ -1391,7 +1403,8 @@ fn evaluate_jaxpr_parallel_inner_with_consts_and_options(
             .find(|idx| !executed[*idx] && is_scheduler_barrier(&jaxpr.equations[*idx]))
             .unwrap_or(jaxpr.equations.len());
         let segment_len = segment_end - first_pending;
-        if enable_exact_affine_f64_tensor_add
+        if !execution_context_active()
+            && enable_exact_affine_f64_tensor_add
             && execute_terminal_exact_affine_f64_tensor_add_segment(
                 jaxpr,
                 first_pending,
@@ -1429,6 +1442,7 @@ fn evaluate_jaxpr_parallel_inner_with_consts_and_options(
         next_pending = segment_end;
     }
 
+    execution_checkpoint()?;
     jaxpr
         .outvars
         .iter()
@@ -1450,6 +1464,7 @@ fn evaluate_jaxpr_parallel_with_options(
     args: &[Value],
     enable_exact_affine_f64_tensor_add: bool,
 ) -> Result<Vec<Value>, InterpreterError> {
+    execution_checkpoint()?;
     if let Some(result) = try_execute_single_equation_scalar_jaxpr(jaxpr, args) {
         return result;
     }
@@ -1502,8 +1517,20 @@ fn try_execute_single_equation_scalar_jaxpr(
     Some(
         fj_lax::eval_primitive(equation.primitive, &resolved, &equation.params)
             .map(|output| vec![output])
-            .map_err(InterpreterError::Primitive),
+            .map_err(InterpreterError::from),
     )
+}
+
+fn backend_execution_error(error: InterpreterError) -> BackendError {
+    match error {
+        InterpreterError::ExecutionInterrupted(error)
+        | InterpreterError::Primitive(fj_lax::EvalError::ExecutionInterrupted(error)) => {
+            BackendError::ExecutionInterrupted(error)
+        }
+        error => BackendError::ExecutionFailed {
+            detail: error.to_string(),
+        },
+    }
 }
 
 /// CPU backend: interprets Jaxpr programs on the host CPU.
@@ -1575,6 +1602,7 @@ impl CpuBackend {
         args: &[Value],
         device: DeviceId,
     ) -> Result<Vec<Value>, BackendError> {
+        execution_checkpoint().map_err(BackendError::ExecutionInterrupted)?;
         if device.0 >= self.device_count {
             return Err(BackendError::ExecutionFailed {
                 detail: format!(
@@ -1586,9 +1614,7 @@ impl CpuBackend {
         if const_values.is_empty()
             && let Some(result) = try_execute_single_equation_scalar_jaxpr(jaxpr, args)
         {
-            return result.map_err(|e| BackendError::ExecutionFailed {
-                detail: e.to_string(),
-            });
+            return result.map_err(backend_execution_error);
         }
         let mut ignored_max_ready_wave = 0_usize;
         evaluate_jaxpr_parallel_inner_with_consts_and_options(
@@ -1598,9 +1624,7 @@ impl CpuBackend {
             &mut ignored_max_ready_wave,
             self.enable_exact_affine_f64_tensor_add,
         )
-        .map_err(|e| BackendError::ExecutionFailed {
-            detail: e.to_string(),
-        })
+        .map_err(backend_execution_error)
     }
 }
 
@@ -1645,9 +1669,7 @@ impl Backend for CpuBackend {
             });
         }
         evaluate_jaxpr_parallel_with_options(jaxpr, args, self.enable_exact_affine_f64_tensor_add)
-            .map_err(|e| BackendError::ExecutionFailed {
-                detail: e.to_string(),
-            })
+            .map_err(backend_execution_error)
     }
 
     fn allocate(&self, size_bytes: usize, device: DeviceId) -> Result<Buffer, BackendError> {
@@ -2186,6 +2208,76 @@ mod tests {
             msg.contains("not available"),
             "error should mention availability"
         );
+    }
+
+    #[test]
+    fn execution_controls_interrupt_backend_shortcuts_with_typed_errors() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let backend = CpuBackend::new();
+        let jaxpr = make_dependency_chain_jaxpr(512);
+        let context = ExecutionContext::default().with_checkpoint_budget(16);
+        let error = with_execution_context(&context, || {
+            backend.execute(&jaxpr, &[Value::scalar_i64(0)], DeviceId(0))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            BackendError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 16 }
+            )
+        );
+        assert_eq!(
+            backend
+                .execute(&jaxpr, &[Value::scalar_i64(0)], DeviceId(0))
+                .unwrap(),
+            vec![Value::scalar_i64(512)]
+        );
+        let expired = ExecutionContext::default().with_deadline(std::time::Instant::now());
+        assert_eq!(
+            with_execution_context(&expired, || {
+                backend.execute_with_consts(&jaxpr, &[], &[Value::scalar_i64(0)], DeviceId(0))
+            }),
+            Err(BackendError::ExecutionInterrupted(
+                ExecutionError::DeadlineExceeded
+            ))
+        );
+    }
+
+    #[test]
+    fn execution_budget_is_shared_with_parallel_wave_workers() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            let jaxpr = make_tensor_ready_wave_jaxpr(8);
+            let mut env = HashMap::default();
+            env.insert(VarId(1), vector_f64_arg(1024));
+            let ready_indices = (0..8).collect::<Vec<_>>();
+            assert!(should_parallelize_ready_wave(&jaxpr, &env, &ready_indices));
+            let mut executed = vec![false; 8];
+            let mut remaining = 8;
+            let context = ExecutionContext::default().with_checkpoint_budget(4);
+            let error = with_execution_context(&context, || {
+                execute_ready_wave(
+                    &jaxpr,
+                    &mut env,
+                    &mut executed,
+                    &mut remaining,
+                    &ready_indices,
+                )
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                InterpreterError::ExecutionInterrupted(
+                    ExecutionError::CheckpointBudgetExceeded { limit: 4 }
+                )
+            );
+            assert_eq!(remaining, 8, "interrupted wave must not publish partial results");
+            assert!(executed.iter().all(|done| !done));
+            assert!(!fj_core::execution_context_active());
+        });
     }
 
     #[test]

@@ -880,6 +880,44 @@ loss matrix, evidence signals, posterior/confidence values, calibration bucket,
 drift status, user-visible consequence, artifact links, dashboard row, and exact
 replay command.
 
+
+### Cooperative execution controls
+
+Use an execution context to give a computation a cancellation token, deadline,
+or shared checkpoint budget. The context applies to nested dispatch,
+interpreted and compiled execution, differentiation, control-flow loops, and
+CPU worker threads:
+
+```rust
+use std::time::{Duration, Instant};
+use fj_api::{CancellationToken, ExecutionContext, with_execution_context};
+
+let token = CancellationToken::new();
+let context = ExecutionContext::new(token.clone())
+    .with_deadline(Instant::now() + Duration::from_secs(2))
+    .with_checkpoint_budget(100_000);
+let result = with_execution_context(&context, || compiled.call(inputs));
+```
+
+Another thread can call `token.cancel("request withdrawn")`. Nested scopes
+retain their parents' limits, and workers share the same budget. Schedulers use
+`with_execution_context_snapshot` to install the submitting task's captured
+limits without inheriting an unrelated suspended task's scope. Scope state
+is restored on return or unwinding; cached programs and retained derivative
+tapes can be reused by later calls under a fresh context.
+
+Checks happen at execution, equation, and loop boundaries. A numerical kernel
+or host callback already running completes before interruption is observed;
+these controls do not forcibly preempt it. The checkpoint budget counts
+cooperative checks, so it is a work bound rather than a promise about the exact
+number of primitive equations. Abstract shape inference does not execute
+numerical work and does not consume this budget.
+
+The existing `dispatch_cancellation_token()` enables cooperative cancellation
+for subsequent dispatches on the calling thread. Use an explicit context when
+passing a token into a different thread. Calls without execution controls keep
+their usual optimized execution paths.
+
 ## Correctness Methodology
 
 FrankenJAX uses **four layers of correctness assurance**, each catching different classes of bugs:

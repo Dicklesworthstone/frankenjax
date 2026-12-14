@@ -8,9 +8,11 @@ pub mod backend;
 pub mod buffer;
 pub mod device;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
+pub use fj_core::execution::{
+    CancellationToken, ExecutionContext, ExecutionError, current_execution_context,
+    execution_checkpoint, execution_context_active, with_execution_context,
+    with_execution_context_snapshot,
+};
 use fj_core::{CompatibilityMode, DType, Jaxpr, Value};
 use fj_ledger::{
     CalibratedEstimate, ConformalPredictor, DecisionAction, DecisionRecord, EProcess, LossMatrix,
@@ -50,44 +52,6 @@ impl MemoryBudget {
             max_equation_count,
             max_transform_depth,
         }
-    }
-}
-
-/// Cooperative cancellation token checked by pre-execution runtime admission.
-#[derive(Debug, Clone, Default)]
-pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
-    reason: Arc<Mutex<Option<String>>>,
-}
-
-impl CancellationToken {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self, reason: impl Into<String>) {
-        if let Ok(mut slot) = self.reason.lock() {
-            *slot = Some(reason.into());
-        }
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-
-    pub fn reset(&self) {
-        self.cancelled.store(false, Ordering::SeqCst);
-        if let Ok(mut slot) = self.reason.lock() {
-            *slot = None;
-        }
-    }
-
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    #[must_use]
-    pub fn reason(&self) -> Option<String> {
-        self.reason.lock().ok().and_then(|guard| guard.clone())
     }
 }
 

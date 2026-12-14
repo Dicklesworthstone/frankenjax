@@ -53,11 +53,14 @@ pub use fj_ledger::{
     expected_loss_keep, expected_loss_kill, log_sum_exp, recommend_action,
 };
 pub use fj_runtime::{
-    AdmissionDecision, AdmissionRejection, CancellationToken, ExecutionRegime, MemoryBudget,
-    RuntimeAdmissionModel,
+    AdmissionDecision, AdmissionRejection, CancellationToken, ExecutionContext, ExecutionError,
+    ExecutionRegime, MemoryBudget, RuntimeAdmissionModel,
     backend::{Backend, BackendCapabilities, BackendError, BackendRegistry},
     buffer::{Buffer, BufferView},
+    current_execution_context,
     device::{DeviceId, DeviceInfo, DevicePlacement, Platform},
+    execution_checkpoint, execution_context_active, with_execution_context,
+    with_execution_context_snapshot,
 };
 pub use transforms::{
     CheckpointWrapped, ComposedTransform, CustomJvpWrapped, CustomVjpWrapped, GradWrapped,

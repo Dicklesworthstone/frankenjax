@@ -1279,7 +1279,9 @@ impl JitWrapped {
     }
 
     pub fn call(&self, args: Vec<Value>) -> Result<Vec<Value>, ApiError> {
-        if let Some(outputs) = self.try_default_cpu_compiled_eval(&args)? {
+        if !fj_dispatch::dispatch_execution_control_active()
+            && let Some(outputs) = self.try_default_cpu_compiled_eval(&args)?
+        {
             return Ok(outputs);
         }
         Ok(self.call_with_dispatch(args)?.outputs)
@@ -1526,7 +1528,9 @@ impl GradWrapped {
     }
 
     pub fn call(&self, args: Vec<Value>) -> Result<Vec<Value>, ApiError> {
-        if let Some(first_grad) = self.try_default_cpu_compiled_grad(&args)? {
+        if !fj_dispatch::dispatch_execution_control_active()
+            && let Some(first_grad) = self.try_default_cpu_compiled_grad(&args)?
+        {
             return Ok(vec![first_grad]);
         }
         Ok(self.call_with_evidence(args)?.outputs)
@@ -2281,7 +2285,9 @@ impl ValueAndGradWrapped {
     }
 
     pub fn call(&self, args: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
-        if let Some(result) = self.try_default_cpu_compiled_value_and_grad(&args)? {
+        if !fj_dispatch::dispatch_execution_control_active()
+            && let Some(result) = self.try_default_cpu_compiled_value_and_grad(&args)?
+        {
             return Ok(result);
         }
         Ok(self.call_with_evidence(args)?.0)

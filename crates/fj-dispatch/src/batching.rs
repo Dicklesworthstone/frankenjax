@@ -65,6 +65,8 @@ pub enum BatchError {
     NoBatchRule(Primitive),
     /// Batch dimension out of bounds.
     BatchDimOutOfBounds { batch_dim: usize, rank: usize },
+    /// Cooperative execution stopped by cancellation, deadline, or budget.
+    ExecutionInterrupted(fj_core::ExecutionError),
     /// Evaluation error from the underlying primitive.
     EvalError(String),
     /// Tensor construction error.
@@ -86,6 +88,7 @@ impl std::fmt::Display for BatchError {
                     batch_dim, rank
                 )
             }
+            Self::ExecutionInterrupted(error) => write!(f, "execution interrupted: {error}"),
             Self::EvalError(msg) => write!(f, "batch eval error: {msg}"),
             Self::TensorError(msg) => write!(f, "batch tensor error: {msg}"),
             Self::InterpreterError(msg) => write!(f, "batch interpreter error: {msg}"),
@@ -95,6 +98,27 @@ impl std::fmt::Display for BatchError {
 }
 
 impl std::error::Error for BatchError {}
+
+fn batch_execution_checkpoint() -> Result<(), BatchError> {
+    fj_core::execution_checkpoint().map_err(BatchError::ExecutionInterrupted)
+}
+
+fn batch_eval_error(error: fj_lax::EvalError) -> BatchError {
+    match error {
+        fj_lax::EvalError::ExecutionInterrupted(error) => BatchError::ExecutionInterrupted(error),
+        error => BatchError::EvalError(error.to_string()),
+    }
+}
+
+fn batch_interpreter_error(error: fj_interpreters::InterpreterError) -> BatchError {
+    match error {
+        fj_interpreters::InterpreterError::ExecutionInterrupted(error)
+        | fj_interpreters::InterpreterError::Primitive(
+            fj_lax::EvalError::ExecutionInterrupted(error),
+        ) => BatchError::ExecutionInterrupted(error),
+        error => BatchError::InterpreterError(error.to_string()),
+    }
+}
 
 // ── Batch Dimension Manipulation ───────────────────────────────────
 
@@ -126,7 +150,7 @@ pub fn move_batch_dim_to_front(value: &Value, batch_dim: usize) -> Result<Value,
 
     let params = BTreeMap::from([("permutation".to_owned(), format_csv(&perm))]);
     eval_primitive(Primitive::Transpose, std::slice::from_ref(value), &params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))
+        .map_err(batch_eval_error)
 }
 
 /// Move the batch dimension from position 0 to `target_dim`.
@@ -165,7 +189,7 @@ pub(crate) fn move_batch_dim_from_front(
 
     let params = BTreeMap::from([("permutation".to_owned(), format_csv(&perm))]);
     eval_primitive(Primitive::Transpose, std::slice::from_ref(value), &params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))
+        .map_err(batch_eval_error)
 }
 
 /// Broadcast an unbatched value to have a batch dimension of size `batch_size`
@@ -353,12 +377,29 @@ pub fn apply_batch_rule(
     inputs: &[BatchTracer],
     params: &BTreeMap<String, String>,
 ) -> Result<BatchTracer, BatchError> {
+    batch_execution_checkpoint()?;
+    let output = apply_batch_rule_inner(primitive, inputs, params)?;
+    batch_execution_checkpoint()?;
+    Ok(output)
+}
+
+fn apply_batch_rule_inner(
+    primitive: Primitive,
+    inputs: &[BatchTracer],
+    params: &BTreeMap<String, String>,
+) -> Result<BatchTracer, BatchError> {
     // If all inputs are unbatched, just evaluate normally
     if inputs.iter().all(|t| t.batch_dim.is_none()) {
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         let result = eval_primitive(primitive, &values, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         return Ok(BatchTracer::unbatched(result));
+    }
+
+    if fj_core::execution_context_active()
+        && matches!(primitive, Primitive::While | Primitive::Scan)
+    {
+        return batch_control_flow_fallback(primitive, inputs, params);
     }
 
     match primitive {
@@ -613,6 +654,7 @@ fn apply_batch_rule_for_equation(
     params: &BTreeMap<String, String>,
     output_arity: usize,
 ) -> Result<Vec<BatchTracer>, BatchError> {
+    batch_execution_checkpoint()?;
     let results = if primitive == Primitive::Split && output_arity != 1 {
         batch_passthrough_leading_multi(primitive, inputs, params)?
     } else {
@@ -626,6 +668,7 @@ fn apply_batch_rule_for_equation(
             output_arity,
         )));
     }
+    batch_execution_checkpoint()?;
     Ok(results)
 }
 
@@ -639,7 +682,7 @@ fn batch_unary_elementwise(
     let input = &inputs[0];
     let batch_dim = input.batch_dim;
     let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer {
         value: result,
         batch_dim,
@@ -659,7 +702,7 @@ fn batch_binary_elementwise(
     if a.batch_dim == Some(0) && b.batch_dim == Some(0) {
         let (a_val, b_val) = align_batched_logical_ranks(&a.value, &b.value)?;
         let result = eval_primitive(primitive, &[a_val, b_val], params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         return Ok(BatchTracer {
             value: result,
             batch_dim: Some(0),
@@ -674,7 +717,7 @@ fn batch_binary_elementwise(
     match (a.batch_dim, b.batch_dim) {
         (Some(0), None) if matches!(b.value, Value::Scalar(_)) => {
             let result = eval_primitive(primitive, &[a.value.clone(), b.value.clone()], params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer {
                 value: result,
                 batch_dim: Some(0),
@@ -682,7 +725,7 @@ fn batch_binary_elementwise(
         }
         (None, Some(0)) if matches!(a.value, Value::Scalar(_)) => {
             let result = eval_primitive(primitive, &[a.value.clone(), b.value.clone()], params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer {
                 value: result,
                 batch_dim: Some(0),
@@ -696,7 +739,7 @@ fn batch_binary_elementwise(
             }
             let a_val = move_batch_dim_to_front(&a.value, bd)?;
             let result = eval_primitive(primitive, &[a_val, b.value.clone()], params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer {
                 value: result,
                 batch_dim: Some(0),
@@ -710,7 +753,7 @@ fn batch_binary_elementwise(
             }
             let b_val = move_batch_dim_to_front(&b.value, bd)?;
             let result = eval_primitive(primitive, &[a.value.clone(), b_val], params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer {
                 value: result,
                 batch_dim: Some(0),
@@ -729,7 +772,7 @@ fn batch_binary_elementwise(
         (a_val, b_val)
     };
     let result = eval_primitive(primitive, &[a_val, b_val], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer {
         value: result,
         batch_dim: out_batch_dim,
@@ -781,7 +824,7 @@ fn insert_unit_axes_after_batch(
     let mut params = BTreeMap::new();
     params.insert("new_shape".to_owned(), new_shape);
     eval_primitive(Primitive::Reshape, std::slice::from_ref(value), &params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))
+        .map_err(batch_eval_error)
 }
 
 #[inline]
@@ -901,7 +944,7 @@ fn batch_select(
                     Ok(value)
                 } else {
                     eval_primitive(Primitive::BroadcastInDim, &[value], &broadcast_params)
-                        .map_err(|e| BatchError::EvalError(e.to_string()))
+                        .map_err(batch_eval_error)
                 }
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -909,7 +952,7 @@ fn batch_select(
         vec![cond, on_true, on_false]
     };
     let result = eval_primitive(Primitive::Select, &values, params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer {
         value: result,
         batch_dim: out_batch_dim,
@@ -922,7 +965,7 @@ fn batch_clamp(
 ) -> Result<BatchTracer, BatchError> {
     let (min, operand, max, out_batch_dim) = harmonize_ternary(&inputs[0], &inputs[1], &inputs[2])?;
     let result = eval_primitive(Primitive::Clamp, &[min, operand, max], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer {
         value: result,
         batch_dim: out_batch_dim,
@@ -944,7 +987,7 @@ fn batch_ternary_elementwise(
 ) -> Result<BatchTracer, BatchError> {
     let (a, b, c, out_batch_dim) = harmonize_ternary(&inputs[0], &inputs[1], &inputs[2])?;
     let result = eval_primitive(primitive, &[a, b, c], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer {
         value: result,
         batch_dim: out_batch_dim,
@@ -971,7 +1014,7 @@ fn batch_select_n(
     let Some((bd0, v0)) = batch_info else {
         let vals: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         let result = eval_primitive(Primitive::SelectN, &vals, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         return Ok(BatchTracer::unbatched(result));
     };
     let batch_size = get_batch_size(v0, bd0)?;
@@ -995,7 +1038,7 @@ fn batch_select_n(
     }
 
     let result = eval_primitive(Primitive::SelectN, &harmonized, params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1011,7 +1054,7 @@ fn batch_reduce(
         None => {
             // Unbatched — just evaluate normally
             let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1073,7 +1116,7 @@ fn batch_reduce(
         let new_axes_str = format_csv(&shifted_axes);
         new_params.insert("axes".to_owned(), new_axes_str);
         let result = eval_primitive(primitive, &[value], &new_params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         Ok(BatchTracer::unbatched(result))
     } else {
         // Not reducing batch dim — batch dim passes through at position 0
@@ -1081,7 +1124,7 @@ fn batch_reduce(
         let new_axes_str = format_csv(&shifted_axes);
         new_params.insert("axes".to_owned(), new_axes_str);
         let result = eval_primitive(primitive, &[value], &new_params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         Ok(BatchTracer::batched(result, 0))
     }
 }
@@ -1110,7 +1153,7 @@ fn batch_argmax_argmin(
     let batch_dim = match input.batch_dim {
         None => {
             let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1153,7 +1196,7 @@ fn batch_argmax_argmin(
     let mut new_params = params.clone();
     new_params.insert("axis".to_owned(), (axis + 1).to_string());
     let result = eval_primitive(primitive, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1177,7 +1220,7 @@ fn batch_tile(
         None => {
             let result =
                 eval_primitive(Primitive::Tile, std::slice::from_ref(&input.value), params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1217,7 +1260,7 @@ fn batch_tile(
             &[value],
             &BTreeMap::from([("axis".to_owned(), "1".to_owned())]),
         )
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     }
 
     let mut batched_reps = Vec::with_capacity(reps.len() + 1);
@@ -1229,7 +1272,7 @@ fn batch_tile(
     let mut new_params = params.clone();
     new_params.insert("reps".to_owned(), format_csv(&batched_reps));
     let result = eval_primitive(Primitive::Tile, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1313,7 +1356,7 @@ fn batch_contraction(
                 std::slice::from_ref(&promoted[mask].value),
                 &cast,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return batch_binary_elementwise(multiply, &promoted, &normalized);
         }
         return batch_binary_elementwise(multiply, inputs, &normalized);
@@ -1361,7 +1404,7 @@ fn batch_contraction(
         &[lhs.value.clone(), rhs.value.clone()],
         &normalized,
     )
-    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+    .map_err(batch_eval_error)?;
     let result = if output_axis == 0 {
         result
     } else {
@@ -1424,7 +1467,7 @@ fn batch_reshape(
                         &[input.value.clone(), Value::scalar_i64(0)],
                         params,
                     )
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
                     Ok(BatchTracer::unbatched(result))
                 } else {
                     let mut new_params = params.clone();
@@ -1435,7 +1478,7 @@ fn batch_reshape(
                         std::slice::from_ref(&input.value),
                         &new_params,
                     )
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
                     Ok(BatchTracer::unbatched(result))
                 }
             }
@@ -1453,7 +1496,7 @@ fn batch_reshape(
                 new_params.remove("like");
                 new_params.insert("new_shape".to_owned(), format_csv(&batched_shape));
                 let result = eval_primitive(Primitive::Reshape, &[value], &new_params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
                 Ok(BatchTracer::batched(result, 0))
             }
         };
@@ -1467,7 +1510,7 @@ fn batch_reshape(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1491,7 +1534,7 @@ fn batch_reshape(
     let mut new_params = params.clone();
     new_params.insert("new_shape".to_owned(), format_csv(&batched_shape));
     let result = eval_primitive(Primitive::Reshape, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1507,7 +1550,7 @@ fn batch_transpose(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1534,7 +1577,7 @@ fn batch_transpose(
     let mut new_params = params.clone();
     new_params.insert("permutation".to_owned(), format_csv(&adjusted_perm));
     let result = eval_primitive(Primitive::Transpose, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1550,7 +1593,7 @@ fn batch_broadcast_in_dim(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1609,7 +1652,7 @@ fn batch_broadcast_in_dim(
         format_csv(&new_broadcast_dims),
     );
     let result = eval_primitive(Primitive::BroadcastInDim, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1622,7 +1665,7 @@ fn batch_slice(
         None => {
             let result =
                 eval_primitive(Primitive::Slice, std::slice::from_ref(&input.value), params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1658,7 +1701,7 @@ fn batch_slice(
     new_params.insert("limit_indices".to_owned(), format_csv(&new_limits));
     new_params.insert("strides".to_owned(), format_csv(&new_strides));
     let result = eval_primitive(Primitive::Slice, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1674,7 +1717,7 @@ fn batch_concatenate(
         None => {
             let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
             let result = eval_primitive(Primitive::Concatenate, &values, params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(pair) => pair,
@@ -1716,7 +1759,7 @@ fn batch_concatenate(
     let mut new_params = params.clone();
     new_params.insert("dimension".to_owned(), (resolved + 1).to_string());
     let result = eval_primitive(Primitive::Concatenate, &values, &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1735,7 +1778,7 @@ fn batch_pad(
         None => {
             let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
             let result = eval_primitive(Primitive::Pad, &values, params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -1773,7 +1816,7 @@ fn batch_pad(
     new_params.insert("padding_high".to_owned(), format_csv(&new_high));
     new_params.insert("padding_interior".to_owned(), format_csv(&new_interior));
     let result = eval_primitive(Primitive::Pad, &[value, padding_value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -1826,7 +1869,7 @@ fn batch_dynamic_slice_static_starts(
     let mut new_params = params.clone();
     new_params.insert("slice_sizes".to_owned(), format_csv(&batched_slice_sizes));
     let result = eval_primitive(Primitive::DynamicSlice, &values, &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(Some(BatchTracer::batched(result, 0)))
 }
 
@@ -1892,7 +1935,7 @@ fn batch_dynamic_update_slice_static_starts(
     values.extend(inputs.iter().skip(2).map(|input| input.value.clone()));
 
     let result = eval_primitive(Primitive::DynamicUpdateSlice, &values, params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(Some(BatchTracer::batched(result, 0)))
 }
 
@@ -1926,7 +1969,7 @@ fn batch_gather(
             &[operand.value.clone(), indices_value],
             params,
         )
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
         return Ok(BatchTracer::batched(result, 0));
     }
 
@@ -2469,7 +2512,7 @@ fn batch_scatter(
                 &[operand.value.clone(), indices_slice, updates_slice],
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             results.push(out);
         }
 
@@ -2601,7 +2644,7 @@ fn batch_scatter_unbatched_operand_direct(
         &[flat_operand, flat_indices, updates_value],
         params,
     )
-    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+    .map_err(batch_eval_error)?;
     let Value::Tensor(flat_tensor) = flat_result else {
         return Ok(None);
     };
@@ -2798,7 +2841,7 @@ fn batch_squeeze(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -2849,7 +2892,7 @@ fn batch_squeeze(
     let mut new_params = params.clone();
     new_params.insert("dimensions".to_owned(), format_csv(&squeeze_dims));
     let result = eval_primitive(Primitive::Squeeze, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -2865,7 +2908,7 @@ fn batch_expand_dims(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -2909,7 +2952,7 @@ fn batch_expand_dims(
     let mut new_params = params.clone();
     new_params.insert("axis".to_owned(), physical_axis.to_string());
     let result = eval_primitive(Primitive::ExpandDims, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -2921,7 +2964,7 @@ fn batch_rev(
     let batch_dim = match input.batch_dim {
         None => {
             let result = eval_primitive(Primitive::Rev, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -2955,7 +2998,7 @@ fn batch_rev(
     let mut new_params = params.clone();
     new_params.insert("axes".to_owned(), format_csv(&physical_axes));
     let result = eval_primitive(Primitive::Rev, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -2968,7 +3011,7 @@ fn batch_split(
         None => {
             let result =
                 eval_primitive(Primitive::Split, std::slice::from_ref(&input.value), params)
-                    .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                    .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -3013,7 +3056,7 @@ fn batch_split(
     let mut new_params = params.clone();
     new_params.insert("axis".to_owned(), physical_axis.to_string());
     let result = eval_primitive(Primitive::Split, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -3028,7 +3071,7 @@ fn batch_cumulative(
     let batch_dim = match input.batch_dim {
         None => {
             let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -3054,7 +3097,7 @@ fn batch_cumulative(
     let mut new_params = params.clone();
     new_params.insert("axis".to_owned(), shifted.to_string());
     let result = eval_primitive(primitive, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -3069,7 +3112,7 @@ fn batch_sort(
     let batch_dim = match input.batch_dim {
         None => {
             let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -3103,7 +3146,7 @@ fn batch_sort(
         }
     }
     let result = eval_primitive(primitive, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -3135,7 +3178,7 @@ fn batch_conv(
             &[Value::Tensor(lhs), kernel.value.clone()],
             params,
         )
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
         let Value::Tensor(mut output) = value else {
             return Err(BatchError::TensorError(
                 "expected convolution tensor".to_owned(),
@@ -3159,7 +3202,7 @@ fn batch_reduce_window(
         None => {
             let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
             let result = eval_primitive(Primitive::ReduceWindow, &values, params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -3174,7 +3217,7 @@ fn batch_reduce_window(
     };
     let new_params = reduce_window_params_for_leading_batch(params, logical_rank)?;
     let result = eval_primitive(Primitive::ReduceWindow, &[value], &new_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -3264,7 +3307,7 @@ fn batch_nullary(
 ) -> Result<BatchTracer, BatchError> {
     // Nullary primitives do not depend on value inputs, so they stay unbatched.
     let result =
-        eval_primitive(primitive, &[], params).map_err(|e| BatchError::EvalError(e.to_string()))?;
+        eval_primitive(primitive, &[], params).map_err(batch_eval_error)?;
     let _ = inputs;
     Ok(BatchTracer::unbatched(result))
 }
@@ -3279,7 +3322,7 @@ fn batch_nullary(
 const BATCH_PARALLEL_WORK_PER_THREAD: usize = 1 << 21;
 
 fn batch_parallel_threads(total_work: usize, batch_size: usize) -> usize {
-    if batch_size < 2 {
+    if fj_core::execution_context_active() || batch_size < 2 {
         return 1;
     }
     let by_work = total_work / BATCH_PARALLEL_WORK_PER_THREAD;
@@ -3324,7 +3367,7 @@ fn batch_cholesky(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -3446,7 +3489,7 @@ fn batch_top_k_multi(
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         return eval_primitive_multi(Primitive::TopK, &values, params)
             .map(|outputs| outputs.into_iter().map(BatchTracer::unbatched).collect())
-            .map_err(|e| BatchError::EvalError(e.to_string()));
+            .map_err(batch_eval_error);
     };
 
     // top_k is unary; with any other shape defer to the safe per-slice multi rule.
@@ -3463,7 +3506,7 @@ fn batch_top_k_multi(
     }
 
     let outputs = eval_primitive_multi(Primitive::TopK, &[value], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(outputs
         .into_iter()
         .map(|out| BatchTracer::batched(out, 0))
@@ -3481,7 +3524,7 @@ fn batch_eigh_multi(
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         return eval_primitive_multi(Primitive::Eigh, &values, params)
             .map(|outputs| outputs.into_iter().map(BatchTracer::unbatched).collect())
-            .map_err(|e| BatchError::EvalError(e.to_string()));
+            .map_err(batch_eval_error);
     };
 
     if inputs.len() != 1 {
@@ -4004,7 +4047,7 @@ fn batch_triangular_solve(
     else {
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         let result = eval_primitive(Primitive::TriangularSolve, &values, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         return Ok(BatchTracer::unbatched(result));
     };
 
@@ -4247,7 +4290,7 @@ fn batch_fft_like(
     let batch_dim = match input.batch_dim {
         None => {
             let result = eval_primitive(primitive, std::slice::from_ref(&input.value), params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -4266,7 +4309,7 @@ fn batch_fft_like(
     }
 
     let result = eval_primitive(primitive, &[value], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -4284,7 +4327,7 @@ fn batch_one_hot(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -4298,7 +4341,7 @@ fn batch_one_hot(
     };
     let params = one_hot_params_for_leading_batch(params, per_element_rank)?;
     let result = eval_primitive(Primitive::OneHot, &[value], &params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -4443,7 +4486,7 @@ fn batch_passthrough_leading(
     else {
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         let result = eval_primitive(primitive, &values, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
         return Ok(BatchTracer::unbatched(result));
     };
 
@@ -4487,12 +4530,13 @@ fn batch_passthrough_leading(
     let results: Vec<Value> = if threads <= 1 {
         let mut results = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
+            batch_execution_checkpoint()?;
             let slices: Result<Vec<Value>, BatchError> = values
                 .iter()
                 .map(|value| value.slice_for_batch(i))
                 .collect();
             let r = eval_primitive(primitive, &slices?, params)
-                .map_err(|e| BatchError::EvalError(e.to_string()))?;
+                .map_err(batch_eval_error)?;
             results.push(r);
         }
         results
@@ -4521,7 +4565,7 @@ fn batch_passthrough_leading(
                             .collect::<Result<Vec<Value>, BatchError>>()
                             .and_then(|slices| {
                                 eval_primitive(primitive, &slices, params)
-                                    .map_err(|e| BatchError::EvalError(e.to_string()))
+                                    .map_err(batch_eval_error)
                             });
                         *slot = Some(r);
                     }
@@ -4583,7 +4627,7 @@ fn batch_passthrough_leading_multi(
         let values: Vec<Value> = inputs.iter().map(|t| t.value.clone()).collect();
         return eval_primitive_multi(primitive, &values, params)
             .map(|outputs| outputs.into_iter().map(BatchTracer::unbatched).collect())
-            .map_err(|e| BatchError::EvalError(e.to_string()));
+            .map_err(batch_eval_error);
     };
 
     let batch_size = get_batch_size(&batched.value, batch_dim)?;
@@ -4602,6 +4646,7 @@ fn batch_passthrough_leading_multi(
         .collect();
     let values = values?;
     let slice_eval = |i: usize| -> Result<Vec<Value>, BatchError> {
+        batch_execution_checkpoint()?;
         let slices: Result<Vec<Value>, BatchError> = values
             .iter()
             .map(|v| match v {
@@ -4612,7 +4657,7 @@ fn batch_passthrough_leading_multi(
             })
             .collect();
         eval_primitive_multi(primitive, &slices?, params)
-            .map_err(|e| BatchError::EvalError(e.to_string()))
+            .map_err(batch_eval_error)
     };
 
     // EXPENSIVE linalg (Lu/Slogdet, O(n³) per slice) fans the per-slice eval out
@@ -4757,14 +4802,14 @@ fn batch_cond(
                 std::slice::from_ref(&pred),
                 &bcast_params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?
+            .map_err(batch_eval_error)?
         }
         _ => pred,
     };
 
     // Use Select(pred, on_true, on_false) for vectorized per-element selection
     let result = eval_primitive(Primitive::Select, &[pred, on_true, on_false], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(result, 0))
 }
 
@@ -4808,7 +4853,7 @@ fn batch_associative_scan(
                 std::slice::from_ref(&input.value),
                 params,
             )
-            .map_err(|e| BatchError::EvalError(e.to_string()))?;
+            .map_err(batch_eval_error)?;
             return Ok(BatchTracer::unbatched(result));
         }
         Some(bd) => bd,
@@ -4832,11 +4877,11 @@ fn batch_associative_scan(
     let swap_params = BTreeMap::from([("permutation".to_owned(), format_csv(&perm))]);
 
     let time_front = eval_primitive(Primitive::Transpose, &[value], &swap_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     let scanned = eval_primitive(Primitive::AssociativeScan, &[time_front], params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     let batch_front = eval_primitive(Primitive::Transpose, &[scanned], &swap_params)
-        .map_err(|e| BatchError::EvalError(e.to_string()))?;
+        .map_err(batch_eval_error)?;
     Ok(BatchTracer::batched(batch_front, 0))
 }
 
@@ -6224,7 +6269,7 @@ fn eval_sub_jaxpr_equation_values(
         }
     }
 
-    eval_equation_outputs(equation, &env).map_err(|e| BatchError::InterpreterError(e.to_string()))
+    eval_equation_outputs(equation, &env).map_err(batch_interpreter_error)
 }
 
 fn batch_while_sub_jaxpr(
@@ -6233,7 +6278,10 @@ fn batch_while_sub_jaxpr(
 ) -> Result<Vec<BatchTracer>, BatchError> {
     // Masked evaluation may evaluate a pure body for a finished lane. Keep
     // effectful subprograms in ordinary per-lane execution order.
-    if !equation.effects.is_empty() || !equation.sub_jaxprs.iter().all(while_jaxpr_is_pure) {
+    if fj_core::execution_context_active()
+        || !equation.effects.is_empty()
+        || !equation.sub_jaxprs.iter().all(while_jaxpr_is_pure)
+    {
         return batch_sub_jaxpr_by_slices(equation, inputs);
     }
     if let Some(outputs) = batch_while_sub_jaxpr_scalar_loop(equation, inputs)? {
@@ -6352,8 +6400,9 @@ fn batch_scan_sub_jaxpr(
         .get("reverse")
         .is_some_and(|value| value == "true");
 
-    if let Some(outputs) =
-        batch_scan_add_emit_carry_i64(body_jaxpr, carry_inputs, &xs, batch_size, scan_len, reverse)?
+    if !fj_core::execution_context_active()
+        && let Some(outputs) =
+            batch_scan_add_emit_carry_i64(body_jaxpr, carry_inputs, &xs, batch_size, scan_len, reverse)?
     {
         return Ok(outputs);
     }
@@ -6364,6 +6413,7 @@ fn batch_scan_sub_jaxpr(
         Box::new(0..scan_len)
     };
     for scan_idx in scan_indices {
+        batch_execution_checkpoint()?;
         let x_slice = batched_scan_xs_at(&xs, scan_idx)?;
         let mut body_args = carry.clone();
         body_args.push(BatchTracer::batched(x_slice, 0));
@@ -6989,6 +7039,7 @@ fn batch_sub_jaxpr_by_slices(
 
     let mut per_output: Option<Vec<Vec<Value>>> = None;
     for batch_idx in 0..batch_size {
+        batch_execution_checkpoint()?;
         let slices: Result<Vec<Value>, BatchError> = values
             .iter()
             .map(|value| match value {
@@ -7165,6 +7216,7 @@ fn batch_switch_sub_jaxprs_by_slices(
 
     let mut per_output: Option<Vec<Vec<Value>>> = None;
     for batch_idx in 0..batch_size {
+        batch_execution_checkpoint()?;
         let slices: Result<Vec<Value>, BatchError> = values
             .iter()
             .map(|value| match value {
@@ -7187,7 +7239,7 @@ fn batch_switch_sub_jaxprs_by_slices(
         let (const_values, branch_args) =
             provided_bindings.split_at(selected_branch.constvars.len());
         let outputs = eval_jaxpr_with_consts(selected_branch, const_values, branch_args)
-            .map_err(|e| BatchError::InterpreterError(e.to_string()))?;
+            .map_err(batch_interpreter_error)?;
 
         let buckets = per_output.get_or_insert_with(|| {
             (0..outputs.len())
@@ -7275,6 +7327,17 @@ pub fn batch_eval_jaxpr_with_consts(
     const_values: &[BatchTracer],
     args: &[BatchTracer],
 ) -> Result<Vec<BatchTracer>, BatchError> {
+    batch_execution_checkpoint()?;
+    let outputs = batch_eval_jaxpr_with_consts_inner(jaxpr, const_values, args)?;
+    batch_execution_checkpoint()?;
+    Ok(outputs)
+}
+
+fn batch_eval_jaxpr_with_consts_inner(
+    jaxpr: &Jaxpr,
+    const_values: &[BatchTracer],
+    args: &[BatchTracer],
+) -> Result<Vec<BatchTracer>, BatchError> {
     if const_values.len() != jaxpr.constvars.len() {
         return Err(BatchError::InterpreterError(format!(
             "const arity mismatch: expected {}, got {}",
@@ -7355,6 +7418,7 @@ pub fn batch_eval_jaxpr_with_consts(
     }
 
     for eqn in &jaxpr.equations {
+        batch_execution_checkpoint()?;
         let results = batch_eval_equation_outputs(eqn, &env)?;
         if results.len() != eqn.outputs.len() {
             return Err(BatchError::InterpreterError(format!(
@@ -9774,6 +9838,156 @@ fn symbolic_pointwise_primitive(primitive: Primitive) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn execution_context_reaches_empty_batch_graphs_and_primitive_calls() {
+        use fj_core::{CancellationToken, ExecutionContext, with_execution_context};
+
+        let identity = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(0)], vec![]);
+        let input = BatchTracer::batched(Value::vector_f64(&[]).unwrap(), 0);
+        let token = CancellationToken::new();
+        token.cancel("cancel empty batch");
+        let cancelled = ExecutionContext::new(token);
+        let expected = BatchError::ExecutionInterrupted(fj_core::ExecutionError::Cancelled {
+            reason: "cancel empty batch".to_owned(),
+        });
+        assert_eq!(
+            with_execution_context(&cancelled, || {
+                batch_eval_jaxpr(&identity, std::slice::from_ref(&input))
+            })
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            with_execution_context(&cancelled, || {
+                apply_batch_rule(Primitive::Copy, std::slice::from_ref(&input), &BTreeMap::new())
+            })
+            .unwrap_err(),
+            expected
+        );
+        assert!(!fj_core::execution_context_active());
+
+        let healthy = ExecutionContext::default().with_checkpoint_budget(100);
+        let output = with_execution_context(&healthy, || {
+            batch_eval_jaxpr(&identity, std::slice::from_ref(&input))
+        })
+        .unwrap();
+        assert_eq!(output[0].value, input.value);
+        assert_eq!(output[0].batch_dim, Some(0));
+    }
+
+    #[test]
+    fn execution_budget_interrupts_legacy_and_functional_batched_while() {
+        use fj_core::{ExecutionContext, with_execution_context};
+
+        let input = BatchTracer::batched(Value::vector_f64(&[0.0, 1.0]).unwrap(), 0);
+        let params = BTreeMap::from([
+            ("body_op".to_owned(), "add".to_owned()),
+            ("cond_op".to_owned(), "lt".to_owned()),
+            ("max_iter".to_owned(), "1000000".to_owned()),
+        ]);
+        let legacy_inputs = [
+            input.clone(),
+            BatchTracer::unbatched(Value::scalar_f64(1.0)),
+            BatchTracer::unbatched(Value::scalar_f64(100000.0)),
+        ];
+        let budget = ExecutionContext::default().with_checkpoint_budget(32);
+        let error = with_execution_context(&budget, || {
+            apply_batch_rule(Primitive::While, &legacy_inputs, &params)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            BatchError::ExecutionInterrupted(fj_core::ExecutionError::CheckpointBudgetExceeded {
+                limit: 32,
+            })
+        );
+
+        let condition = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![Equation {
+                primitive: Primitive::Copy,
+                inputs: smallvec![Atom::Lit(Literal::Bool(true))],
+                outputs: smallvec![VarId(1)],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            }],
+        );
+        let body = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![Equation {
+                primitive: Primitive::Add,
+                inputs: smallvec![
+                    Atom::Var(VarId(0)),
+                    Atom::Lit(Literal::from_f64(1.0)),
+                ],
+                outputs: smallvec![VarId(1)],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            }],
+        );
+        let program = Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(1)],
+            vec![Equation {
+                primitive: Primitive::While,
+                inputs: smallvec![Atom::Var(VarId(0))],
+                outputs: smallvec![VarId(1)],
+                params: BTreeMap::from([("max_iter".to_owned(), "1000000".to_owned())]),
+                sub_jaxprs: vec![condition, body],
+                effects: vec![],
+            }],
+        );
+        let budget = ExecutionContext::default().with_checkpoint_budget(32);
+        let error = with_execution_context(&budget, || batch_eval_jaxpr(&program, &[input]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            BatchError::ExecutionInterrupted(fj_core::ExecutionError::CheckpointBudgetExceeded {
+                limit: 32,
+            })
+        );
+        assert!(!fj_core::execution_context_active());
+
+        let recovery = apply_batch_rule(
+            Primitive::Add,
+            &[
+                BatchTracer::batched(Value::vector_f64(&[2.0, 3.0]).unwrap(), 0),
+                BatchTracer::unbatched(Value::scalar_f64(1.0)),
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(recovery.value, Value::vector_f64(&[3.0, 4.0]).unwrap());
+    }
+
+    #[test]
+    fn execution_interruption_survives_batch_error_adapters() {
+        let interruption = fj_core::ExecutionError::DeadlineExceeded;
+        assert_eq!(
+            batch_eval_error(fj_lax::EvalError::ExecutionInterrupted(interruption.clone())),
+            BatchError::ExecutionInterrupted(interruption.clone())
+        );
+        assert_eq!(
+            batch_interpreter_error(fj_interpreters::InterpreterError::ExecutionInterrupted(
+                interruption.clone(),
+            )),
+            BatchError::ExecutionInterrupted(interruption.clone())
+        );
+        assert_eq!(
+            batch_interpreter_error(fj_interpreters::InterpreterError::Primitive(
+                fj_lax::EvalError::ExecutionInterrupted(interruption.clone()),
+            )),
+            BatchError::ExecutionInterrupted(interruption)
+        );
+    }
+
     use super::*;
     use fj_core::{
         Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Value, VarId,

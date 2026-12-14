@@ -8,6 +8,7 @@
 pub mod partial_eval;
 pub mod staging;
 
+use fj_core::execution::{ExecutionError, execution_checkpoint, execution_context_active};
 use fj_core::{
     Atom, DType, Equation, Jaxpr, Literal, Primitive, Shape, TensorValue, Value, ValueError, VarId,
 };
@@ -35,6 +36,7 @@ pub enum InterpreterError {
         detail: String,
     },
     Primitive(EvalError),
+    ExecutionInterrupted(ExecutionError),
 }
 
 impl std::fmt::Display for InterpreterError {
@@ -70,6 +72,7 @@ impl std::fmt::Display for InterpreterError {
                 write!(f, "interpreter invariant violated: {detail}")
             }
             Self::Primitive(err) => write!(f, "primitive eval failed: {err}"),
+            Self::ExecutionInterrupted(err) => write!(f, "{err}"),
         }
     }
 }
@@ -78,7 +81,16 @@ impl std::error::Error for InterpreterError {}
 
 impl From<EvalError> for InterpreterError {
     fn from(value: EvalError) -> Self {
-        Self::Primitive(value)
+        match value {
+            EvalError::ExecutionInterrupted(error) => Self::ExecutionInterrupted(error),
+            error => Self::Primitive(error),
+        }
+    }
+}
+
+impl From<ExecutionError> for InterpreterError {
+    fn from(error: ExecutionError) -> Self {
+        Self::ExecutionInterrupted(error)
     }
 }
 
@@ -158,10 +170,20 @@ fn value_shape(value: &Value) -> Shape {
     }
 }
 
-fn map_sub_jaxpr_error(primitive: Primitive, context: &str, err: InterpreterError) -> EvalError {
-    EvalError::Unsupported {
-        primitive,
-        detail: format!("{context} sub_jaxpr failed: {err}"),
+fn map_sub_jaxpr_error(
+    primitive: Primitive,
+    context: &str,
+    err: InterpreterError,
+) -> InterpreterError {
+    match err {
+        InterpreterError::ExecutionInterrupted(_) => err,
+        InterpreterError::Primitive(EvalError::ExecutionInterrupted(error)) => {
+            InterpreterError::ExecutionInterrupted(error)
+        }
+        _ => InterpreterError::Primitive(EvalError::Unsupported {
+            primitive,
+            detail: format!("{context} sub_jaxpr failed: {err}"),
+        }),
     }
 }
 
@@ -370,6 +392,7 @@ fn evaluate_while_sub_jaxprs(
     let mut next_carry: Vec<Value> = Vec::new();
 
     for _ in 0..max_iter {
+        execution_checkpoint()?;
         match &cond_plan {
             Some(plan) => run_dense_plan_into(
                 cond_jaxpr,
@@ -385,9 +408,7 @@ fn evaluate_while_sub_jaxprs(
                 cond_outputs = o;
             }),
         }
-        .map_err(|err| {
-            InterpreterError::Primitive(map_sub_jaxpr_error(Primitive::While, "while cond", err))
-        })?;
+        .map_err(|err| map_sub_jaxpr_error(Primitive::While, "while cond", err))?;
         if cond_outputs.len() != 1 {
             return Err(InterpreterError::InvariantViolation {
                 detail: format!(
@@ -417,9 +438,7 @@ fn evaluate_while_sub_jaxprs(
                 next_carry = o;
             }),
         }
-        .map_err(|err| {
-            InterpreterError::Primitive(map_sub_jaxpr_error(Primitive::While, "while body", err))
-        })?;
+        .map_err(|err| map_sub_jaxpr_error(Primitive::While, "while body", err))?;
         if next_carry.len() != carry.len() {
             return Err(InterpreterError::InvariantViolation {
                 detail: format!(
@@ -538,13 +557,15 @@ fn evaluate_scan_sub_jaxprs(
         .params
         .get("reverse")
         .is_some_and(|value| value == "true");
-    if let Some(result) =
-        try_eval_scan_i64_add_emit(equation, body_jaxpr, carry_inputs, xs, scan_len, reverse)
+    if !execution_context_active()
+        && let Some(result) =
+            try_eval_scan_i64_add_emit(equation, body_jaxpr, carry_inputs, xs, scan_len, reverse)
     {
         return result;
     }
-    if let Some(result) =
-        try_eval_scan_f32_add_emit(equation, body_jaxpr, carry_inputs, xs, scan_len, reverse)
+    if !execution_context_active()
+        && let Some(result) =
+            try_eval_scan_f32_add_emit(equation, body_jaxpr, carry_inputs, xs, scan_len, reverse)
     {
         return result;
     }
@@ -957,6 +978,7 @@ fn evaluate_scan_iteration(
     scalar_buffers: &mut ScalarPlanBuffers,
     body_out: &mut Vec<Value>,
 ) -> Result<(), InterpreterError> {
+    execution_checkpoint()?;
     let x_slice = scan_slice_at(context.xs, scan_idx)?;
     body_args.clear();
     body_args.extend(carry.iter().cloned());
@@ -980,9 +1002,7 @@ fn evaluate_scan_iteration(
         None => eval_jaxpr_with_consts(context.body_jaxpr, context.const_values, body_args)
             .map(|o| *body_out = o),
     }
-    .map_err(|err| {
-        InterpreterError::Primitive(map_sub_jaxpr_error(Primitive::Scan, "scan body", err))
-    })?;
+    .map_err(|err| map_sub_jaxpr_error(Primitive::Scan, "scan body", err))?;
     if body_out.len() != carry_count + y_count {
         return Err(InterpreterError::InvariantViolation {
             detail: format!(
@@ -1290,6 +1310,7 @@ fn eval_equation_outputs_from_resolved(
     equation: &Equation,
     resolved: &[Value],
 ) -> Result<Vec<Value>, InterpreterError> {
+    execution_checkpoint()?;
     let outputs = if equation.primitive == Primitive::CustomCall {
         if !equation.sub_jaxprs.is_empty() {
             return Err(InterpreterError::Primitive(EvalError::Unsupported {
@@ -1326,6 +1347,7 @@ fn eval_equation_outputs_from_resolved(
             actual: outputs.len(),
         });
     }
+    execution_checkpoint()?;
     Ok(outputs)
 }
 
@@ -1364,6 +1386,7 @@ pub fn eval_equation_single(
     equation: &Equation,
     env: &FxHashMap<VarId, Value>,
 ) -> Result<Value, InterpreterError> {
+    execution_checkpoint()?;
     let is_multi_output = is_multi_output_primitive(equation.primitive);
     if !equation.sub_jaxprs.is_empty() || is_multi_output {
         let outputs = eval_equation_outputs(equation, env)?;
@@ -1393,7 +1416,7 @@ pub fn eval_equation_single(
     }
     let resolved = resolve_equation_inputs(equation, env)?;
     eval_primitive(equation.primitive, &resolved, &equation.params)
-        .map_err(InterpreterError::Primitive)
+        .map_err(InterpreterError::from)
 }
 
 pub fn eval_jaxpr_with_consts(
@@ -1413,6 +1436,17 @@ pub fn eval_jaxpr_with_consts(
             expected: jaxpr.invars.len(),
             actual: args.len(),
         });
+    }
+
+    if execution_context_active() {
+        execution_checkpoint()?;
+        // Preserve equation boundaries under cooperative controls. Whole-graph
+        // fused shortcuts do not expose checkpoints between their operations.
+        if let Some(plan) = build_dense_plan(jaxpr) {
+            let mut env = vec![None; plan.slots];
+            return run_dense_plan(jaxpr, const_values, args, &mut env, &plan);
+        }
+        return eval_jaxpr_hashed_env(jaxpr, const_values, args);
     }
 
     if let Some(result) = try_eval_top_level_scan_i64_add_emit(jaxpr, const_values, args) {
@@ -15106,6 +15140,20 @@ fn run_dense_plan_into_core(
     scalar_buffers: &mut ScalarPlanBuffers,
     vectorize: bool,
 ) -> Result<(), InterpreterError> {
+    if execution_context_active() {
+        out.clear();
+        execution_checkpoint()?;
+        return run_dense_env_into(
+            jaxpr,
+            const_values,
+            args,
+            env,
+            &plan.last_use,
+            scratch,
+            out,
+        );
+    }
+
     // Try each monomorphic scalar-arith executor; each bails (returns None) on the
     // first operand that is not its dtype at runtime, so for a given call at most
     // one actually runs. A body with a typed literal builds only the matching plan;
@@ -16089,12 +16137,16 @@ fn run_dense_env_into(
         env[var.0 as usize] = Some(args[idx].clone());
     }
 
+    let controlled = execution_context_active();
     let mut i = 0;
     while i < jaxpr.equations.len() {
+        execution_checkpoint()?;
         // Fast path: fuse a maximal cheap-elementwise run starting here into one
         // chunked pass (materializes only the final output). Bails to the normal
         // path below for anything not fuse-eligible.
-        if let Some(run) = try_fuse_elementwise_chain(jaxpr, i, env, last_use) {
+        if !controlled
+            && let Some(run) = try_fuse_elementwise_chain(jaxpr, i, env, last_use)
+        {
             let tensor = match run.values {
                 FusedValues::F64(values) => TensorValue::new_f64_values(run.shape, values),
                 FusedValues::F32(values) => TensorValue::new_f32_values(run.shape, values),
@@ -16160,7 +16212,7 @@ fn run_dense_env_into(
             && !is_multi_output_primitive(eqn.primitive)
         {
             let output = eval_primitive(eqn.primitive, scratch, &eqn.params)
-                .map_err(InterpreterError::Primitive)?;
+                .map_err(InterpreterError::from)?;
             env[eqn.outputs[0].0 as usize] = Some(output);
         } else {
             let outputs = eval_equation_outputs_from_resolved(eqn, scratch)?;
@@ -16183,6 +16235,7 @@ fn run_dense_env_into(
         i += 1;
     }
 
+    execution_checkpoint()?;
     out.clear();
     out.reserve(jaxpr.outvars.len());
     for var in &jaxpr.outvars {
@@ -16221,6 +16274,7 @@ fn eval_jaxpr_hashed_env(
         }
     }
 
+    execution_checkpoint()?;
     jaxpr
         .outvars
         .iter()
@@ -16241,6 +16295,95 @@ mod tests {
     };
     use smallvec::smallvec;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn execution_controls_reject_cancelled_and_expired_empty_programs() {
+        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+
+        let jaxpr = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
+        let args = [Value::scalar_i64(7)];
+        let token = CancellationToken::new();
+        token.cancel("stop");
+        let context = ExecutionContext::new(token);
+        let error = with_execution_context(&context, || eval_jaxpr(&jaxpr, &args)).unwrap_err();
+        assert_eq!(
+            error,
+            InterpreterError::ExecutionInterrupted(ExecutionError::Cancelled {
+                reason: "stop".to_owned()
+            })
+        );
+        let expired = ExecutionContext::default().with_deadline(std::time::Instant::now());
+        assert_eq!(
+            with_execution_context(&expired, || eval_jaxpr(&jaxpr, &args)),
+            Err(InterpreterError::ExecutionInterrupted(
+                ExecutionError::DeadlineExceeded
+            ))
+        );
+        assert_eq!(eval_jaxpr(&jaxpr, &args).unwrap(), args);
+        assert!(!fj_core::execution_context_active());
+    }
+
+    #[test]
+    fn execution_budget_interrupts_while_and_specialized_scan() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let jaxpr = make_while_control_flow_jaxpr(0, 1_000_000);
+        let context = ExecutionContext::default().with_checkpoint_budget(32);
+        let error = with_execution_context(&context, || {
+            eval_jaxpr(&jaxpr, &[Value::scalar_i64(1)])
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            InterpreterError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 32 }
+            )
+        );
+
+        let xs = Value::Tensor(
+            TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap(),
+        );
+        for reverse in [false, true] {
+            let jaxpr = make_scan_sub_jaxpr_control_flow_jaxpr(reverse);
+            let context = ExecutionContext::default().with_checkpoint_budget(32);
+            let error = with_execution_context(&context, || {
+                eval_jaxpr(&jaxpr, &[Value::scalar_i64(0), xs.clone()])
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                InterpreterError::ExecutionInterrupted(
+                    ExecutionError::CheckpointBudgetExceeded { limit: 32 }
+                )
+            );
+        }
+        assert!(!fj_core::execution_context_active());
+    }
+
+    #[test]
+    fn compiled_runner_remains_reusable_after_execution_interruption() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let jaxpr = scalar_f64_arith_body_jaxpr();
+        let args = [Value::scalar_f64(2.0), Value::scalar_f64(3.0)];
+        let compiled = super::compile_jaxpr_for_repeated_eval(&jaxpr).unwrap();
+        let expected = compiled.eval(&args).unwrap();
+        let mut runner = compiled.runner();
+        assert_eq!(runner.eval(&args).unwrap(), expected.as_slice());
+        let context = ExecutionContext::default().with_checkpoint_budget(4);
+        let error = with_execution_context(&context, || {
+            runner.eval(&args).map(<[Value]>::to_vec)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            InterpreterError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 4 }
+            )
+        );
+        assert_eq!(runner.eval(&args).unwrap(), expected.as_slice());
+        assert!(!fj_core::execution_context_active());
+    }
 
     #[test]
     fn eval_simple_add_jaxpr() {

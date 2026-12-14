@@ -141,6 +141,7 @@ pub enum EvalError {
         detail: String,
     },
     InvalidTensor(ValueError),
+    ExecutionInterrupted(fj_core::ExecutionError),
     MaxIterationsExceeded {
         primitive: Primitive,
         max_iterations: usize,
@@ -187,6 +188,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "unsupported {} behavior: {}", primitive.as_str(), detail)
             }
             Self::InvalidTensor(err) => write!(f, "invalid tensor: {err}"),
+            Self::ExecutionInterrupted(err) => write!(f, "{err}"),
             Self::MaxIterationsExceeded {
                 primitive,
                 max_iterations,
@@ -211,6 +213,12 @@ impl std::fmt::Display for EvalError {
 }
 
 impl std::error::Error for EvalError {}
+
+impl From<fj_core::ExecutionError> for EvalError {
+    fn from(error: fj_core::ExecutionError) -> Self {
+        Self::ExecutionInterrupted(error)
+    }
+}
 
 impl From<ValueError> for EvalError {
     fn from(value: ValueError) -> Self {
@@ -301,16 +309,20 @@ pub fn eval_primitive(
     inputs: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Value, EvalError> {
-    if let Some(policy) = params
+    fj_core::execution_checkpoint()?;
+    let result = if let Some(policy) = params
         .get("precision_policy")
         .and_then(|raw| PrecisionPolicy::from_option_str(raw))
         && policy != current_precision_policy()
     {
-        return with_precision_policy(policy, || {
+        with_precision_policy(policy, || {
             eval_primitive_inner(primitive, inputs, params).map(narrow_i32_tensor_result)
-        });
-    }
-    eval_primitive_inner(primitive, inputs, params).map(narrow_i32_tensor_result)
+        })
+    } else {
+        eval_primitive_inner(primitive, inputs, params).map(narrow_i32_tensor_result)
+    };
+    fj_core::execution_checkpoint()?;
+    result
 }
 
 fn eval_primitive_inner(
@@ -892,7 +904,8 @@ pub fn eval_primitive_multi(
     inputs: &[Value],
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, EvalError> {
-    match primitive {
+    fj_core::execution_checkpoint()?;
+    let outputs = match primitive {
         Primitive::Qr => eval_qr(inputs, params),
         Primitive::Lu => eval_lu(inputs, params),
         Primitive::Svd => eval_svd(inputs, params),
@@ -912,7 +925,9 @@ pub fn eval_primitive_multi(
         // uneven sizes; the multi-output path returns N tensors, uneven supported.
         Primitive::Split => crate::tensor_ops::eval_split_multi(inputs, params),
         _ => eval_primitive(primitive, inputs, params).map(|v| vec![v]),
-    }
+    }?;
+    fj_core::execution_checkpoint()?;
+    Ok(outputs)
 }
 
 /// Evaluate Cond: select between two operands based on a boolean predicate.
@@ -1149,9 +1164,13 @@ fn eval_associative_scan(
                     let values = $values;
                     let op = $op;
                     let inner = values.len() / leading_dim;
+                    let context = fj_core::current_execution_context();
                     let mut out = values.to_vec(); // seeds every row; non-seed rows overwritten
                     if reverse {
                         for i in (0..leading_dim - 1).rev() {
+                            if let Some(context) = &context {
+                                context.checkpoint()?;
+                            }
                             let (base, next) = (i * inner, (i + 1) * inner);
                             for j in 0..inner {
                                 out[base + j] = op(values[base + j], out[next + j]);
@@ -1159,6 +1178,9 @@ fn eval_associative_scan(
                         }
                     } else {
                         for i in 1..leading_dim {
+                            if let Some(context) = &context {
+                                context.checkpoint()?;
+                            }
                             let (base, prev) = (i * inner, (i - 1) * inner);
                             for j in 0..inner {
                                 out[base + j] = op(out[prev + j], values[base + j]);
@@ -1342,6 +1364,7 @@ pub fn eval_scan_functional<B>(
 where
     B: FnMut(Vec<Value>, Value) -> Result<(Vec<Value>, Vec<Value>), EvalError>,
 {
+    fj_core::execution_checkpoint()?;
     let scan_len = scan_input_len(xs)?;
 
     if scan_len == 0 {
@@ -1406,8 +1429,10 @@ fn eval_scan_functional_step<B>(
 where
     B: FnMut(Vec<Value>, Value) -> Result<(Vec<Value>, Vec<Value>), EvalError>,
 {
+    fj_core::execution_checkpoint()?;
     let x_slice = scan_slice_at(xs, index)?;
     let (new_carry, ys) = body_fn(carry, x_slice)?;
+    fj_core::execution_checkpoint()?;
 
     // Initialize per-output collectors on first iteration.
     if per_output_values.is_empty() {
@@ -1534,14 +1559,19 @@ where
     C: FnMut(&[Value]) -> Result<bool, EvalError>,
     B: FnMut(Vec<Value>) -> Result<Vec<Value>, EvalError>,
 {
+    fj_core::execution_checkpoint()?;
     let init_shapes: Vec<String> = init_carry.iter().map(value_shape_fingerprint).collect();
     let mut carry = init_carry;
 
     for _ in 0..max_iterations {
-        if !cond_fn(&carry)? {
+        fj_core::execution_checkpoint()?;
+        let keep_running = cond_fn(&carry)?;
+        fj_core::execution_checkpoint()?;
+        if !keep_running {
             return Ok(carry);
         }
         carry = body_fn(carry)?;
+        fj_core::execution_checkpoint()?;
         // Verify carry shape is preserved
         for (i, (new_shape, orig_shape)) in carry
             .iter()
@@ -1578,13 +1608,18 @@ where
     C: FnMut(&Value) -> Result<bool, EvalError>,
     B: FnMut(Value) -> Result<Value, EvalError>,
 {
+    fj_core::execution_checkpoint()?;
     let mut carry = init;
 
     for _ in 0..max_iter {
-        if !cond_fn(&carry)? {
+        fj_core::execution_checkpoint()?;
+        let keep_running = cond_fn(&carry)?;
+        fj_core::execution_checkpoint()?;
+        if !keep_running {
             return Ok(carry);
         }
         carry = body_fn(carry)?;
+        fj_core::execution_checkpoint()?;
         // Verify shape preservation
         let new_shape = value_shape_fingerprint(&carry);
         if new_shape != init_shape {
@@ -1829,10 +1864,13 @@ pub fn eval_fori_loop<B>(
 where
     B: FnMut(i64, Value) -> Result<Value, EvalError>,
 {
+    fj_core::execution_checkpoint()?;
     let mut val = init_val;
     for i in lower..upper {
+        fj_core::execution_checkpoint()?;
         val = body_fn(i, val)?;
     }
+    fj_core::execution_checkpoint()?;
     Ok(val)
 }
 
@@ -11235,6 +11273,112 @@ mod tests {
     };
     use fj_core::{DType, Literal, Primitive, Shape, TensorValue, Value, ValueError};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn execution_cancellation_stops_functional_while_after_first_body() {
+        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+
+        let token = CancellationToken::new();
+        let context = ExecutionContext::new(token.clone());
+        let mut body_calls = 0;
+        let error = with_execution_context(&context, || {
+            super::eval_while_loop_functional(
+                vec![Value::scalar_i64(1)],
+                1_000_000,
+                |_| Ok(true),
+                |carry| {
+                    body_calls += 1;
+                    token.cancel("body requested stop");
+                    Ok(carry)
+                },
+            )
+        })
+        .unwrap_err();
+        assert_eq!(body_calls, 1);
+        assert_eq!(
+            error,
+            EvalError::ExecutionInterrupted(ExecutionError::Cancelled {
+                reason: "body requested stop".to_owned()
+            })
+        );
+        assert!(!fj_core::execution_context_active());
+    }
+
+    #[test]
+    fn execution_cancellation_is_observed_after_final_scan_callback() {
+        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+
+        let token = CancellationToken::new();
+        let context = ExecutionContext::new(token.clone());
+        let error = with_execution_context(&context, || {
+            super::eval_scan_functional(
+                vec![Value::scalar_i64(0)],
+                &Value::scalar_i64(1),
+                |carry, x| {
+                    token.cancel("final callback");
+                    Ok((carry, vec![x]))
+                },
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            EvalError::ExecutionInterrupted(ExecutionError::Cancelled {
+                reason: "final callback".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn execution_budgets_cover_primitive_scans_and_fori_loop() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let xs = Value::Tensor(
+            TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap(),
+        );
+        for (primitive, inputs) in [
+            (Primitive::Scan, vec![Value::scalar_i64(0), xs.clone()]),
+            (Primitive::AssociativeScan, vec![xs]),
+        ] {
+            let context = ExecutionContext::default().with_checkpoint_budget(8);
+            let error = with_execution_context(&context, || {
+                eval_primitive(primitive, &inputs, &BTreeMap::new())
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                EvalError::ExecutionInterrupted(
+                    ExecutionError::CheckpointBudgetExceeded { limit: 8 }
+                )
+            );
+        }
+        let context = ExecutionContext::default().with_checkpoint_budget(8);
+        let mut body_calls = 0;
+        let error = with_execution_context(&context, || {
+            super::eval_fori_loop(0, 100_000, Value::scalar_i64(0), |_, value| {
+                body_calls += 1;
+                Ok(value)
+            })
+        })
+        .unwrap_err();
+        assert!(body_calls > 0 && body_calls < 100_000);
+        assert_eq!(
+            error,
+            EvalError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 8 }
+            )
+        );
+        let expired = ExecutionContext::default().with_deadline(std::time::Instant::now());
+        assert_eq!(
+            with_execution_context(&expired, || {
+                super::eval_fori_loop(0, 0, Value::scalar_i64(7), |_, value| Ok(value))
+            }),
+            Err(EvalError::ExecutionInterrupted(
+                ExecutionError::DeadlineExceeded
+            ))
+        );
+    }
 
     // The THREADED generic dense-float reduce_window (eval_reduce_window_dense_float, threaded over
     // independent output cells) must be bit-identical to a naive single-thread per-cell window sum.

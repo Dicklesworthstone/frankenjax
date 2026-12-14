@@ -139,6 +139,9 @@ pub fn stage_jaxpr_with_consts(
     unknowns: &[bool],
     known_values: &[Value],
 ) -> Result<StagedProgram, StagingError> {
+    fj_core::execution_checkpoint()
+        .map_err(InterpreterError::ExecutionInterrupted)
+        .map_err(StagingError::KnownEval)?;
     if let Some(staged) = cached_staged_program(jaxpr, const_values, unknowns, known_values) {
         return Ok(staged);
     }
@@ -249,6 +252,9 @@ pub fn execute_staged(
     staged: &StagedProgram,
     dynamic_args: &[Value],
 ) -> Result<Vec<Value>, StagingError> {
+    fj_core::execution_checkpoint()
+        .map_err(InterpreterError::ExecutionInterrupted)
+        .map_err(StagingError::UnknownEval)?;
     let expected_inputs = staged.jaxpr_unknown.invars.len();
     let actual_inputs = staged.residuals.len() + dynamic_args.len();
     if actual_inputs != expected_inputs {
@@ -434,6 +440,61 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
     use std::time::Instant;
+
+    #[test]
+    fn execution_controls_reach_cached_staging_and_known_outputs() {
+        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+
+        let program = build_program(ProgramSpec::Square);
+        let inputs = [Value::scalar_f64(3.0)];
+        let staged = stage_jaxpr(&program, &[false], &inputs).unwrap();
+        assert_eq!(execute_staged(&staged, &[]).unwrap(), vec![Value::scalar_f64(9.0)]);
+        let token = CancellationToken::new();
+        token.cancel("cancel staged execution");
+        let context = ExecutionContext::new(token);
+        assert!(matches!(
+            with_execution_context(&context, || stage_jaxpr(&program, &[false], &inputs)),
+            Err(StagingError::KnownEval(InterpreterError::ExecutionInterrupted(
+                ExecutionError::Cancelled { .. }
+            )))
+        ));
+        assert!(matches!(
+            with_execution_context(&context, || execute_staged(&staged, &[])),
+            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
+                ExecutionError::Cancelled { .. }
+            )))
+        ));
+
+        let expired = ExecutionContext::default().with_deadline(Instant::now());
+        assert!(matches!(
+            with_execution_context(&expired, || execute_staged(&staged, &[])),
+            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
+                ExecutionError::DeadlineExceeded
+            )))
+        ));
+        assert!(!fj_core::execution_context_active());
+        assert_eq!(execute_staged(&staged, &[]).unwrap(), vec![Value::scalar_f64(9.0)]);
+    }
+
+    #[test]
+    fn staged_dynamic_execution_preserves_budget_errors_and_remains_reusable() {
+        use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
+
+        let program = build_program(ProgramSpec::Square);
+        let staged = stage_jaxpr(&program, &[true], &[]).unwrap();
+        let inputs = [Value::scalar_f64(3.0)];
+        let context = ExecutionContext::default().with_checkpoint_budget(2);
+        assert!(matches!(
+            with_execution_context(&context, || execute_staged(&staged, &inputs)),
+            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
+                ExecutionError::CheckpointBudgetExceeded { limit: 2 }
+            )))
+        ));
+        assert_eq!(
+            execute_staged(&staged, &inputs).unwrap(),
+            vec![Value::scalar_f64(9.0)]
+        );
+    }
 
     const PACKET_ID: &str = "FJ-P2C-003";
     const SUITE_ID: &str = "fj-interpreters";

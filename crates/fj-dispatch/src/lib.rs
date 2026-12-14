@@ -873,6 +873,7 @@ struct DispatchGovernanceState {
     e_process: EProcess,
     memory_budget: MemoryBudget,
     cancellation_token: CancellationToken,
+    execution_control_enabled: bool,
     nondefault: bool,
     total_admissions: u64,
     total_rejections: u64,
@@ -886,6 +887,7 @@ impl DispatchGovernanceState {
             e_process: EProcess::new(20.0),
             memory_budget: MemoryBudget::default(),
             cancellation_token: CancellationToken::new(),
+            execution_control_enabled: false,
             nondefault: false,
             total_admissions: 0,
             total_rejections: 0,
@@ -949,10 +951,40 @@ pub fn observe_dispatch_drift_likelihood_ratio(likelihood_ratio: f64) {
     });
 }
 
-/// Return a handle to the [`CancellationToken`] checked before dispatch execution.
+/// Return the current thread's dispatch cancellation token.
+///
+/// Requesting a handle enables cooperative checks during subsequent dispatches
+/// on this thread, including cached executions and nested control-flow regions.
+/// For execution on another thread, pass a token through an explicit
+/// [`fj_core::ExecutionContext`] on that thread.
 #[must_use]
 pub fn dispatch_cancellation_token() -> CancellationToken {
-    DISPATCH_GOVERNANCE_STATE.with(|state| state.borrow().cancellation_token.clone())
+    DISPATCH_GOVERNANCE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.execution_control_enabled = true;
+        state.cancellation_token.clone()
+    })
+}
+
+/// Whether a public wrapper must use the cooperative dispatch execution path.
+#[must_use]
+pub fn dispatch_execution_control_active() -> bool {
+    fj_core::execution_context_active()
+        || DISPATCH_GOVERNANCE_STATE.with(|state| state.borrow().execution_control_enabled)
+}
+
+fn with_dispatch_execution_context<R>(run: impl FnOnce() -> R) -> R {
+    let token = DISPATCH_GOVERNANCE_STATE.with(|state| {
+        let state = state.borrow();
+        state
+            .execution_control_enabled
+            .then(|| state.cancellation_token.clone())
+    });
+    if let Some(token) = token {
+        fj_core::with_execution_context(&fj_core::ExecutionContext::new(token), run)
+    } else {
+        run()
+    }
 }
 
 /// Evaluate pre-execution admission for fast-path callers (`JitWrapped` / `GradWrapped` /
@@ -1300,6 +1332,10 @@ pub fn dispatch_with_ffi(
 }
 
 pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse, DispatchError> {
+    with_dispatch_execution_context(|| dispatch_ref_inner(request))
+}
+
+fn dispatch_ref_inner(request: DispatchRequestRef<'_>) -> Result<DispatchResponse, DispatchError> {
     use fj_cache::backend::CacheBackend;
     use std::borrow::Cow;
 
@@ -1490,6 +1526,8 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
         }
     })?;
 
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
+
     let mut evidence_ledger = EvidenceLedger::new();
     evidence_ledger.append(LedgerEntry {
         decision_id: cache_key.as_string(),
@@ -1580,8 +1618,14 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
                 &effective_jaxpr,
                 &unknowns,
                 &known_values,
-            )
-            .map_err(|e| TransformExecutionError::TensorBuild(format!("staging error: {e}")))?;
+            );
+            let staged = staged.map_err(|error| {
+                if let Some(interruption) = staging_execution_interruption(&error) {
+                    DispatchError::Interpreter(InterpreterError::ExecutionInterrupted(interruption))
+                } else {
+                    TransformExecutionError::TensorBuild(format!("staging error: {error}")).into()
+                }
+            })?;
             let compiled_unk =
                 fj_interpreters::compile_jaxpr_for_repeated_eval(&staged.jaxpr_unknown)
                     .map(std::sync::Arc::new);
@@ -1659,6 +1703,7 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
         .or_else(|| request.compile_options.get("precision"))
         .and_then(|raw| PrecisionPolicy::from_option_str(raw));
 
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
     let exec_start = std::time::Instant::now();
     let run_exec = || -> Result<Vec<Value>, DispatchError> {
         if let Some(staged) = &plan.staged_program {
@@ -1677,20 +1722,22 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
             } else {
                 fj_interpreters::staging::execute_staged(staged, &dynamic_args)
             };
-            staged_result.map_err(|e| {
-                DispatchError::BackendExecution(BackendError::ExecutionFailed {
-                    detail: e.to_string(),
-                })
+            staged_result.map_err(|error| {
+                if let Some(interruption) = staging_execution_interruption(&error) {
+                    DispatchError::Interpreter(InterpreterError::ExecutionInterrupted(interruption))
+                } else {
+                    DispatchError::BackendExecution(BackendError::ExecutionFailed {
+                        detail: error.to_string(),
+                    })
+                }
             })
         } else if request.transform_stack.iter().all(|t| *t == Transform::Jit)
             && !plan.use_wave_parallel
             && let Some(compiled) = &plan.compiled_jaxpr
         {
-            compiled.eval(&request.args).map_err(|e| {
-                DispatchError::BackendExecution(BackendError::ExecutionFailed {
-                    detail: e.to_string(),
-                })
-            })
+            compiled
+                .eval(&request.args)
+                .map_err(DispatchError::Interpreter)
         } else {
             execute_with_transforms(
                 &plan.effective_jaxpr,
@@ -1706,6 +1753,7 @@ pub fn dispatch_ref(request: DispatchRequestRef<'_>) -> Result<DispatchResponse,
         Some(policy) => with_precision_policy(policy, run_exec)?,
         None => run_exec()?,
     };
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
     let exec_elapsed_secs = exec_start.elapsed().as_secs_f64();
 
     // Post-execution calibration feedback into ConformalPredictor and CalibrationReport.
@@ -2325,6 +2373,7 @@ fn execute_with_transforms(
     device: DeviceId,
     compile_options: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, DispatchError> {
+    fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
     // Skip leading Jit transforms (no-op pass-through) to find the first
     // non-Jit transform, avoiding recursive stack frames for Jit chains.
     let non_jit_start = transforms
@@ -2420,6 +2469,7 @@ fn execute_pmap(
 
     let mut shard_args = Vec::with_capacity(num_devices);
     for dev_idx in 0..num_devices {
+        fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
         shard_args.push(map_vmap_args_at_index(args, &in_axes, dev_idx)?);
     }
 
@@ -2528,7 +2578,7 @@ fn execute_pmap(
                         &[Value::Tensor(tensor)],
                         &params,
                     )
-                    .map_err(|err| TransformExecutionError::TensorBuild(err.to_string()))?;
+                    .map_err(lax_dispatch_error)?;
                     outputs.push(transposed);
                 }
             }
@@ -2592,6 +2642,7 @@ fn execute_pmap_spmd_jaxpr(
 
     let empty_params = BTreeMap::new();
     for eqn in &jaxpr.equations {
+        fj_core::execution_checkpoint().map_err(InterpreterError::ExecutionInterrupted)?;
         match eqn.primitive {
             Primitive::AxisIndex => {
                 if !eqn.inputs.is_empty() || eqn.outputs.len() != 1 {
@@ -2619,7 +2670,7 @@ fn execute_pmap_spmd_jaxpr(
                         None => val,
                         Some(prev) => {
                             fj_lax::eval_primitive(Primitive::Add, &[prev, val], &empty_params)
-                                .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
+                                .map_err(lax_dispatch_error)?
                         }
                     });
                 }
@@ -2643,7 +2694,7 @@ fn execute_pmap_spmd_jaxpr(
                         None => val,
                         Some(prev) => {
                             fj_lax::eval_primitive(Primitive::Add, &[prev, val], &empty_params)
-                                .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
+                                .map_err(lax_dispatch_error)?
                         }
                     });
                 }
@@ -2659,13 +2710,13 @@ fn execute_pmap_spmd_jaxpr(
                             &[sum_val],
                             &conv_params,
                         )
-                        .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+                        .map_err(lax_dispatch_error)?;
                         (converted, Value::scalar_f64(num_devices as f64))
                     }
                 };
                 let mean_val =
                     fj_lax::eval_primitive(Primitive::Div, &[float_sum, denom], &empty_params)
-                        .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+                        .map_err(lax_dispatch_error)?;
                 let out_var = eqn.outputs[0];
                 for env in &mut envs {
                     env.insert(out_var, mean_val.clone());
@@ -3086,12 +3137,7 @@ fn execute_symbolic_grad_vmap(
     // vmap must reject a mapped primal independently of its derivative.
     let lower_value = include_value || unmapped_primal;
     let lowered = build_symbolic_gradient(&current, &argnums, lower_value, slice_avals.as_deref())
-        .map_err(|e| match e {
-            fj_ad::AdError::NonScalarGradientOutput => {
-                TransformExecutionError::NonScalarGradientOutput
-            }
-            other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
-        })?;
+        .map_err(ad_dispatch_error)?;
 
     // Place mapped cotangents directly in each differentiated input's layout.
     // A shared input accumulates contributions across lanes only for a
@@ -3133,7 +3179,7 @@ fn execute_symbolic_grad_vmap(
                 std::slice::from_ref(slot),
                 &reduce_axis0_params,
             )
-            .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+            .map_err(lax_dispatch_error)?;
         }
     }
 
@@ -3179,6 +3225,54 @@ fn vmap_per_slice_output_guaranteed_scalar(
     false
 }
 
+fn staging_execution_interruption(
+    error: &fj_interpreters::staging::StagingError,
+) -> Option<fj_core::ExecutionError> {
+    use fj_interpreters::staging::StagingError;
+
+    let interpreter = match error {
+        StagingError::KnownEval(error) | StagingError::UnknownEval(error) => error,
+        _ => return None,
+    };
+    match interpreter {
+        InterpreterError::ExecutionInterrupted(error)
+        | InterpreterError::Primitive(fj_lax::EvalError::ExecutionInterrupted(error)) => {
+            Some(error.clone())
+        }
+        _ => None,
+    }
+}
+
+fn lax_dispatch_error(error: fj_lax::EvalError) -> DispatchError {
+    match error {
+        fj_lax::EvalError::ExecutionInterrupted(error) => {
+            InterpreterError::ExecutionInterrupted(error).into()
+        }
+        other => TransformExecutionError::TensorBuild(other.to_string()).into(),
+    }
+}
+
+fn batch_dispatch_error(error: batching::BatchError) -> DispatchError {
+    match error {
+        batching::BatchError::ExecutionInterrupted(error) => {
+            InterpreterError::ExecutionInterrupted(error).into()
+        }
+        other => TransformExecutionError::TensorBuild(format!("BatchTrace error: {other}")).into(),
+    }
+}
+
+fn ad_dispatch_error(error: fj_ad::AdError) -> DispatchError {
+    match error {
+        fj_ad::AdError::ExecutionInterrupted(error) => {
+            InterpreterError::ExecutionInterrupted(error).into()
+        }
+        fj_ad::AdError::NonScalarGradientOutput => {
+            TransformExecutionError::NonScalarGradientOutput.into()
+        }
+        other => TransformExecutionError::TensorBuild(format!("AD error: {other}")).into(),
+    }
+}
+
 fn execute_symbolic_grad(
     root_jaxpr: &Jaxpr,
     args: &[Value],
@@ -3192,12 +3286,7 @@ fn execute_symbolic_grad(
         } else {
             fj_ad::value_and_grad_jaxpr(root_jaxpr, args)
         }
-        .map_err(|e| match e {
-            fj_ad::AdError::NonScalarGradientOutput => {
-                TransformExecutionError::NonScalarGradientOutput
-            }
-            other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
-        })?;
+        .map_err(ad_dispatch_error)?;
         if explicit_argnums {
             for &idx in &argnums {
                 values.push(grads.get(idx).cloned().unwrap_or(Value::scalar_f64(0.0)));
@@ -3216,10 +3305,7 @@ fn execute_symbolic_grad(
     } else {
         fj_ad::grad_jaxpr(root_jaxpr, args)
     }
-    .map_err(|e| match e {
-        fj_ad::AdError::NonScalarGradientOutput => TransformExecutionError::NonScalarGradientOutput,
-        other => TransformExecutionError::TensorBuild(format!("AD error: {other}")),
-    })?;
+    .map_err(ad_dispatch_error)?;
     if explicit_argnums {
         return Ok(argnums
             .into_iter()
@@ -3495,6 +3581,7 @@ fn execute_vmap_paired_i64_dot_direct(
     }
 
     let mut elements = Vec::with_capacity(batch);
+    let execution_context = fj_core::current_execution_context();
     // chunks_exact requires a nonzero width. The scalar loop below also
     // handles empty inner products, producing the additive identity per row.
     if width > 0
@@ -3505,6 +3592,11 @@ fn execute_vmap_paired_i64_dot_direct(
             .chunks_exact(width)
             .zip(rhs_values.chunks_exact(width))
         {
+            if let Some(context) = &execution_context {
+                context
+                    .checkpoint()
+                    .map_err(InterpreterError::ExecutionInterrupted)?;
+            }
             let mut sum = 0_i64;
             for (&left, &right) in lhs_row.iter().zip(rhs_row) {
                 sum = sum.wrapping_add(left.wrapping_mul(right));
@@ -3513,6 +3605,11 @@ fn execute_vmap_paired_i64_dot_direct(
         }
     } else {
         for batch_idx in 0..batch {
+            if let Some(context) = &execution_context {
+                context
+                    .checkpoint()
+                    .map_err(InterpreterError::ExecutionInterrupted)?;
+            }
             let offset = batch_idx * width;
             let mut sum = 0_i64;
             for kk in 0..width {
@@ -3761,8 +3858,7 @@ fn execute_vmap_batch_trace(
         })
         .collect();
 
-    let results = batch_eval_jaxpr(root_jaxpr, &batch_inputs)
-        .map_err(|e| TransformExecutionError::TensorBuild(format!("BatchTrace error: {e}")))?;
+    let results = batch_eval_jaxpr(root_jaxpr, &batch_inputs).map_err(batch_dispatch_error)?;
 
     finish_vmap_batch_results(results, lead_len, out_axes)
 }
@@ -3804,14 +3900,14 @@ fn finish_vmap_batch_results(
             })?;
         let front = if let Some(batch_dim) = tracer.batch_dim {
             batching::move_batch_dim_to_front(&tracer.value, batch_dim)
-                .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
+                .map_err(batch_dispatch_error)?
         } else {
             TensorValue::repeat_axis0(&tracer.value, lead_len)
                 .map(Value::Tensor)
                 .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
         };
         let placed = batching::move_batch_dim_from_front(&front, target)
-            .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?;
+            .map_err(batch_dispatch_error)?;
         outputs.push(placed);
     }
 
@@ -3963,7 +4059,7 @@ fn execute_vmap_loop_and_stack(
                         &[Value::Tensor(tensor)],
                         &params,
                     )
-                    .map_err(|err| TransformExecutionError::TensorBuild(err.to_string()))?;
+                    .map_err(lax_dispatch_error)?;
                     outputs.push(transposed);
                 }
             }

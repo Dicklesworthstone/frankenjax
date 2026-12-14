@@ -7,7 +7,14 @@
 #[cfg(test)]
 pub mod proptest_strategies;
 
+pub mod execution;
 mod matrix_batch;
+
+pub use execution::{
+    CancellationToken, ExecutionContext, ExecutionError, current_execution_context,
+    execution_checkpoint, execution_context_active, with_execution_context,
+    with_execution_context_snapshot,
+};
 pub use matrix_batch::MatrixBatchPlan;
 
 use half::{bf16, f16};

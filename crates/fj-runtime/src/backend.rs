@@ -26,6 +26,8 @@ pub enum BackendError {
         target: DeviceId,
         detail: String,
     },
+    /// Cooperative cancellation, deadline, or checkpoint-budget interruption.
+    ExecutionInterrupted(fj_core::ExecutionError),
     /// Execution error from the backend.
     ExecutionFailed { detail: String },
 }
@@ -47,6 +49,7 @@ impl std::fmt::Display for BackendError {
             } => {
                 write!(f, "transfer {source} → {target} failed: {detail}")
             }
+            Self::ExecutionInterrupted(error) => write!(f, "{error}"),
             Self::ExecutionFailed { detail } => write!(f, "execution failed: {detail}"),
         }
     }
