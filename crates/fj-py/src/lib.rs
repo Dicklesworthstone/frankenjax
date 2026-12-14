@@ -1283,6 +1283,24 @@ fn update_broadcast_shape(left: &[u32], right: &[u32]) -> PyResult<Vec<u32>> {
     Ok(shape)
 }
 
+fn validate_update_input_scope(input: &PythonTraceInput) -> PyResult<()> {
+    if let PythonTraceInput::Tracer(tracer) = input {
+        // A saved Python helper can retain a completed trace's context. Check
+        // active provenance, not merely whether that context still has the id.
+        tracer.token().resolve().map_err(|error| {
+            trace_error_to_py_err(match error {
+                fj_trace::TraceError::CompositionViolation => {
+                    fj_trace::TraceError::UnboundTracerInput {
+                        tracer_id: tracer.id(),
+                    }
+                }
+                error => error,
+            })
+        })?;
+    }
+    Ok(())
+}
+
 /// Describe the selected axes without reading any dynamic index values. Each
 /// source axis contributes either a slice coordinate or a broadcast integer
 /// coordinate; new axes affect only the selection's shape.
@@ -1375,6 +1393,7 @@ fn python_update_index(dims: &[u32], index: &Bound<'_, PyAny>) -> PyResult<Pytho
             })?;
             PythonTraceInput::Value(Value::scalar_i64(value))
         };
+        validate_update_input_scope(&input)?;
         let aval = input.aval();
         if !matches!(
             aval.dtype,
@@ -1592,6 +1611,7 @@ fn python_indexed_update(
     wrap_negative: bool,
 ) -> PyResult<PythonTraceInput> {
     use fj_core::Primitive;
+    validate_update_input_scope(&operand)?;
     let clip = match mode {
         None | Some("promise_in_bounds" | "drop" | "fill" | "fill_or_drop") => false,
         Some("clip") => true,
@@ -1616,6 +1636,7 @@ fn python_indexed_update(
         let array = py_asarray(values.py(), values, None, None)?;
         PythonTraceInput::from_python(array.bind(values.py()))?
     };
+    validate_update_input_scope(&updates)?;
     let updates = update_broadcast(updates, &plan.shape)?;
     let count = update_element_count(&aval.shape.dims)?;
     let selected = update_element_count(&plan.shape)?;
@@ -1687,6 +1708,7 @@ fn python_indexed_update(
     }
     linear = update_broadcast(linear, &plan.shape)?;
     if !clip {
+        valid = update_broadcast(valid, &plan.shape)?;
         linear = index_primitive(
             Primitive::Select,
             &[valid, linear, scalar(i64::from(count))],
@@ -1696,6 +1718,14 @@ fn python_indexed_update(
     let dtype = fj_lax::promote_dtype_public(aval.dtype, updates.aval().dtype);
     let operand = update_reshape(update_cast(operand, dtype)?, &[count])?;
     let updates = update_reshape(update_cast(updates, dtype)?, &[selected])?;
+    let (combine, updates) = if combine == "subtract" {
+        (
+            "add",
+            index_primitive(Primitive::Neg, &[updates], Default::default())?,
+        )
+    } else {
+        (combine, updates)
+    };
     let indices = update_reshape(linear, &[selected])?;
     let output = index_primitive(
         Primitive::Scatter,
@@ -1818,6 +1848,25 @@ impl PyIndexUpdateRef {
         self.apply_update(
             values,
             "add",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    /// Subtract every indexed update, including repeated indices.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn subtract(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "subtract",
             (indices_are_sorted, unique_indices),
             mode,
             wrap_negative_indices,
@@ -1961,6 +2010,7 @@ impl PyTracer {
         1000
     }
 
+    /// Functional indexed updates, supporting set/add/subtract/multiply/min/max.
     #[getter]
     fn at(slf: &Bound<'_, Self>) -> PyIndexUpdateHelper {
         PyIndexUpdateHelper {
@@ -3239,6 +3289,8 @@ impl PyValue {
         100
     }
 
+    /// Functional indexed updates. The source array is never modified; negative
+    /// indices wrap and out-of-bounds updates are dropped unless mode='clip'.
     #[getter]
     fn at(slf: &Bound<'_, Self>) -> PyResult<PyIndexUpdateHelper> {
         slf.borrow().ensure_not_deleted()?;
@@ -5234,6 +5286,16 @@ fn array_requested_dtype(
     {
         return Ok(Some(dtype));
     }
+    for (python_type, native_dtype) in [
+        (py.get_type::<PyBool>(), DType::Bool),
+        (py.get_type::<PyInt>(), DType::I64),
+        (py.get_type::<PyFloat>(), DType::F64),
+        (py.get_type::<PyComplex>(), DType::Complex128),
+    ] {
+        if dtype.is(&python_type) {
+            return Ok(Some(native_dtype));
+        }
+    }
     let name = py
         .import("numpy")?
         .getattr("dtype")?
@@ -5243,8 +5305,302 @@ fn array_requested_dtype(
     dtype_from_name(&name).map(Some)
 }
 
-/// Convert NumPy arrays or array-like data into owned FrankenJAX storage.
-/// Existing arrays and tracers use native identity/cast paths.
+/// Cast through the same precision-preserving primitive used by traced code.
+/// In particular, integer data must never take an intermediate f64 path.
+fn native_array_cast(input: PythonTraceInput, dtype: DType) -> PyResult<PythonTraceInput> {
+    if input.aval().dtype == dtype {
+        return Ok(input);
+    }
+    index_primitive(
+        fj_core::Primitive::ConvertElementType,
+        &[input],
+        [("new_dtype".to_owned(), format!("{dtype:?}"))].into(),
+    )
+}
+
+/// Assemble a rectangular sequence without inspecting any traced values.
+/// Concrete subtrees become one constant; traced children need one concatenate
+/// per sequence node, rather than repeatedly copying a growing prefix.
+fn native_array_sequence(
+    children: Vec<PythonTraceInput>,
+    requested: Option<DType>,
+) -> PyResult<PythonTraceInput> {
+    let size = u32::try_from(children.len())
+        .map_err(|_| value_error("array sequence length exceeds the supported dimension range"))?;
+    let child_shape = children
+        .first()
+        .map_or_else(Shape::scalar, |child| child.aval().shape);
+    if children
+        .iter()
+        .any(|child| child.aval().shape != child_shape)
+    {
+        return Err(value_error(
+            "array construction requires a rectangular sequence; all children must have the same shape",
+        ));
+    }
+    let dtype = requested.unwrap_or_else(|| {
+        children
+            .iter()
+            .map(|child| child.aval().dtype)
+            .reduce(fj_lax::promote_dtype_public)
+            .unwrap_or(DType::F64)
+    });
+    let mut dims = vec![size];
+    dims.extend_from_slice(&child_shape.dims);
+    let shape = Shape { dims };
+    let count = shape
+        .element_count()
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| value_error("array shape exceeds the supported storage size"))?;
+    let children = children
+        .into_iter()
+        .map(|child| native_array_cast(child, dtype))
+        .collect::<PyResult<Vec<_>>>()?;
+    if children
+        .iter()
+        .all(|child| matches!(child, PythonTraceInput::Value(_)))
+    {
+        let mut elements = Vec::with_capacity(count);
+        for child in children {
+            match child.into_value()? {
+                Value::Scalar(literal) => elements.push(literal),
+                Value::Tensor(tensor) => elements.extend(tensor.elements.iter().copied()),
+            }
+        }
+        return TensorValue::new(dtype, shape, elements)
+            .map(Value::Tensor)
+            .map(PythonTraceInput::Value)
+            .map_err(value_error);
+    }
+    let mut expanded_shape = vec![1_u32];
+    expanded_shape.extend_from_slice(&child_shape.dims);
+    let expanded = children
+        .into_iter()
+        .map(|child| {
+            index_primitive(
+                fj_core::Primitive::Reshape,
+                &[child],
+                [(
+                    "new_shape".to_owned(),
+                    index_dimensions_param(&expanded_shape),
+                )]
+                .into(),
+            )
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    if let [only] = expanded.as_slice() {
+        return Ok(only.clone());
+    }
+    index_primitive(
+        fj_core::Primitive::Concatenate,
+        &expanded,
+        [("dimension".to_owned(), "0".to_owned())].into(),
+    )
+}
+
+/// Preserve each leaf until the dtype of the complete rectangular tree is
+/// known. Casting intermediate rows can lose precision before a later row
+/// widens the final array (for example, a half-precision row beside an F64 row).
+enum NativeArrayPlan {
+    Leaf(PythonTraceInput),
+    Sequence(Vec<Self>),
+}
+
+impl NativeArrayPlan {
+    fn inferred_dtype(&self) -> Option<DType> {
+        // Promotion is applied in leaf order across the entire tree. Reducing
+        // subtree summaries first can change the result because the current
+        // mixed integer/complex promotion helper is not associative.
+        let mut dtype = None;
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                Self::Leaf(input) => {
+                    let leaf_dtype = input.aval().dtype;
+                    dtype = Some(dtype.map_or(leaf_dtype, |current| {
+                        fj_lax::promote_dtype_public(current, leaf_dtype)
+                    }));
+                }
+                Self::Sequence(children) => pending.extend(children.iter().rev()),
+            }
+        }
+        dtype
+    }
+
+    fn assemble(self, dtype: DType) -> PyResult<PythonTraceInput> {
+        enum Task {
+            Node(NativeArrayPlan),
+            Sequence(usize),
+        }
+        let mut pending = vec![Task::Node(self)];
+        let mut values = Vec::new();
+        while let Some(task) = pending.pop() {
+            match task {
+                Task::Node(Self::Leaf(input)) => values.push(native_array_cast(input, dtype)?),
+                Task::Node(Self::Sequence(children)) => {
+                    pending.push(Task::Sequence(children.len()));
+                    pending.extend(children.into_iter().rev().map(Task::Node));
+                }
+                Task::Sequence(count) => {
+                    let start = values
+                        .len()
+                        .checked_sub(count)
+                        .ok_or_else(|| runtime_error("invalid native array assembly plan"))?;
+                    let children = values.split_off(start);
+                    values.push(native_array_sequence(children, Some(dtype))?);
+                }
+            }
+        }
+        values
+            .pop()
+            .ok_or_else(|| runtime_error("empty native array assembly plan"))
+    }
+}
+
+fn native_array_input(
+    obj: &Bound<'_, PyAny>,
+    requested: Option<DType>,
+) -> PyResult<Option<PythonTraceInput>> {
+    let Some(plan) = parse_native_array(obj, requested)? else {
+        return Ok(None);
+    };
+    let dtype = requested
+        .or_else(|| plan.inferred_dtype())
+        .unwrap_or(DType::F64);
+    plan.assemble(dtype).map(Some)
+}
+
+fn parse_native_array(
+    obj: &Bound<'_, PyAny>,
+    requested: Option<DType>,
+) -> PyResult<Option<NativeArrayPlan>> {
+    enum Task<'py> {
+        Object(Bound<'py, PyAny>),
+        Sequence(Bound<'py, PyAny>, usize),
+    }
+    let mut pending = vec![Task::Object(obj.clone())];
+    let mut path = Vec::new();
+    let mut nodes = Vec::new();
+    while let Some(task) = pending.pop() {
+        match task {
+            Task::Sequence(_owner, count) => {
+                let start = nodes
+                    .len()
+                    .checked_sub(count)
+                    .ok_or_else(|| runtime_error("invalid native array parsing plan"))?;
+                let children = nodes.split_off(start);
+                nodes.push(NativeArrayPlan::Sequence(children));
+                path.pop();
+            }
+            Task::Object(item) => {
+                if let Some(input) = native_array_leaf(&item, requested)? {
+                    nodes.push(NativeArrayPlan::Leaf(input));
+                    continue;
+                }
+                let items = if let Ok(list) = item.downcast::<PyList>() {
+                    Some(list.iter().collect::<Vec<_>>())
+                } else {
+                    item.downcast::<PyTuple>()
+                        .ok()
+                        .map(|tuple| tuple.iter().collect::<Vec<_>>())
+                };
+                if let Some(items) = items {
+                    let identity = item.as_ptr() as usize;
+                    if path.contains(&identity) {
+                        return Err(value_error(
+                            "cyclic sequences cannot be converted to an array",
+                        ));
+                    }
+                    if path.len() >= 256 {
+                        return Err(value_error(
+                            "array sequence nesting exceeds the supported depth",
+                        ));
+                    }
+                    // Keep ancestors until their completion task runs. This
+                    // detects cycles while allowing repeated sibling aliases.
+                    // Parsing uses heap-backed tasks so the guard is reachable
+                    // even on a small native test-thread stack.
+                    path.push(identity);
+                    // Retain the container while its children are processed:
+                    // a foreign array callback may mutate its Python parents.
+                    pending.push(Task::Sequence(item, items.len()));
+                    pending.extend(items.into_iter().rev().map(Task::Object));
+                } else {
+                    if path.is_empty() {
+                        return Ok(None);
+                    }
+                    // Resolve a foreign array once and retain the result in
+                    // the plan; sibling tracers never pass through NumPy.
+                    let dtype = requested.map(|dtype| {
+                        pyo3::types::PyString::new(item.py(), numpy_dtype_name(dtype))
+                            .into_any()
+                            .unbind()
+                    });
+                    let array = py_asarray(item.py(), &item, dtype, None)?;
+                    let input = PythonTraceInput::from_python(array.bind(item.py()))?;
+                    nodes.push(NativeArrayPlan::Leaf(input));
+                }
+            }
+        }
+    }
+    nodes
+        .pop()
+        .map(Some)
+        .ok_or_else(|| runtime_error("empty native array parsing plan"))
+}
+
+fn native_array_leaf(
+    obj: &Bound<'_, PyAny>,
+    requested: Option<DType>,
+) -> PyResult<Option<PythonTraceInput>> {
+    if let Ok(array) = obj.extract::<PyRef<'_, PyValue>>() {
+        array.ensure_not_deleted()?;
+        return Ok(Some(PythonTraceInput::Value(array.inner.clone())));
+    }
+    if let Ok(tracer) = obj.extract::<PyRef<'_, PyTracer>>() {
+        return Ok(Some(PythonTraceInput::Tracer(tracer.inner.clone())));
+    }
+    if obj.is_instance_of::<PyBool>()
+        || obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_instance_of::<PyComplex>()
+    {
+        let value = if requested == Some(DType::Bool) && obj.is_instance_of::<PyInt>() {
+            Value::Scalar(Literal::Bool(obj.is_truthy()?))
+        } else {
+            // Complex Python components are doubles. Preserve them until the
+            // final cast so F16/BF16 conversion cannot round through F32 first.
+            let scalar_dtype = if obj.is_instance_of::<PyComplex>() {
+                None
+            } else {
+                requested
+            };
+            py_constant_value(obj, scalar_dtype)?
+        };
+        let literal = value
+            .as_scalar_literal()
+            .ok_or_else(|| value_error("native scalar construction produced a nonscalar value"))?;
+        let value = TensorValue::new(value.dtype(), Shape::scalar(), vec![literal])
+            .map(Value::Tensor)
+            .map_err(value_error)?;
+        return Ok(Some(PythonTraceInput::Value(value)));
+    }
+    if obj.is_none()
+        || obj.is_instance_of::<PyDict>()
+        || obj.is_instance_of::<PySet>()
+        || obj.is_instance_of::<PyFrozenSet>()
+        || obj.is_instance_of::<pyo3::types::PyString>()
+        || obj.is_instance_of::<PyBytes>()
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "array values must be numerical scalars or rectangular sequences of arrays and scalars",
+        ));
+    }
+    Ok(None)
+}
+
+/// Convert native Python data, traced sequences, or NumPy arrays into arrays.
+/// NumPy is needed only for foreign array protocols and dtype objects.
 #[pyfunction(name = "asarray", signature = (obj, dtype=None, *, copy=None))]
 fn py_asarray(
     py: Python<'_>,
@@ -5263,7 +5619,7 @@ fn py_asarray(
             return Err(value_error("asarray dtype conversion requires a copy"));
         }
         let value = if dtype != array.inner.dtype() {
-            cast_value_to_dtype(&array.inner, dtype)?
+            native_array_cast(PythonTraceInput::Value(array.inner.clone()), dtype)?.into_value()?
         } else {
             match &array.inner {
                 Value::Scalar(literal) => Value::Scalar(*literal),
@@ -5295,6 +5651,16 @@ fn py_asarray(
         return Err(value_error(
             "importing external data into a FrankenJAX Array requires a copy; copy=False cannot be honored",
         ));
+    }
+    if let Some(input) = native_array_input(obj, requested)? {
+        return match input {
+            PythonTraceInput::Value(value) => {
+                Py::new(py, PyValue::from_value(value)).map(Py::into_any)
+            }
+            PythonTraceInput::Tracer(tracer) => {
+                Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any)
+            }
+        };
     }
     let numpy = py.import("numpy")?;
     let kwargs = PyDict::new(py);
@@ -14645,6 +15011,323 @@ else:
         });
     }
 
+    #[test]
+    fn python_native_array_preserves_builtin_dtypes_shapes_and_precision() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+import struct
+
+# These constructors must work when NumPy is absent; no NumPy import or
+# process-global import interception is needed by this regression.
+for source, dtype, expected_dtype, expected in (
+    (True, None, 'Bool', True),
+    (7, None, 'I64', 7),
+    (1.25, None, 'F64', 1.25),
+    (2.0 - 3.0j, None, 'Complex128', 2.0 - 3.0j),
+    (7, int, 'I64', 7),
+    (7, float, 'F64', 7.0),
+    (0, bool, 'Bool', False),
+    (7, complex, 'Complex128', 7.0 + 0.0j),
+):
+    array = fj.asarray(source, dtype=dtype)
+    assert array.shape == () and array.dtype == expected_dtype
+    assert array.item() == expected and array.tolist() == expected
+
+for source, dtype, expected in (
+    ([True, False], 'Bool', [True, False]),
+    ([True, 2], 'I64', [1, 2]),
+    ((True, 2, 3.5), 'F64', [1.0, 2.0, 3.5]),
+    ([1, 2.0 + 3.0j], 'Complex128', [1.0 + 0.0j, 2.0 + 3.0j]),
+):
+    array = fj.asarray(source)
+    assert array.shape == (len(source),) and array.dtype == dtype
+    assert array.tolist() == expected
+
+matrix = fj.asarray(((1, 2), (3, 4)), dtype=int)
+assert matrix.shape == (2, 2) and matrix.dtype == 'I64'
+assert matrix.tolist() == [[1, 2], [3, 4]]
+wide = [(1 << 53) + 1, -((1 << 53) + 1), (1 << 63) - 1, -(1 << 63)]
+assert fj.asarray(wide).tolist() == wide
+assert fj.asarray(wide).tobytes() == struct.pack('=qqqq', *wide)
+unsigned = [(1 << 53) + 1, (1 << 63) + 1, (1 << 64) - 1]
+u64 = fj.asarray(unsigned, dtype='uint64')
+assert u64.dtype == 'U64' and u64.tolist() == unsigned
+assert u64.tobytes() == struct.pack('=QQQ', *unsigned)
+assert fj.asarray((1 << 64) - 1, dtype='uint64').item() == (1 << 64) - 1
+signed32 = fj.asarray([-(1 << 31), (1 << 31) - 1], dtype='int32')
+assert signed32.dtype == 'I32'
+assert signed32.tobytes() == struct.pack('=ii', -(1 << 31), (1 << 31) - 1)
+
+# A conversion through f32 would round each of these values to an exact
+# midpoint and then incorrectly round the half-precision result down to 1.
+f16 = fj.asarray([1.0 + 2.0**-11 + 2.0**-25], dtype='float16')
+bf16 = fj.asarray([1.0 + 2.0**-8 + 2.0**-25], dtype='bfloat16')
+assert f16.dtype == 'F16' and f16.tobytes() == struct.pack('=H', 0x3c01)
+assert bf16.dtype == 'BF16' and bf16.tobytes() == struct.pack('=H', 0x3f81)
+assert fj.asarray([complex(1.0 + 2.0**-11 + 2.0**-25, 0.0)], dtype='float16').tobytes() == struct.pack('=H', 0x3c01)
+assert fj.asarray([complex(1.0 + 2.0**-8 + 2.0**-25, 0.0)], dtype='bfloat16').tobytes() == struct.pack('=H', 0x3f81)
+
+# Infer the dtype of the whole tree before converting a narrower row. The
+# integer 2051 is not exactly representable in F16, but the final array is F64.
+half = fj.asarray(1.0, dtype='float16')
+wide = fj.asarray(1.0, dtype='float64')
+nested = fj.asarray([[half, 2051], [wide, 0]])
+assert nested.dtype == 'F64' and nested.tolist() == [[1.0, 2051.0], [1.0, 0.0]]
+assemble = fj.jit(lambda x: fj.asarray([[half, 2051], [x, 0]]))
+assert assemble(fj.asarray(2.0)).tolist() == [[1.0, 2051.0], [2.0, 0.0]]
+assert fj.jit(fj.grad(lambda x: assemble(x).square().sum()))(fj.asarray(2.0)).item() == 4.0
+
+# Resolve promotion in the same leaf order regardless of sequence grouping.
+# C64/F32/I64 promotion is not associative in the shared dtype helper.
+c = fj.asarray(1+0j, dtype='complex64')
+f = fj.asarray(1.0, dtype='float32')
+n = (1 << 40) + 1
+nested = fj.asarray([[c, True], [f, n]])
+flat = fj.asarray([c, True, f, n]).reshape(2, 2)
+expected = [[1+0j, 1+0j], [1+0j, complex(n)]]
+assert nested.dtype == flat.dtype == 'Complex128'
+assert nested.tolist() == flat.tolist() == expected
+traced = fj.jit(lambda value: fj.asarray([[c, True], [value, n]]))
+assert traced(f).dtype == 'Complex128' and traced(f).tolist() == expected
+assert traced(fj.asarray(2.0, dtype='float32')).tolist() == [[1+0j, 1+0j], [2+0j, complex(n)]]
+negative_zero = fj.asarray([-0.0], dtype=float)
+assert math.copysign(1.0, negative_zero.item()) == -1.0
+assert negative_zero.tobytes() == struct.pack('=d', -0.0)
+
+for source, shape in (([], (0,)), ([[], []], (2, 0)),
+                      ([[[], []], [[], []]], (2, 2, 0))):
+    for dtype, expected_dtype in ((None, 'F64'), ('int32', 'I32'), ('bfloat16', 'BF16')):
+        array = fj.asarray(source, dtype=dtype)
+        assert array.shape == shape and array.dtype == expected_dtype
+        assert array.size == 0 and array.tobytes() == b'' and array.tolist() == source
+empty = fj.Array.vector_f64([]).astype('float32').reshape(0, 3)
+stacked = fj.asarray([empty, empty])
+assert stacked.shape == (2, 0, 3) and stacked.dtype == 'F32'
+assert stacked.tolist() == [[], []] and stacked.tobytes() == b''
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("native Array dtype/shape/precision construction failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_native_array_validates_sequences_copy_and_lifetimes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def rejects(function, exception, detail=None):
+    try:
+        function()
+    except exception as error:
+        if detail is not None:
+            assert detail in str(error), str(error)
+    else:
+        raise AssertionError('invalid native array construction was accepted')
+
+for ragged in ([[1, 2], [3]], [[], [1]], [fj.Array.vector_f64([1.0, 2.0]), 3.0]):
+    rejects(lambda: fj.asarray(ragged), ValueError)
+for unsupported in (None, {'x': 1}, [None], [{'x': 1}]):
+    rejects(lambda: fj.asarray(unsupported), TypeError)
+cycle = []
+cycle.append(cycle)
+rejects(lambda: fj.asarray(cycle), ValueError, 'cyclic')
+boundary = 1
+for _ in range(256):
+    boundary = [boundary]
+deep_array = fj.asarray(boundary)
+assert deep_array.shape == (1,)*256 and deep_array.item() == 1
+rejects(lambda: fj.asarray([boundary]), ValueError, 'depth')
+deep = boundary
+for _ in range(44):
+    deep = [deep]
+rejects(lambda: fj.asarray(deep), ValueError, 'depth')
+
+# An alias repeated in siblings is valid; only ancestor cycles are invalid.
+row = [1, 2]
+owned = fj.asarray([row, row])
+row[0] = 99
+assert owned.tolist() == [[1, 2], [1, 2]]
+for source in (1, 1.0, [], [1, 2], [[1, 2], [3, 4]]):
+    rejects(lambda: fj.asarray(source, copy=False), ValueError, 'copy')
+value = fj.Array.vector_f64([1.0, 2.0]).astype('float32')
+assert fj.asarray(value) is value
+assert fj.asarray(value, dtype='float32', copy=False) is value
+copied = fj.asarray(value, copy=True)
+assert copied is not value and copied.tobytes() == value.tobytes()
+copied.delete()
+assert not value.is_deleted() and value.tolist() == [1.0, 2.0]
+rejects(lambda: fj.asarray(value, dtype='float64', copy=False), ValueError, 'copy')
+rejects(lambda: fj.asarray(copied), RuntimeError, 'deleted')
+rejects(lambda: fj.asarray([copied]), RuntimeError, 'deleted')
+
+for source, dtype in ((1 << 31, 'int32'), (-(1 << 31) - 1, 'int32'),
+                      (1 << 32, 'uint32'), (-1, 'uint32'),
+                      (1 << 64, 'uint64'), (-1, 'uint64')):
+    rejects(lambda: fj.asarray(source, dtype=dtype), OverflowError)
+    rejects(lambda: fj.asarray([source], dtype=dtype), OverflowError)
+rejects(lambda: fj.asarray(1 << 80), OverflowError)
+# Failed construction must not poison later conversions or tracing.
+assert fj.asarray([[1, 2], [3, 4]]).tolist() == [[1, 2], [3, 4]]
+assert fj.jit(lambda x: fj.asarray([x, x + 1.0]))(2.0).tolist() == [2.0, 3.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("native Array sequence/copy/lifetime contracts failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_native_array_traced_sequences_compose_with_transforms() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+traces = []
+def assemble(x):
+    return fj.asarray([[x*x, x], [3.0, 4.0]])
+@fj.jit
+def compiled(x):
+    traces.append(1)
+    return assemble(x)
+for x in (2.0, -1.5, 5.0):
+    actual = compiled(x)
+    assert actual.shape == (2, 2) and actual.dtype == 'F64'
+    assert actual.tolist() == [[x*x, x], [3.0, 4.0]]
+assert traces == [1], 'constructor scalar leaves must stay dynamic in cached IR'
+
+loss = lambda x: assemble(x).sum()
+for derivative in (fj.grad(loss), fj.jit(fj.grad(loss))):
+    for x in (-1.5, 2.0, 5.0):
+        assert derivative(x).item() == 2.0*x + 1.0
+for second in (fj.hessian(loss), fj.jit(fj.hessian(loss))):
+    assert second(2.0).shape == () and second(2.0).item() == 2.0
+for push in (lambda x, v: fj.jvp(assemble, (x,), (v,)),
+             fj.jit(lambda x, v: fj.jvp(assemble, (x,), (v,)))):
+    primal, tangent = push(2.0, 0.5)
+    assert primal.tolist() == [[4.0, 2.0], [3.0, 4.0]]
+    assert tangent.tolist() == [[2.0, 0.5], [0.0, 0.0]]
+
+batch = fj.Array.vector_f64([-1.0, 0.0, 2.0])
+expected = [[[1.0, -1.0], [3.0, 4.0]],
+            [[0.0, 0.0], [3.0, 4.0]],
+            [[4.0, 2.0], [3.0, 4.0]]]
+for mapped in (fj.vmap(assemble), fj.jit(fj.vmap(assemble))):
+    result = mapped(batch)
+    assert result.shape == (3, 2, 2) and result.tolist() == expected
+    empty = mapped(fj.Array.vector_f64([]))
+    assert empty.shape == (0, 2, 2) and empty.dtype == 'F64'
+assert fj.jit(fj.vmap(fj.grad(loss)))(batch).tolist() == [-1.0, 1.0, 5.0]
+assert fj.jit(fj.grad(lambda xs: fj.vmap(loss)(xs).sum()))(batch).tolist() == [-1.0, 1.0, 5.0]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("native Array traced sequence composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_native_array_preserves_f32_and_captured_array_derivatives() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+captured = fj.Array.vector_f64([3.0, 4.0]).astype('float32')
+def stack_with_capture(x):
+    assert fj.asarray(x, dtype='float32', copy=False) is x
+    copied = fj.asarray(x, copy=True)
+    assert copied is not x
+    return fj.asarray((copied, captured), dtype='float32')
+compiled = fj.jit(stack_with_capture)
+for values in ([1.0, 2.0], [5.0, 6.0]):
+    x = fj.Array.vector_f64(values).astype('float32')
+    result = compiled(x)
+    assert result.shape == (2, 2) and result.dtype == 'F32'
+    assert result.tolist() == [values, [3.0, 4.0]]
+
+x = fj.Array.vector_f64([1.0, 2.0]).astype('float32')
+direction = fj.Array.vector_f64([0.5, -1.0]).astype('float32')
+loss = lambda x: stack_with_capture(x).square().sum()
+gradient = fj.jit(fj.grad(loss))(x)
+assert gradient.dtype == 'F32' and gradient.tolist() == [2.0, 4.0]
+hessian = fj.jit(fj.hessian(loss))(x)
+assert hessian.dtype == 'F32' and hessian.shape == (2, 2)
+assert hessian.tolist() == [[2.0, 0.0], [0.0, 2.0]]
+primal, tangent = fj.jit(lambda x, v: fj.jvp(stack_with_capture, (x,), (v,)))(x, direction)
+assert primal.dtype == tangent.dtype == 'F32'
+assert tangent.tolist() == [[0.5, -1.0], [0.0, 0.0]]
+
+def scalar_matrix(x):
+    return fj.asarray([[x*x, x], [3.0, 4.0]], dtype='float32')
+scalar = fj.Array.scalar_f64(2.0).astype('float32')
+matrix = fj.jit(scalar_matrix)(scalar)
+assert matrix.dtype == 'F32' and matrix.tolist() == [[4.0, 2.0], [3.0, 4.0]]
+derivative = fj.jit(fj.grad(lambda x: scalar_matrix(x).sum()))(scalar)
+assert derivative.dtype == 'F32' and derivative.item() == 5.0
+
+# The constructor must retain captures from an enclosing trace as operands,
+# including differentiation through a nested derivative call.
+def captured_gradient(scale):
+    def objective(value):
+        return fj.asarray([scale*value, value], dtype='float32').square().sum()
+    return fj.grad(objective)(scalar)
+scale = fj.Array.scalar_f64(3.0).astype('float32')
+result = fj.jit(captured_gradient)(scale)
+assert result.dtype == 'F32' and result.item() == 40.0
+outer_gradient = fj.jit(fj.grad(captured_gradient))(scale)
+assert outer_gradient.dtype == 'F32' and outer_gradient.item() == 24.0
+assert captured.tolist() == [3.0, 4.0] and not captured.is_deleted()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("native Array F32/captured derivative composition failed: {error}");
+            });
+        });
+    }
+
     fn numpy_test_globals(py: Python<'_>) -> Option<Bound<'_, PyDict>> {
         let numpy = match py.import("numpy") {
             Ok(numpy) => numpy,
@@ -14706,6 +15389,9 @@ for source in cases:
         assert exported.tobytes(order='C') == expected.tobytes(order='C'), source.dtype
 
 # The I32 backing representation is I64, but every serialized element is four bytes.
+for descriptor, dtype in [('f4', 'F32'), ('<f4', 'F32'), ('>i8', 'I64')]:
+    converted = fj.asarray([1, 2], dtype=descriptor)
+    assert converted.dtype == dtype and converted.tolist() == [1, 2]
 ints = fj.asarray(np.array([[-7, 0], [(1 << 31)-1, -(1 << 31)]], dtype=np.int32))
 assert len(ints.tobytes()) == ints.nbytes == 16
 assert ints.tobytes(order='F') == np.asarray(ints).tobytes(order='F')
@@ -14716,14 +15402,14 @@ except TypeError:
     value = fj.Array.scalar_f64(1.0).astype('bfloat16')
     converted = np.asarray(value, dtype=np.float32)
     assert converted.dtype == np.float32 and converted.shape == () and converted.item() == 1.0
-    for convert in (lambda: np.asarray(value),
-                    lambda: fj.asarray([1.0], dtype='bfloat16')):
-        try:
-            convert()
-        except TypeError as error:
-            assert 'bfloat16' in str(error) and 'registered' in str(error)
-        else:
-            raise AssertionError('unregistered bfloat16 must not silently widen')
+    native = fj.asarray([1.0], dtype='bfloat16')
+    assert native.dtype == 'BF16' and native.shape == (1,) and native.tolist() == [1.0]
+    try:
+        np.asarray(value)
+    except TypeError as error:
+        assert 'bfloat16' in str(error) and 'registered' in str(error)
+    else:
+        raise AssertionError('unregistered bfloat16 export must not silently widen')
 else:
     source = np.array([0x8000, 0x0001, 0x7f80, 0x7fc1], dtype=np.uint16).view(bfloat16)
     imported = fj.asarray(source)
@@ -18952,14 +19638,37 @@ thread.join()
 assert results == [[1, 7, 3]]
 
 escaped = []
+escaped_values = []
 def capture(x):
     escaped.append(x.at[0])
+    escaped.append(x.at[:0])
+    escaped_values.append(x)
     return x
 try:
     fj.jit(capture)(a)
     rejects(RuntimeError, 'unbound', lambda: escaped[0].set(4.0))
+    rejects(RuntimeError, 'unbound', lambda: escaped[1].add(4.0))
+    rejects(RuntimeError, 'unbound', lambda: a.at[:].set(escaped_values[0]))
+    rejects(RuntimeError, 'escaped', lambda: fj.jit(lambda x: escaped[0].add(x.sum()))(a))
 finally:
     escaped.clear()
+    escaped_values.clear()
+
+escaped_indices = []
+def capture_indices(indices):
+    escaped_indices.append(indices)
+    return indices
+try:
+    fj.jit(capture_indices)(fj.Array.vector_i64([0]))
+    rejects(RuntimeError, 'unbound', lambda: a.at[escaped_indices[0]].set(4.0))
+finally:
+    escaped_indices.clear()
+
+# A still-active ancestor trace remains valid while a nested transform runs.
+def nested_update(x):
+    reference = x.at[1]
+    return fj.grad(lambda value: reference.add(value).sum())(2.0)
+assert fj.jit(nested_update)(a).item() == 1.0
 assert fj.jit(lambda x: x.at[1].add(3.0))(a).tolist() == [1, 5, 3]
 "#
                 ),
@@ -18970,6 +19679,289 @@ assert fj.jit(lambda x: x.at[1].add(3.0))(a).tolist() == [1, 5, 3]
                 error.print(py);
                 panic!("functional indexed update validation/lifetime failed: {error}");
             });
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_basic_advanced_broadcast_and_dtype() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+i = fj.Array.vector_i64([2, 0]).reshape(2, 1)
+j = fj.Array.vector_i64([3, 1, 1]).reshape(1, 3)
+# Enumerate source coordinates independently of the indexing implementation.
+cases = [
+    (lambda a, i, j, u: a.at[::-1, 1::2, ::-2].set(u), 'set', (3, 2, 3),
+     [20*r+5*c+k for r in [2, 1, 0] for c in [1, 3] for k in [4, 2, 0]]),
+    (lambda a, i, j, u: a.at[:, i, j].set(u), 'set', (3, 2, 3),
+     [20*r+5*c+k for r in range(3) for c in [2, 0] for k in [3, 1, 1]]),
+    (lambda a, i, j, u: a.at[i, :, j].add(u), 'add', (2, 3, 4),
+     [20*r+5*c+k for r in [2, 0] for k in [3, 1, 1] for c in range(4)]),
+    (lambda a, i, j, u: a.at[:, i, ..., j].multiply(u), 'multiply', (2, 3, 3),
+     [20*r+5*c+k for c in [2, 0] for k in [3, 1, 1] for r in range(3)]),
+    (lambda a, i, j, u: a.at[1, :, j].min(u), 'min', (1, 3, 4),
+     [20+5*c+k for k in [3, 1, 1] for c in range(4)]),
+    (lambda a, i, j, u: a.at[:, i, 1].max(u), 'max', (3, 2, 1),
+     [20*r+5*c+1 for r in range(3) for c in [2, 0]]),
+    (lambda a, i, j, u: a.at[None, i, :, j, None].subtract(u), 'subtract', (2, 3, 1, 4, 1),
+     [20*r+5*c+k for r in [2, 0] for k in [3, 1, 1] for c in range(4)]),
+]
+for dtype in ['float32', 'float64', 'int64']:
+    original = fj.Array.vector_f64(list(range(60))).reshape(3, 4, 5).astype(dtype)
+    for function, operation, shape, positions in cases:
+        values = [number + 1 for number in range(len(positions))]
+        if operation in ['set', 'max']:
+            values = [value + 100 for value in values]
+        elif operation == 'min':
+            values = [-value for value in values]
+        updates = fj.Array.vector_f64(values).reshape(shape)
+        expected = list(range(60))
+        for position, value in zip(positions, values):
+            if operation == 'set': expected[position] = value
+            elif operation == 'add': expected[position] += value
+            elif operation == 'subtract': expected[position] -= value
+            elif operation == 'multiply': expected[position] *= value
+            elif operation == 'min': expected[position] = min(expected[position], value)
+            elif operation == 'max': expected[position] = max(expected[position], value)
+        for actual in [function(original, i, j, updates), fj.jit(function)(original, i, j, updates)]:
+            assert actual.shape == original.shape and actual.dtype == original.dtype
+            assert actual.ravel().tolist() == expected, (operation, dtype, actual.tolist(), expected)
+        assert original.ravel().tolist() == list(range(60)), 'indexed updates must preserve the source'
+
+x = fj.Array.vector_f64([0, 1, 2, 3, 4, 5]).reshape(3, 2)
+for apply in [lambda a: a.at[::2].set([100, 200]), fj.jit(lambda a: a.at[::2].set([100, 200]))]:
+    assert apply(x).tolist() == [[100, 200], [2, 3], [100, 200]]
+assert x.at[None, ..., 1].add(10).tolist() == [[0, 11], [2, 13], [4, 15]]
+assert fj.jit(lambda a: a.at[None, ..., 1].add(10))(x).tolist() == [[0, 11], [2, 13], [4, 15]]
+scalar = fj.Array.scalar_f64(3.)
+assert scalar.at[()].set(7).shape == () and scalar.at[()].set(7).item() == 7
+assert fj.jit(lambda a: a.at[None, ...].add([2]))(scalar).item() == 5
+complex_array = fj.asarray([1+2j, 3+4j])
+assert complex_array.at[0].multiply(2j).tolist() == [-4+2j, 3+4j]
+assert fj.jit(lambda a: a.at[0].multiply(2j))(complex_array).tolist() == [-4+2j, 3+4j]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_runtime_indices_bounds_and_duplicate_writes() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            globals
+                .set_item(
+                    "wide",
+                    PyValue::from_value(Value::Tensor(
+                        TensorValue::new(
+                            DType::U64,
+                            Shape { dims: vec![3] },
+                            vec![Literal::U64(0), Literal::U64(u64::MAX), Literal::U64(1)],
+                        )
+                        .unwrap(),
+                    )),
+                )
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.Array.vector_f64([1, 2, 3])
+ids = fj.Array.vector_i64([-4, -3, -1, 3, 100])
+values = fj.Array.vector_f64([10, 20, 30, 40, 50])
+for mode, wrap, expected in [
+    (None, True, [21, 2, 33]), ('drop', True, [21, 2, 33]),
+    ('fill', True, [21, 2, 33]), ('promise_in_bounds', True, [21, 2, 33]),
+    ('clip', True, [31, 2, 123]), ('drop', False, [1, 2, 3]),
+    ('clip', False, [61, 2, 93]),
+]:
+    def update(a, indices, updates):
+        return a.at[indices].add(updates, mode=mode, wrap_negative_indices=wrap)
+    assert update(x, ids, values).tolist() == expected
+    assert fj.jit(update)(x, ids, values).tolist() == expected
+assert x.at[99].set(100).tolist() == [1, 2, 3]
+assert x.at[-99].set(100, mode='clip').tolist() == [100, 2, 3]
+assert x.at[-1].set(100, wrap_negative_indices=False).tolist() == [1, 2, 3]
+updates = fj.Array.vector_f64([10, 20, 30])
+for mode, expected in [('drop', [11, 32, 3]), ('clip', [11, 32, 23])]:
+    assert x.at[wide].add(updates, mode=mode).tolist() == expected
+    assert fj.jit(lambda a, q, u: a.at[q].add(u, mode=mode))(x, wide, updates).tolist() == expected
+extreme = fj.Array.vector_i64([-(1 << 63), (1 << 63)-1, -1])
+assert fj.jit(lambda a, q: a.at[q].add(updates))(x, extreme).tolist() == [1, 2, 33]
+assert fj.jit(lambda a, q: a.at[q].add(updates, mode='clip'))(x, extreme).tolist() == [11, 2, 53]
+
+seen = []
+def replace(a, indices, values):
+    seen.append(True)
+    return a.at[indices].set(values)
+compiled = fj.jit(replace)
+for indices, expected in [([2, 0, 2], [20, 2, 30]), ([1, 1, 0], [30, 20, 3]),
+                          ([-1, 99, 0], [30, 2, 10])]:
+    assert compiled(x, fj.Array.vector_i64(indices), updates).tolist() == expected
+assert len(seen) == 1, 'index values must remain dynamic inside one JIT specialization'
+small = fj.make_jaxpr(lambda a, q, u: a.at[q].add(u), [x, fj.Array.vector_i64([0]), fj.Array.scalar_f64(1)])
+large = fj.make_jaxpr(lambda a, q, u: a.at[q].add(u), [x, fj.Array.vector_i64([0]*1024), fj.Array.scalar_f64(1)])
+assert small.num_equations == large.num_equations, 'index arrays must not be unrolled into the graph'
+assert small.primitives.count('scatter') == 1 and large.primitives.count('scatter') == 1
+assert x.at[fj.Array.vector_i64([0, 2])].add([4, 5], indices_are_sorted=True, unique_indices=True).tolist() == [5, 2, 8]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_exact_gradients_jvp_and_higher_derivatives() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+indices = fj.Array.vector_i64([0, 2, 0])
+expected = {
+    'add': ([11, 2, 8], [22, 4, 16], [22, 16, 22]),
+    'set': ([6, 2, 5], [0, 4, 0], [0, 10, 12]),
+    'multiply': ([24, 2, 15], [1152, 4, 150], [288, 90, 192]),
+    'min': ([1, 2, 3], [2, 4, 6], [0, 0, 0]),
+    'max': ([6, 2, 5], [0, 4, 0], [0, 10, 12]),
+}
+for dtype in ['float32', 'float64']:
+    x = fj.Array.vector_f64([1, 2, 3]).astype(dtype)
+    u = fj.Array.vector_f64([4, 5, 6]).astype(dtype)
+    for operation, (result, dx, du) in expected.items():
+        def loss(a, updates):
+            return getattr(a.at[indices], operation)(updates).square().sum()
+        assert getattr(x.at[indices], operation)(u).tolist() == result
+        for differentiate in [fj.grad(loss, argnums=(0, 1)), fj.jit(fj.grad(loss, argnums=(0, 1)))]:
+            gx, gu = differentiate(x, u)
+            assert gx.dtype == x.dtype and gu.dtype == u.dtype
+            assert gx.tolist() == dx, (operation, gx.tolist(), dx)
+            assert gu.tolist() == du, (operation, gu.tolist(), du)
+    ones = fj.Array.vector_f64([1, 1, 1]).astype(dtype)
+    primal, tangent = fj.jit(lambda a, b, da, db: fj.jvp(
+        lambda p, q: p.at[indices].add(q), (a, b), (da, db)
+    ))(x, u, ones, ones)
+    assert primal.tolist() == [11, 2, 8] and tangent.tolist() == [3, 1, 2]
+    hessian = fj.jit(fj.hessian(lambda updates: x.at[indices].add(updates).square().sum()))(u)
+    assert hessian.tolist() == [[2, 0, 2], [0, 2, 0], [2, 0, 2]]
+
+pair = fj.Array.vector_i64([0, 0])
+base = fj.Array.vector_f64([3])
+factors = fj.Array.vector_f64([0, 2])
+product = lambda updates: base.at[pair].multiply(updates).sum()
+assert fj.jit(fj.grad(product))(factors).tolist() == [6, 0]
+assert fj.jit(fj.hessian(product))(factors).tolist() == [[0, 3], [3, 0]]
+for operation in ['min', 'max']:
+    objective = lambda a, u: getattr(a.at[pair], operation)(u).sum()
+    gx, gu = fj.jit(fj.grad(objective, argnums=(0, 1)))(fj.Array.vector_f64([2]), fj.Array.vector_f64([2, 2]))
+    assert abs(gx.item() - 1/3) < 1e-12 and all(abs(value - 1/3) < 1e-12 for value in gu.tolist())
+
+# Out-of-bounds updates must have zero cotangents even if their values are NaN.
+bad = fj.Array.vector_i64([99, 0])
+u = fj.Array.vector_f64([float('nan'), 2])
+assert fj.jit(fj.grad(lambda updates: base.at[bad].add(updates).sum()))(u).tolist() == [0, 1]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_vectorize_scan_and_validate_empty_selections() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.Array.vector_f64([1, 2, 3])
+indices = fj.Array.vector_i64([0, 2, 1, 1]).reshape(2, 2)
+updates = fj.Array.vector_f64([4, 5, 6, 7]).reshape(2, 2)
+def update(a, ids, values):
+    return a.at[ids].add(values)
+mapped = fj.jit(fj.vmap(update, in_axes=(None, 0, 0)))
+assert mapped(x, indices, updates).tolist() == [[5, 2, 8], [1, 15, 3]]
+loss = lambda a, ids, u: update(a, ids, u).square().sum()
+per_update_grad = fj.jit(fj.vmap(fj.grad(loss, argnums=2), in_axes=(None, 0, 0)))
+assert per_update_grad(x, indices, updates).tolist() == [[10, 16], [30, 30]]
+total_grad = fj.jit(fj.grad(lambda a: mapped(a, indices, updates).square().sum()))
+assert total_grad(x).tolist() == [12, 34, 22]
+transposed = fj.jit(fj.vmap(update, in_axes=(None, 1, 1), out_axes=1))(x, indices.T, updates.T)
+assert transposed.tolist() == [[5, 1], [2, 15], [8, 3]]
+
+scan_indices = fj.Array.vector_i64([0, 2, 0])
+scan_values = fj.Array.vector_f64([4, 5, 6])
+def step(state, data):
+    result = state.at[data[0]].add(data[1])
+    return result, result.sum()
+scan = fj.jit(lambda a: fj.lax.scan(step, a, (scan_indices, scan_values)))
+final, history = scan(x)
+assert final.tolist() == [11, 2, 8] and history.tolist() == [10, 15, 21]
+assert fj.jit(fj.grad(lambda a: scan(a)[0].square().sum()))(x).tolist() == [22, 4, 16]
+
+empty = fj.Array.vector_i64([])
+for apply in [lambda a, q: a.at[q].add(2), fj.jit(lambda a, q: a.at[q].add(2))]:
+    assert apply(x, empty).tolist() == [1, 2, 3]
+    assert apply(fj.Array.vector_f64([]), fj.Array.vector_i64([0, -1])).tolist() == []
+assert fj.jit(lambda a: a.at[1:1].set(9))(x).tolist() == [1, 2, 3]
+assert fj.jit(fj.grad(lambda a: a.at[empty].add(7).sum()))(x).tolist() == [1, 1, 1]
+assert fj.jit(fj.grad(lambda v: x.at[empty].add(v).sum()))(fj.Array.scalar_f64(2)).item() == 0
+empty_batch = fj.Array.vector_i64([]).reshape(0, 2)
+assert fj.jit(fj.vmap(lambda q: x.at[q].add(1)))(empty_batch).shape == (0, 3)
+
+invalid = [
+    lambda a: a.at[0, 1].set(2),
+    lambda a: a.at[..., ...].add(2),
+    lambda a: a.at[True].set(2),
+    lambda a: a.at[fj.Array.vector_f64([0])].set(2),
+    lambda a: a.at[:].set(fj.Array.vector_f64([1, 2])),
+    lambda a: a.at[empty].set(fj.Array.vector_f64([1, 2])),
+    lambda a: a.at[0].add(2, mode='unknown'),
+    lambda a: a.at[::0].set(2),
+]
+for function in invalid:
+    for evaluate in [lambda: function(x), lambda: fj.jit(function)(x)]:
+        try: evaluate()
+        except (TypeError, ValueError, IndexError): pass
+        else: raise AssertionError('invalid indexed update was accepted')
+assert fj.jit(lambda a: a.at[1].add(2))(x).tolist() == [1, 4, 3]
+deleted = fj.Array.vector_f64([1, 2])
+reference = deleted.at[0]
+deleted.delete()
+try: reference.set(3)
+except RuntimeError as error: assert 'deleted' in str(error)
+else: raise AssertionError('a saved update reference bypassed array deletion')
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 
