@@ -17,6 +17,7 @@ _jacfwd_immediate = jacfwd
 _jacrev_immediate = jacrev
 _jacobian_immediate = jacobian
 _hessian_immediate = hessian
+_checkpoint_jaxpr = checkpoint
 
 
 def _jit_static_parameters(target, argnums, argnames):
@@ -169,6 +170,68 @@ def jit(target=_jit_missing, args=_jit_missing, *, static_argnums=None, static_a
     compiled.clear_cache = clear_cache
     _jit_cache_clearers.add(clear_cache)
     return compiled
+
+
+def checkpoint(target=_jit_missing, *, static_argnums=()):
+    """Recompute a callable's intermediates during its reverse-mode pullback.
+
+    Arguments and results may be nested trees. Keyword arguments and captured
+    arrays participate in tracing, including captures from an enclosing
+    transform. The region stays explicit under jit, grad, vmap, and scan.
+    static_argnums keeps selected arguments as concrete Python values for
+    shape-dependent branches or loops. Passing a Jaxpr retains the explicit
+    call/grad/value_and_grad wrapper API.
+    """
+    if target is _jit_missing:
+        return lambda function: checkpoint(function, static_argnums=static_argnums)
+    if isinstance(target, PyJaxpr):
+        if static_argnums != ():
+            raise TypeError("static_argnums requires a checkpoint callable")
+        return _checkpoint_jaxpr(target)
+    if not callable(target):
+        raise TypeError("checkpoint requires a callable or a PyJaxpr")
+
+    numbers, names, required_positions = _jit_static_parameters(target, static_argnums, None)
+
+    def trace(positional, keywords):
+        return target(*positional, **keywords)
+
+    @_wraps(target)
+    def rematerialized(*positional, **keywords):
+        if not numbers and not names:
+            return _checkpoint_callable(trace, (positional, keywords))
+        if any(number < -len(positional) or number >= len(positional) for number in required_positions):
+            raise ValueError("static_argnums refers to a missing positional argument")
+        static_positions = {
+            number % len(positional) for number in numbers
+            if -len(positional) <= number < len(positional)
+        }
+        fixed_positions = {index: positional[index] for index in sorted(static_positions)}
+        fixed_keywords = {name: keywords[name] for name in sorted(names & keywords.keys())}
+        for index, value in fixed_positions.items():
+            _jit_static_value(value, index)
+        for name, value in fixed_keywords.items():
+            _jit_static_value(value, name)
+        dynamic_positions = tuple(
+            value for index, value in enumerate(positional) if index not in static_positions
+        )
+        dynamic_keywords = {name: value for name, value in keywords.items() if name not in names}
+        positional_count = len(positional)
+
+        def specialized(dynamic_args, dynamic_kwargs):
+            leaves = iter(dynamic_args)
+            full_args = tuple(
+                fixed_positions[index] if index in fixed_positions else next(leaves)
+                for index in range(positional_count)
+            )
+            return target(*full_args, **dynamic_kwargs, **fixed_keywords)
+
+        return _checkpoint_callable(specialized, (dynamic_positions, dynamic_keywords))
+
+    return rematerialized
+
+
+remat = checkpoint
 
 
 def _gradient_transform(target, argnums, has_aux, include_value):

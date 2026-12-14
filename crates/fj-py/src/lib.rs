@@ -9613,6 +9613,61 @@ fn remat(jaxpr: &PyJaxpr) -> PyCheckpoint {
     checkpoint(jaxpr)
 }
 
+/// Retain a callable's intermediates inside a rematerialized sub-Jaxpr while
+/// preserving Python argument/result trees and lexical tracer captures.
+#[pyfunction(signature = (target, packed))]
+fn _checkpoint_callable(
+    py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    packed: &Bound<'_, PyTuple>,
+) -> PyResult<Py<PyAny>> {
+    let mut inputs = Vec::new();
+    let input_trees = packed
+        .iter()
+        .map(|argument| {
+            flatten_python_tree(&argument, &mut Vec::new(), &mut |leaf| {
+                inputs.push(PythonTraceInput::from_python(leaf)?);
+                Ok(())
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let output_tree = std::cell::RefCell::new(None);
+    let captured_py_err = std::cell::RefCell::new(None);
+    let outputs = execute_python_trace(
+        py,
+        inputs,
+        |tracers| {
+            let operands = tracers.iter().collect::<Vec<_>>();
+            fj_api::trace_checkpoint(&operands, |arguments| {
+                let result: PyResult<Vec<fj_trace::TracerRef>> = (|| {
+                    let ret = call_python_with_tracers(py, target, arguments, Some(&input_trees))?;
+                    let mut outputs = Vec::new();
+                    *output_tree.borrow_mut() =
+                        Some(flatten_python_tree(&ret, &mut Vec::new(), &mut |leaf| {
+                            outputs.push(py_output_to_tracer(leaf)?);
+                            Ok(())
+                        })?);
+                    Ok(outputs)
+                })();
+                result.map_err(|error| {
+                    *captured_py_err.borrow_mut() = Some(error);
+                    fj_trace::TraceError::CompositionViolation
+                })
+            })
+        },
+        &captured_py_err,
+    )?;
+    let tree = output_tree
+        .into_inner()
+        .ok_or_else(|| value_error("missing checkpoint output tree"))?;
+    let mut outputs = outputs.into_iter();
+    let result = tree.rebuild(py, &mut outputs)?;
+    if outputs.next().is_some() {
+        return Err(value_error("unexpected checkpoint output leaves"));
+    }
+    Ok(result)
+}
+
 #[pyfunction]
 fn random_key(seed: u64) -> (u32, u32) {
     let k = fj_api::random::key(seed);
@@ -10830,7 +10885,7 @@ fn py_lax_switch<'py>(
     dispatch_python_branches(py, index, &branches, operands, true)
 }
 
-fn execute_python_loop(
+fn execute_python_trace(
     py: Python<'_>,
     inputs: Vec<PythonTraceInput>,
     trace_loop: impl FnOnce(
@@ -10937,7 +10992,7 @@ fn py_lax_while_loop<'py>(
         *captured_py_err.borrow_mut() = Some(error);
         fj_trace::TraceError::CompositionViolation
     };
-    let outputs = execute_python_loop(
+    let outputs = execute_python_trace(
         py,
         inputs,
         |tracers| {
@@ -11086,7 +11141,7 @@ fn py_lax_fori_loop<'py>(
         *captured_py_err.borrow_mut() = Some(error);
         fj_trace::TraceError::CompositionViolation
     };
-    let outputs = execute_python_loop(
+    let outputs = execute_python_trace(
         py,
         inputs,
         |tracers| {
@@ -11547,7 +11602,7 @@ fn py_lax_associative_scan<'py>(
             fj_trace::TraceError::CompositionViolation
         })
     };
-    let outputs = execute_python_loop(
+    let outputs = execute_python_trace(
         py,
         inputs,
         |tracers| {
@@ -11815,6 +11870,7 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_grad_callable, m)?)?;
     m.add_function(wrap_pyfunction!(_jacobian_callable, m)?)?;
     m.add_function(wrap_pyfunction!(_vmap_callable, m)?)?;
+    m.add_function(wrap_pyfunction!(_checkpoint_callable, m)?)?;
     m.py().run(
         pyo3::ffi::c_str!(include_str!("jit.py")),
         Some(&m.dict()),
@@ -12656,6 +12712,254 @@ mod tests {
 
         let grads = wrapped.grad(vec![PyValue::scalar_f64(3.0)]).unwrap();
         assert!((grads[0].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn checkpoint_retains_only_boundary_tape_entries_and_symbolic_recomputation() {
+        fn body(
+            inputs: &[fj_trace::TracerRef],
+        ) -> Result<Vec<fj_trace::TracerRef>, fj_trace::TraceError> {
+            Ok(vec![inputs[0].square()?.add_op(&inputs[0])?.sin()?.exp()?])
+        }
+        let aval = fj_trace::ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::scalar(),
+        };
+        let plain = fj_trace::make_jaxpr_fallible(body, vec![aval.clone()])
+            .unwrap()
+            .into_executable_jaxpr();
+        let checkpointed = fj_trace::make_jaxpr_fallible(
+            |inputs| fj_trace::trace_checkpoint(&[&inputs[0]], body),
+            vec![aval],
+        )
+        .unwrap()
+        .into_executable_jaxpr();
+        let args = [Value::scalar_f64(0.25)];
+        let (expected, plain_tape) = fj_ad::record_vjp_tape(&plain, &args).unwrap();
+        assert_eq!(plain_tape.num_entries(), 4);
+        for graph in [checkpointed.clone(), fj_api::optimize_jaxpr(&checkpointed)] {
+            assert_eq!(graph.equations.len(), 1);
+            assert_eq!(graph.equations[0].primitive, fj_core::Primitive::Switch);
+            assert_eq!(graph.equations[0].sub_jaxprs.len(), 1);
+            let (outputs, tape) = fj_ad::record_vjp_tape(&graph, &args).unwrap();
+            assert_eq!(outputs, expected);
+            assert_eq!(
+                tape.num_entries(),
+                1,
+                "body intermediates must not escape the region"
+            );
+            for seed in [1.0, 3.0] {
+                let cotangent = Value::scalar_f64(seed);
+                assert_eq!(
+                    tape.backward(&cotangent).unwrap(),
+                    plain_tape.backward(&cotangent).unwrap()
+                );
+            }
+        }
+        let gradient = fj_api::build_grad_jaxpr_with_avals(
+            &checkpointed,
+            &[0],
+            &[fj_core::AbstractValue {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap();
+        // The differentiated region recomputes exp(sin(x*x+x)) inside its
+        // own pullback; only boundary values are available from the caller.
+        assert!(gradient.equations.iter().any(|equation| {
+            equation.primitive == fj_core::Primitive::Switch
+                && equation.sub_jaxprs.iter().any(|branch| {
+                    branch
+                        .equations
+                        .iter()
+                        .any(|e| e.primitive == fj_core::Primitive::Cos)
+                        && branch
+                            .equations
+                            .iter()
+                            .any(|e| e.primitive == fj_core::Primitive::Exp)
+                })
+        }));
+        assert!(gradient.equations.iter().all(|equation| {
+            !matches!(
+                equation.primitive,
+                fj_core::Primitive::Sin | fj_core::Primitive::Cos | fj_core::Primitive::Exp
+            )
+        }));
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&gradient, &args).unwrap(),
+            plain_tape.backward(&Value::scalar_f64(1.0)).unwrap()
+        );
+    }
+
+    #[test]
+    fn python_callable_checkpoint_composes_derivatives_and_preserves_trees() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+@fj.checkpoint
+def cube(x):
+    return x*x*x
+assert cube.__name__ == 'cube' and fj.remat is fj.checkpoint
+assert cube(2.0).item() == 8.0
+assert fj.jit(cube)(3.0).item() == 27.0
+assert fj.jit(fj.grad(cube))(2.0).item() == 12.0
+assert fj.jit(fj.grad(fj.grad(cube)))(2.0).item() == 12.0
+assert fj.jit(fj.grad(fj.grad(fj.grad(cube))))(2.0).item() == 6.0
+primal, tangent = fj.jit(lambda x, v: fj.jvp(cube, (x,), (v,)))(2.0, 3.0)
+assert primal.item() == 8.0 and tangent.item() == 36.0
+assert fj.jit(fj.vmap(fj.grad(cube)))(fj.Array.vector_f64([2.0, 3.0])).tolist() == [12.0, 27.0]
+
+calls = []
+@fj.checkpoint()
+def layer(p, *, bias):
+    calls.append(1)
+    return {'z': p['w']*p['w'] + bias, 'aux': (p['w']+1.0, None, [])}
+p = {'w': fj.Array.vector_f64([2.0, 3.0]).astype('F32')}
+bias = fj.Array.scalar_f64(1.0).astype('F32')
+compiled = fj.jit(layer)
+result = compiled(p, bias=bias)
+assert result['z'].tolist() == [5.0, 10.0] and result['z'].dtype == 'F32'
+assert result['aux'][0].tolist() == [3.0, 4.0]
+assert isinstance(result['aux'], tuple) and result['aux'][1:] == (None, [])
+compiled(p, bias=fj.Array.scalar_f64(4.0).astype('F32'))
+assert len(calls) == 1, 'cached checkpoint execution must replay Rust IR, not Python'
+gradient = fj.jit(fj.grad(lambda q: layer(q, bias=bias)['z'].sum()))(p)
+assert gradient['w'].tolist() == [4.0, 6.0] and gradient['w'].dtype == 'F32'
+
+multi = fj.checkpoint(lambda x: {'square': x*x, 'cube': (x*x*x, None), 'empty': []})
+value, pullback = fj.vjp(multi, (2.0,))
+assert value['square'].item() == 4.0 and value['cube'][0].item() == 8.0
+for run in (pullback, fj.jit(pullback)):
+    assert run({'square': 3.0, 'cube': (5.0, None), 'empty': []})[0].item() == 72.0
+
+# Dynamic lexical captures, repeated operands, and zero-argument regions must
+# remain differentiable through the enclosing trace.
+def captured(x):
+    return fj.checkpoint(lambda y: x*y*y)(x) + fj.remat(lambda: x*x)()
+assert fj.jit(captured)(2.0).item() == 12.0
+assert fj.jit(fj.grad(captured))(2.0).item() == 16.0
+assert fj.jit(fj.grad(fj.grad(captured)))(2.0).item() == 14.0
+constant = fj.Array.vector_f64([2.0, 3.0])
+weighted = fj.checkpoint(lambda x: (x*constant).square().sum())
+assert fj.jit(fj.grad(weighted))(fj.Array.vector_f64([4.0, 5.0])).tolist() == [32.0, 90.0]
+assert fj.jit(fj.checkpoint(lambda: {'none': None, 'empty': []}))() == {'none': None, 'empty': []}
+legacy = fj.checkpoint(fj.make_jaxpr_square())
+assert legacy.call([fj.Array.scalar_f64(3.0)])[0].item() == 9.0
+assert legacy.grad([fj.Array.scalar_f64(3.0)])[0].item() == 6.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable checkpoint tree and derivative composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_checkpoint_composes_with_scan_and_static_arguments() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+@fj.checkpoint
+def body(carry, x):
+    updated = carry['sum'] + x*x
+    return {'sum': updated}, {'running': updated, 'unused': None}
+def loss(xs):
+    final, ys = fj.lax.scan(body, {'sum': 0.0}, xs)
+    return final['sum']
+xs = fj.Array.vector_f64([1.0, 2.0, 3.0])
+final, ys = fj.jit(lambda xs: fj.lax.scan(body, {'sum': 0.0}, xs))(xs)
+assert final['sum'].item() == 14.0 and ys['running'].tolist() == [1.0, 5.0, 14.0]
+assert ys['unused'] is None
+for execute in (fj.grad(loss), fj.jit(fj.grad(loss)), fj.grad(fj.checkpoint(loss))):
+    assert execute(xs).tolist() == [2.0, 4.0, 6.0]
+assert fj.jit(fj.grad(lambda x: fj.grad(loss)(x).sum()))(xs).tolist() == [2.0, 2.0, 2.0]
+batch = fj.Array.vector_f64([1.0, 2.0, 3.0, 2.0, 3.0, 4.0]).reshape(2, 3)
+assert fj.jit(fj.vmap(fj.grad(loss)))(batch).tolist() == [[2.0, 4.0, 6.0], [4.0, 6.0, 8.0]]
+
+@fj.remat(static_argnums=-1)
+def repeated(x, count):
+    value = x
+    for _ in range(count):
+        value = value*x
+    return value
+assert repeated(2.0, 3).item() == 16.0
+assert repeated(2.0, count=2).item() == 8.0
+assert fj.jit(lambda x: repeated(x, 2))(3.0).item() == 27.0
+assert fj.jit(fj.grad(lambda x: repeated(x, 2)))(3.0).item() == 27.0
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable checkpoint scan/static composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_callable_checkpoint_restores_trace_state_after_errors() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+def rejects(kind, message, fn):
+    try:
+        fn()
+    except kind as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError('expected checkpoint validation failure')
+rejects(TypeError, 'callable', lambda: fj.checkpoint(3))
+rejects(ValueError, 'static_argnums', lambda: fj.checkpoint(lambda x: x, static_argnums=2))
+rejects(ValueError, 'hashable', lambda: fj.checkpoint(lambda x, s: x, static_argnums=1)(2.0, []))
+static = fj.checkpoint(lambda x, n: x*n, static_argnums=1)
+rejects(ValueError, 'concrete', lambda: fj.jit(lambda n: static(2.0, n))(3))
+
+escaped = []
+def broken(x):
+    escaped.append(x*x)
+    raise ValueError('checkpoint body failed')
+for run in (fj.checkpoint(broken), fj.jit(fj.checkpoint(broken))):
+    rejects(ValueError, 'checkpoint body failed', lambda: run(2.0))
+assert fj.jit(fj.grad(fj.checkpoint(lambda x: x*x)))(3.0).item() == 6.0
+with fj.no_tracing(True):
+    rejects(RuntimeError, 'tracing is disabled', lambda: fj.checkpoint(lambda x: x)(2.0))
+with fj.no_execution(True):
+    rejects(RuntimeError, 'execution is disabled', lambda: fj.checkpoint(lambda x: x)(2.0))
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("callable checkpoint validation failed: {error}");
+            });
+        });
     }
 
     #[test]

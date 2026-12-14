@@ -7870,6 +7870,32 @@ where
         .collect())
 }
 
+/// Trace a rematerialized region with an explicit input/output boundary.
+///
+/// A one-branch [`Primitive::Switch`] is the canonical call representation:
+/// the branch is always executed, but its intermediates remain scoped to its
+/// sub-Jaxpr. Reverse-mode AD records only the boundary values in the outer
+/// tape and replays the branch when computing its pullback. Symbolic AD and
+/// batching retain that subgraph instead of inlining its intermediates into
+/// the surrounding program. Captured constants, dynamic tracers, and effects
+/// use the same binding rules as other control-flow regions.
+///
+/// Empty operand lists are supported inside an active trace, including bodies
+/// whose only inputs are lexical captures.
+pub fn trace_checkpoint<F>(operands: &[&TracerRef], body: F) -> Result<Vec<TracerRef>, TraceError>
+where
+    F: FnOnce(&[TracerRef]) -> Result<Vec<TracerRef>, TraceError>,
+{
+    let ctx = active_trace_ctx().or_else(|error| {
+        operands
+            .first()
+            .map(|operand| operand.context())
+            .ok_or(error)
+    })?;
+    let index = TracerRef::literal_in(&ctx, fj_core::Literal::I64(0))?;
+    trace_switch(&index, operands, [body])
+}
+
 /// Trace a functional while loop (`Primitive::While`) with condition and body closures into `Equation::sub_jaxprs`.
 /// Both closures may capture values from the surrounding trace independently.
 pub fn trace_while_loop<C, B>(
@@ -9188,6 +9214,95 @@ mod tests {
             escaped.unwrap().unary_op(Primitive::Neg),
             Err(TraceError::UnboundTracerInput { .. })
         ));
+    }
+
+    #[test]
+    fn checkpoint_preserves_constants_dynamic_captures_results_and_effects() {
+        let mut marked_copy = Jaxpr::new(
+            vec![VarId(1)],
+            vec![],
+            vec![VarId(2)],
+            vec![Equation {
+                primitive: Primitive::Copy,
+                inputs: smallvec::smallvec![Atom::Var(VarId(1))],
+                outputs: smallvec::smallvec![VarId(2)],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec!["checkpoint_test_effect".to_owned()],
+            }],
+        );
+        marked_copy.effects = vec!["checkpoint_test_effect".to_owned()];
+        let aval = ShapedArray {
+            dtype: DType::F64,
+            shape: Shape::vector(2),
+        };
+        let closed = super::make_jaxpr_fallible(
+            |inputs| {
+                super::trace_checkpoint(&[&inputs[0]], |local| {
+                    let mut outputs = super::inline_jaxpr(&marked_copy, local)?;
+                    let offset = local[0].bind_constant(Value::vector_f64(&[5.0, 7.0]).unwrap())?;
+                    outputs.push(local[0].add_op(&inputs[1])?.add_op(&offset)?);
+                    Ok(outputs)
+                })
+            },
+            vec![aval.clone(), aval],
+        )
+        .unwrap();
+        assert_eq!(closed.jaxpr.equations.len(), 1);
+        let region = &closed.jaxpr.equations[0];
+        assert_eq!(region.primitive, Primitive::Switch);
+        assert_eq!(region.sub_jaxprs.len(), 1);
+        assert_eq!(region.outputs.len(), 2);
+        assert_eq!(region.sub_jaxprs[0].constvars.len(), 2);
+        assert_eq!(region.effects, marked_copy.effects);
+        assert_eq!(closed.jaxpr.effects, marked_copy.effects);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr_with_consts(
+                &closed.jaxpr,
+                &closed.const_values,
+                &[
+                    Value::vector_f64(&[1.0, 2.0]).unwrap(),
+                    Value::vector_f64(&[3.0, 4.0]).unwrap(),
+                ],
+            )
+            .unwrap(),
+            [
+                Value::vector_f64(&[1.0, 2.0]).unwrap(),
+                Value::vector_f64(&[9.0, 13.0]).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn checkpoint_restores_failed_region_and_supports_capture_only_body() {
+        let mut escaped = None;
+        let closed = super::make_jaxpr_fallible(
+            |inputs| {
+                let failed = super::trace_checkpoint(&[&inputs[0]], |local| {
+                    escaped = Some(local[0].square()?);
+                    Err(TraceError::InvalidAbstractValue)
+                });
+                assert!(matches!(failed, Err(TraceError::InvalidAbstractValue)));
+                assert!(matches!(
+                    escaped.as_ref().unwrap().neg_op(),
+                    Err(TraceError::UnboundTracerInput { .. })
+                ));
+                super::trace_checkpoint(&[], |_| Ok(vec![inputs[0].square()?]))
+            },
+            vec![ShapedArray {
+                dtype: DType::F64,
+                shape: Shape::scalar(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(closed.jaxpr.equations.len(), 1);
+        let region = &closed.jaxpr.equations[0].sub_jaxprs[0];
+        assert!(region.invars.is_empty());
+        assert_eq!(region.constvars.len(), 1);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&closed.jaxpr, &[Value::scalar_f64(3.0)]).unwrap(),
+            [Value::scalar_f64(9.0)]
+        );
     }
 
     #[test]

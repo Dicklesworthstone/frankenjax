@@ -75,8 +75,8 @@ pub use transforms::{
 
 // Re-export make_jaxpr, ClosedJaxpr, and control-flow tracing API from fj-trace
 pub use fj_trace::{
-    ClosedJaxpr, TracerRef, make_jaxpr, make_jaxpr_fallible, trace_cond, trace_scan, trace_switch,
-    trace_while_loop, with_pmap_trace_context,
+    ClosedJaxpr, TracerRef, make_jaxpr, make_jaxpr_fallible, trace_checkpoint, trace_cond,
+    trace_scan, trace_switch, trace_while_loop, with_pmap_trace_context,
 };
 
 /// Neural-network activations, normalizations, and loss helpers (`jax.nn` parity).
