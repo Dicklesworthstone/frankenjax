@@ -1983,12 +1983,14 @@ fn value_add(a: &Value, b: &Value) -> Result<Value, AdError> {
 fn zeros_like(v: &Value) -> Value {
     match v {
         Value::Scalar(lit) => match lit {
-            // Non-differentiable types keep the legacy F64 widening so
-            // existing AD conventions (e.g., switch index gradients are
-            // F64 zero) stay intact.
+            // Integer tangent placeholders retain the primal dtype, matching
+            // staged AD and preventing unsigned indices from widening to F64.
             Literal::I32(_) => Value::scalar_i32(0),
             Literal::I64(_) => Value::scalar_i64(0),
-            Literal::U32(_) | Literal::U64(_) | Literal::Bool(_) => Value::scalar_f64(0.0),
+            Literal::U32(_) => Value::Scalar(Literal::U32(0)),
+            Literal::U64(_) => Value::Scalar(Literal::U64(0)),
+            // Boolean cotangents retain the existing eager AD convention.
+            Literal::Bool(_) => Value::scalar_f64(0.0),
             // Differentiable types preserve their natural dtype so the
             // gradient chain doesn't silently widen downstream.
             Literal::BF16Bits(_) => Value::Scalar(Literal::from_bf16_f32(0.0)),
@@ -1999,13 +2001,12 @@ fn zeros_like(v: &Value) -> Value {
             Literal::Complex128Bits(..) => Value::Scalar(Literal::from_complex128(0.0, 0.0)),
         },
         Value::Tensor(t) => {
-            // Preserve dtype for differentiable types (F*, Complex*);
-            // widen non-differentiable types (Bool/U32/U64) to F64 to
-            // match the AD convention for discrete-input gradients. I64
-            // stays I64 to match the existing scalar arm.
+            // Unsigned integer placeholders preserve dtype just like scalar
+            // indices and staged AD. Keep the existing Boolean and signed
+            // integer tensor conventions.
             let (zero_lit, out_dtype) = match t.dtype {
                 DType::I64 | DType::I32 => (Literal::I64(0), DType::I64),
-                DType::U32 | DType::U64 | DType::Bool => (Literal::from_f64(0.0), DType::F64),
+                DType::Bool => (Literal::from_f64(0.0), DType::F64),
                 _ => (zero_literal_for_dtype(t.dtype), t.dtype),
             };
             let elements = vec![zero_lit; t.elements.len()];
@@ -6204,46 +6205,9 @@ fn primitive_pullback(
                 )])
             }
         },
-        Primitive::Cummax | Primitive::Cummin => {
-            // VJP of cummax/cummin: route each output cotangent back to the
-            // input element that produced the running extremum reaching that
-            // position. This is the transpose of the JVP gather. JAX defines
-            // the JVP as jvp(associative_scan(max|min)); on tie-free inputs the
-            // running extremum has a unique source, so this matches the oracle.
-            match (g, &inputs[0]) {
-                (Value::Scalar(_), _) => Ok(vec![g.clone()]),
-                (Value::Tensor(gt), Value::Tensor(xt)) => {
-                    if xt.shape.rank() == 0 {
-                        return Ok(vec![g.clone()]);
-                    }
-                    let source = cum_extreme_sources(primitive, xt, params)?;
-                    let total = xt.elements.len();
-                    let g_vals: Vec<f64> = gt
-                        .elements
-                        .iter()
-                        .map(|l| l.as_f64().unwrap_or(0.0))
-                        .collect();
-                    let mut acc = vec![0.0_f64; total];
-                    for (idx, &src) in source.iter().enumerate() {
-                        acc[src] += g_vals[idx];
-                    }
-                    let g_dtype = gt.dtype;
-                    let elements: Vec<Literal> = acc
-                        .into_iter()
-                        .map(|v| encode_real_dtype(g_dtype, v))
-                        .collect();
-                    let out_dtype = match g_dtype {
-                        DType::Bool => DType::F64,
-                        other => other,
-                    };
-                    Ok(vec![Value::Tensor(
-                        TensorValue::new(out_dtype, gt.shape.clone(), elements)
-                            .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-                    )])
-                }
-                _ => Ok(vec![zeros_like(&inputs[0])]),
-            }
-        }
+        Primitive::Cummax | Primitive::Cummin => Ok(vec![evaluate_cumulative_extremum_derivative(
+            primitive, &inputs[0], g, params, true,
+        )?]),
         Primitive::Sort if inputs.len() > 1 => {
             evaluate_selection_derivative(primitive, inputs, output_values, gs, params, true)
         }
@@ -10616,125 +10580,221 @@ fn parse_cumulative_axis(
     Ok(axis as usize)
 }
 
-/// Encode an accumulated f64 gradient back at a real input dtype, mirroring the
-/// dtype-preserving rebuild used by the cumsum/cumprod VJPs so the AD chain does
-/// not silently widen e.g. F32 to F64.
-fn encode_real_dtype(dtype: DType, v: f64) -> Literal {
-    match dtype {
-        DType::F32 => Literal::from_f32(v as f32),
-        DType::BF16 => Literal::from_bf16_f32(v as f32),
-        DType::F16 => Literal::from_f16_f32(v as f32),
-        DType::F64 => Literal::from_f64(v),
-        DType::I64 | DType::I32 => Literal::I64(v as i64),
-        DType::U32 => Literal::U32(v as u32),
-        DType::U64 => Literal::U64(v as u64),
-        // Bool / others: legacy F64 path
-        _ => Literal::from_f64(v),
+fn cumulative_extremum_combiner(
+    primitive: Primitive,
+    params: &BTreeMap<String, String>,
+) -> Option<Primitive> {
+    match primitive {
+        Primitive::Cummax => Some(Primitive::Max),
+        Primitive::Cummin => Some(Primitive::Min),
+        Primitive::AssociativeScan => match params
+            .get("body_op")
+            .or_else(|| params.get("mode"))
+            .map(String::as_str)
+        {
+            Some("max") => Some(Primitive::Max),
+            Some("min") => Some(Primitive::Min),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-/// For cummax/cummin, compute for each output position the flat index of the
-/// input element that produced the running extremum reaching that position.
+fn emit_cumulative_axis_slice(
+    builder: &mut SymbolicJaxprBuilder,
+    input: VarId,
+    shape: &Shape,
+    axis: usize,
+    range: (u32, u32, u32),
+) -> VarId {
+    let mut starts = vec![0; shape.rank()];
+    let mut limits = shape.dims.clone();
+    let mut strides = vec![1; shape.rank()];
+    starts[axis] = range.0;
+    limits[axis] = range.1;
+    strides[axis] = range.2;
+    let dimensions = |values: &[u32]| {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    builder.emit_unary_params(
+        Primitive::Slice,
+        Atom::Var(input),
+        BTreeMap::from([
+            ("start_indices".to_owned(), dimensions(&starts)),
+            ("limit_indices".to_owned(), dimensions(&limits)),
+            ("strides".to_owned(), dimensions(&strides)),
+        ]),
+    )
+}
+
+/// Adjacent pairs provide the odd prefixes; recursively scan those pairs, then
+/// combine each odd prefix with the following original element. This balanced
+/// tree is the derivative convention used by JAX's cumulative extrema. At ties,
+/// Max/Min split their local derivative, so an earliest-winner gather is wrong.
 ///
-/// `source[idx]` is the running argmax (`Cummax`) / argmin (`Cummin`) source for
-/// the scan step that writes `idx`. The forward VJP scatters output cotangents
-/// to these sources; the JVP gathers input tangents from them — the two are
-/// exact transposes. Ties keep the earliest scan position (strict-inequality
-/// update), giving a deterministic gradient that matches JAX's
-/// `jvp(associative_scan(max|min))` on tie-free inputs. The `reverse` param is
-/// honoured so the scan direction matches `eval_cumulative`.
-fn cum_extreme_sources(
-    primitive: Primitive,
-    x: &TensorValue,
-    params: &BTreeMap<String, String>,
-) -> Result<Vec<usize>, AdError> {
-    let is_max = matches!(primitive, Primitive::Cummax);
-    let rank = x.shape.rank();
-    let axis = parse_cumulative_axis(params, rank, primitive)?;
-    let reverse = params.get("reverse").map(|s| s == "true").unwrap_or(false);
-    let dims: Vec<usize> = x.shape.dims.iter().map(|&d| d as usize).collect();
-    let strides = ad_row_major_strides("cum-extreme input", &x.shape.dims)?;
-    let axis_len = dims[axis];
-    let total = x.elements.len();
-    let mut source: Vec<usize> = (0..total).collect();
-    if axis_len == 0 {
-        return Ok(source);
+/// Slices process every lane together. Each level halves the scanned axis,
+/// giving O(log axis length) IR and O(input size) total intermediates.
+fn emit_cumulative_extremum_tree(
+    builder: &mut SymbolicJaxprBuilder,
+    combiner: Primitive,
+    input: VarId,
+    shape: &Shape,
+    axis: usize,
+) -> VarId {
+    let length = shape.dims[axis];
+    if length < 2 {
+        return input;
     }
-    let axis_stride = strides[axis];
-    let outer_count = total / axis_len;
-    for outer in 0..outer_count {
-        let mut base = 0_usize;
-        let mut rem = outer;
-        for d in (0..rank).rev() {
-            if d == axis {
-                continue;
-            }
-            base += (rem % dims[d]) * strides[d];
-            rem /= dims[d];
-        }
-        let mut best_idx = base;
-        let mut best_val = 0.0_f64;
-        let mut have = false;
-        for step in 0..axis_len {
-            let i = if reverse { axis_len - 1 - step } else { step };
-            let idx = base + i * axis_stride;
-            let xv = x.elements[idx].as_f64().ok_or_else(|| {
-                AdError::EvalFailed(format!("{} input must be numeric", primitive.as_str()))
-            })?;
-            let take = if !have {
-                true
-            } else if is_max {
-                xv > best_val
-            } else {
-                xv < best_val
-            };
-            if take {
-                best_val = xv;
-                best_idx = idx;
-                have = true;
-            }
-            source[idx] = best_idx;
-        }
+    let pairs = length / 2;
+    let left = emit_cumulative_axis_slice(builder, input, shape, axis, (0, 2 * pairs, 2));
+    let right = emit_cumulative_axis_slice(builder, input, shape, axis, (1, 2 * pairs, 2));
+    let reduced = builder.emit_binary(combiner, Atom::Var(left), Atom::Var(right));
+    let mut pair_shape = shape.clone();
+    pair_shape.dims[axis] = pairs;
+    let odd = emit_cumulative_extremum_tree(builder, combiner, reduced, &pair_shape, axis);
+    let first = emit_cumulative_axis_slice(builder, input, shape, axis, (0, 1, 1));
+    let even = if length == 2 {
+        first
+    } else {
+        let preceding =
+            emit_cumulative_axis_slice(builder, odd, &pair_shape, axis, (0, (length - 1) / 2, 1));
+        let following = emit_cumulative_axis_slice(builder, input, shape, axis, (2, length, 2));
+        let rest = builder.emit_binary(combiner, Atom::Var(preceding), Atom::Var(following));
+        builder.emit(
+            Primitive::Concatenate,
+            smallvec::smallvec![Atom::Var(first), Atom::Var(rest)],
+            BTreeMap::from([("dimension".to_owned(), axis.to_string())]),
+        )
+    };
+    let mut even_shape = shape.clone();
+    even_shape.dims[axis] = length.div_ceil(2);
+    let even_pairs = if length.is_multiple_of(2) {
+        even
+    } else {
+        emit_cumulative_axis_slice(builder, even, &even_shape, axis, (0, pairs, 1))
+    };
+    let expand_params = BTreeMap::from([("axis".to_owned(), (axis + 1).to_string())]);
+    let even_columns = builder.emit_unary_params(
+        Primitive::ExpandDims,
+        Atom::Var(even_pairs),
+        expand_params.clone(),
+    );
+    let odd_columns =
+        builder.emit_unary_params(Primitive::ExpandDims, Atom::Var(odd), expand_params);
+    let columns = builder.emit(
+        Primitive::Concatenate,
+        smallvec::smallvec![Atom::Var(even_columns), Atom::Var(odd_columns)],
+        BTreeMap::from([("dimension".to_owned(), (axis + 1).to_string())]),
+    );
+    let mut paired_dims = shape.dims.clone();
+    paired_dims[axis] = 2 * pairs;
+    let interleaved = builder.emit_unary_params(
+        Primitive::Reshape,
+        Atom::Var(columns),
+        BTreeMap::from([(
+            "new_shape".to_owned(),
+            paired_dims
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )]),
+    );
+    if length.is_multiple_of(2) {
+        interleaved
+    } else {
+        let last =
+            emit_cumulative_axis_slice(builder, even, &even_shape, axis, (pairs, pairs + 1, 1));
+        builder.emit(
+            Primitive::Concatenate,
+            smallvec::smallvec![Atom::Var(interleaved), Atom::Var(last)],
+            BTreeMap::from([("dimension".to_owned(), axis.to_string())]),
+        )
     }
-    Ok(source)
 }
 
-/// JVP of cummax/cummin: the output tangent at each position is the tangent of
-/// the input element that achieved the running extremum there (gather over the
-/// sources from [`cum_extreme_sources`]). Tangent literals are copied verbatim,
-/// preserving the tangent's exact dtype and value.
-fn cum_extreme_jvp_value(
+fn cumulative_extremum_program(
     primitive: Primitive,
-    primal: &Value,
-    tangent: &Value,
+    input: &AbstractValue,
     params: &BTreeMap<String, String>,
-) -> Result<Value, AdError> {
-    match (primal, tangent) {
-        (Value::Scalar(_), _) => Ok(tangent.clone()),
-        (Value::Tensor(xt), Value::Tensor(tt)) => {
-            if xt.shape.rank() == 0 {
-                return Ok(tangent.clone());
+) -> Result<Jaxpr, AdError> {
+    let combiner = cumulative_extremum_combiner(primitive, params)
+        .ok_or(AdError::UnsupportedPrimitive(primitive))?;
+    let mut builder = SymbolicJaxprBuilder::new(1);
+    let mut output = VarId(0);
+    if input.shape.rank() > 0 {
+        let axis = parse_cumulative_axis(params, input.shape.rank(), primitive)?;
+        if !input.shape.dims.contains(&0) {
+            let reverse = params.get("reverse").is_some_and(|value| value == "true");
+            let rev_params = BTreeMap::from([("axes".to_owned(), axis.to_string())]);
+            if reverse {
+                output = builder.emit_unary_params(
+                    Primitive::Rev,
+                    Atom::Var(output),
+                    rev_params.clone(),
+                );
             }
-            if tt.elements.len() != xt.elements.len() {
-                return Err(AdError::EvalFailed(format!(
-                    "{} JVP tangent shape mismatch: primal has {} elements, tangent has {}",
-                    primitive.as_str(),
-                    xt.elements.len(),
-                    tt.elements.len()
-                )));
+            output =
+                emit_cumulative_extremum_tree(&mut builder, combiner, output, &input.shape, axis);
+            if reverse {
+                output = builder.emit_unary_params(Primitive::Rev, Atom::Var(output), rev_params);
             }
-            let source = cum_extreme_sources(primitive, xt, params)?;
-            let elements: Vec<Literal> = source.iter().map(|&s| tt.elements[s]).collect();
-            Ok(Value::Tensor(
-                TensorValue::new(tt.dtype, tt.shape.clone(), elements)
-                    .map_err(|e| AdError::EvalFailed(e.to_string()))?,
-            ))
         }
-        _ => Err(AdError::EvalFailed(format!(
-            "{} JVP primal/tangent structure mismatch",
-            primitive.as_str()
-        ))),
     }
+    let outvar = builder.emit_unary(Primitive::Copy, Atom::Var(output));
+    Ok(Jaxpr::new(
+        vec![VarId(0)],
+        vec![],
+        vec![outvar],
+        builder.equations,
+    ))
+}
+
+fn symbolic_cumulative_extremum_input(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<AbstractValue, AdError> {
+    if equation.inputs.len() != 1 || equation.outputs.len() != 1 || !equation.sub_jaxprs.is_empty()
+    {
+        return Err(AdError::UnsupportedPrimitive(equation.primitive));
+    }
+    let avals = var_avals.ok_or_else(|| AdError::EvalFailed(
+        "symbolic cumulative extrema derivatives require input shapes; use an AD builder with_avals".to_owned(),
+    ))?;
+    symbolic_atom_aval(&equation.inputs[0], avals)
+}
+
+fn evaluate_cumulative_extremum_derivative(
+    primitive: Primitive,
+    input: &Value,
+    seed: &Value,
+    params: &BTreeMap<String, String>,
+    pullback: bool,
+) -> Result<Value, AdError> {
+    let avals = symbolic_input_avals(std::slice::from_ref(input));
+    if symbolic_input_avals(std::slice::from_ref(seed)) != avals {
+        return Err(AdError::EvalFailed(format!(
+            "{} derivative seed must match the input shape and dtype",
+            primitive.as_str(),
+        )));
+    }
+    let program = cumulative_extremum_program(primitive, &avals[0], params)?;
+    if is_non_differentiable_dtype(input.dtype()) {
+        return Ok(zeros_like(input));
+    }
+    let derivative = if pullback {
+        build_vjp_jaxpr_with_avals(&program, &[0], &avals)?
+    } else {
+        build_jvp_jaxpr_with_avals(&program, &avals)?
+    };
+    let (mut outputs, _, _) = forward_with_tape(&derivative, &[input.clone(), seed.clone()])?;
+    outputs
+        .pop()
+        .ok_or_else(|| AdError::EvalFailed("cumulative derivative produced no output".to_owned()))
 }
 
 fn cumprod_jvp_value(
@@ -12323,9 +12383,13 @@ fn jvp_rule(
         }
         Primitive::Cumsum => ep_p(Primitive::Cumsum, &[tangents[0].clone()], params),
         Primitive::Cumprod => cumprod_jvp_value(&primals[0], &tangents[0], params),
-        Primitive::Cummax | Primitive::Cummin => {
-            cum_extreme_jvp_value(primitive, &primals[0], &tangents[0], params)
-        }
+        Primitive::Cummax | Primitive::Cummin => evaluate_cumulative_extremum_derivative(
+            primitive,
+            &primals[0],
+            &tangents[0],
+            params,
+            false,
+        ),
         // sort JVP: reorder the tangent by the primal's sort permutation (JAX
         // gathers the tangent by argsort(primal)) — NOT an independent sort.
         Primitive::Sort => sort_jvp_value(&primals[0], &tangents[0], params),
@@ -17409,6 +17473,17 @@ fn emit_symbolic_jvp_equation(
         return Ok(outputs[1..].to_vec());
     }
 
+    if cumulative_extremum_combiner(eqn.primitive, params).is_some() {
+        let input = symbolic_cumulative_extremum_input(eqn, var_avals)?;
+        if is_non_differentiable_dtype(input.dtype) {
+            return Ok(vec![builder.emit_zeros_like(Atom::Var(p_out[0]))]);
+        }
+        let program = cumulative_extremum_program(eqn.primitive, &input, params)?;
+        let derivative = build_jvp_jaxpr_with_avals(&program, std::slice::from_ref(&input))?;
+        let outputs = builder.emit_inline(&derivative, &[p(0), t(0)])?;
+        return Ok(outputs[1..].to_vec());
+    }
+
     if !eqn.sub_jaxprs.is_empty()
         && ((eqn.primitive == Primitive::Cond && eqn.sub_jaxprs.len() == 2)
             || eqn.primitive == Primitive::Switch)
@@ -18617,6 +18692,20 @@ fn emit_symbolic_vjp_outputs(
             result[index] = Some(output);
         }
         return Ok(result);
+    }
+
+    if cumulative_extremum_combiner(eqn.primitive, params).is_some() {
+        let input = symbolic_cumulative_extremum_input(eqn, var_avals)?;
+        let Some(cotangent) = output_cotangents[0] else {
+            return Ok(vec![None]);
+        };
+        if !need_input[0] || is_non_differentiable_dtype(input.dtype) {
+            return Ok(vec![None]);
+        }
+        let program = cumulative_extremum_program(eqn.primitive, &input, params)?;
+        let derivative = build_vjp_jaxpr_with_avals(&program, &[0], std::slice::from_ref(&input))?;
+        let outputs = builder.emit_inline(&derivative, &[p_in[0].clone(), Atom::Var(cotangent)])?;
+        return Ok(vec![Some(outputs[0])]);
     }
 
     if !eqn.sub_jaxprs.is_empty()
@@ -23361,22 +23450,31 @@ mod tests {
         );
         let case = Value::vector_f64(&[1., 2.]).unwrap();
         let seed = Value::vector_f64(&[3., -4.]).unwrap();
-        for selector in [
-            Literal::I32(1),
-            Literal::I64(1),
-            Literal::U32(1),
-            Literal::U64(1),
+        for (selector, selector_zero) in [
+            (Literal::I32(1), Literal::I32(0)),
+            (Literal::I64(1), Literal::I64(0)),
+            (Literal::U32(1), Literal::U32(0)),
+            (Literal::U64(1), Literal::U64(0)),
         ] {
             let inputs = vec![Value::Scalar(selector), case.clone(), case.clone()];
             let avals = symbolic_input_avals(&inputs);
             let pullback = build_vjp_jaxpr_with_avals(&program, &[0, 1, 2], &avals).unwrap();
+            let expected = vec![
+                Value::Scalar(selector_zero),
+                zeros_like(&case),
+                seed.clone(),
+            ];
+            assert_eq!(
+                vjp_jaxpr_multi(&program, &inputs, std::slice::from_ref(&seed)).unwrap(),
+                expected,
+            );
             assert_eq!(
                 fj_interpreters::eval_jaxpr(
                     &pullback,
                     &[inputs.clone(), vec![seed.clone()]].concat()
                 )
                 .unwrap(),
-                vec![zeros_like(&inputs[0]), zeros_like(&case), seed.clone()]
+                expected,
             );
             let mut invalid = inputs;
             invalid[0] = Value::Scalar(literal_from_f64_for_dtype(invalid[0].dtype(), 2.));
@@ -23395,6 +23493,372 @@ mod tests {
             fj_interpreters::eval_jaxpr(&pullback, &[inputs, vec![empty.clone()]].concat())
                 .unwrap(),
             vec![empty.clone(), empty]
+        );
+    }
+
+    #[test]
+    fn symbolic_structural_select_n_unsigned_tensor_indices_keep_zero_cotangent_dtype() {
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(3)],
+            vec![multi_ad_equation(Primitive::SelectN, &[0, 1, 2], &[3])],
+        );
+        for (dtype, zero, one) in [
+            (DType::U32, Literal::U32(0), Literal::U32(1)),
+            (DType::U64, Literal::U64(0), Literal::U64(1)),
+        ] {
+            let indices =
+                Value::Tensor(TensorValue::new(dtype, Shape::vector(2), vec![zero, one]).unwrap());
+            let inputs = vec![
+                indices,
+                Value::vector_f64(&[1., 2.]).unwrap(),
+                Value::vector_f64(&[3., 4.]).unwrap(),
+            ];
+            let seed = Value::vector_f64(&[3., -4.]).unwrap();
+            let expected = vec![
+                Value::Tensor(TensorValue::new(dtype, Shape::vector(2), vec![zero; 2]).unwrap()),
+                Value::vector_f64(&[3., 0.]).unwrap(),
+                Value::vector_f64(&[0., -4.]).unwrap(),
+            ];
+            let avals = symbolic_input_avals(&inputs);
+            let pullback = build_vjp_jaxpr_with_avals(&program, &[0, 1, 2], &avals).unwrap();
+            assert_eq!(
+                vjp_jaxpr_multi(&program, &inputs, std::slice::from_ref(&seed)).unwrap(),
+                expected,
+            );
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&pullback, &[inputs, vec![seed]].concat()).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_match_balanced_ties_on_strided_axes() {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let value = |values: &[f64]| {
+                Value::Tensor(
+                    TensorValue::new(
+                        dtype,
+                        Shape { dims: vec![5, 2] },
+                        values
+                            .iter()
+                            .map(|&v| literal_from_f64_for_dtype(dtype, v))
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+            };
+            for (primitive, mode) in [
+                (Primitive::Cummax, "max"),
+                (Primitive::Cummin, "min"),
+                (Primitive::AssociativeScan, "max"),
+                (Primitive::AssociativeScan, "min"),
+            ] {
+                for reverse in [false, true] {
+                    let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                    equation.params = BTreeMap::from([
+                        ("axis".to_owned(), "-2".to_owned()),
+                        ("reverse".to_owned(), reverse.to_string()),
+                        ("body_op".to_owned(), mode.to_owned()),
+                    ]);
+                    let program =
+                        Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                    let polarity = if mode == "max" { 1. } else { -1. };
+                    let input = value(
+                        &[2., 2., 1., 2., 2.]
+                            .into_iter()
+                            .flat_map(|x| [polarity * x, -polarity * x])
+                            .collect::<Vec<_>>(),
+                    );
+                    let direction = value(
+                        &[1., 3., 7., 5., 9.]
+                            .into_iter()
+                            .flat_map(|x| [x, x])
+                            .collect::<Vec<_>>(),
+                    );
+                    let seed = value(&[1., 1., 2., 2., 3., 3., 4., 4., 5., 5.]);
+                    // JAX's pair/recurse/interleave convention splits each local
+                    // tie. Prefix five has weights [1/8, 1/8, 0, 1/4, 1/2]
+                    // in lane zero, rather than assigning everything to x[0].
+                    let (expected_jvp, expected_vjp) = if reverse {
+                        (
+                            [3., 7., 5., 7., 7., 7., 7., 7., 9., 9.],
+                            [0.5, 0., 1.25, 0., 0., 6., 4.125, 2., 9.125, 7.],
+                        )
+                    } else {
+                        (
+                            [1., 1., 2., 2., 2., 7., 3.5, 7., 6.25, 7.],
+                            [5.125, 2., 4.125, 1., 0., 12., 3.25, 0., 2.5, 0.],
+                        )
+                    };
+                    let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                    let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                    pushforward.validate_well_formed().unwrap();
+                    let outputs = fj_interpreters::eval_jaxpr(
+                        &pushforward,
+                        &[input.clone(), direction.clone()],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        outputs[1],
+                        value(&expected_jvp),
+                        "{primitive:?}, {dtype:?}, reverse={reverse}"
+                    );
+                    assert_eq!(
+                        jvp(
+                            &program,
+                            std::slice::from_ref(&input),
+                            std::slice::from_ref(&direction)
+                        )
+                        .unwrap()
+                        .tangents,
+                        vec![value(&expected_jvp)]
+                    );
+                    let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                    assert_eq!(
+                        vjp_jaxpr_multi(
+                            &program,
+                            std::slice::from_ref(&input),
+                            std::slice::from_ref(&seed)
+                        )
+                        .unwrap(),
+                        vec![value(&expected_vjp)]
+                    );
+                    assert_eq!(
+                        fj_interpreters::eval_jaxpr(&pullback, &[input, seed]).unwrap(),
+                        vec![value(&expected_vjp)],
+                        "{primitive:?}, {dtype:?}, reverse={reverse}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_support_complex_lexicographic_derivatives() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let value = |values: &[(f64, f64)]| {
+                Value::Tensor(
+                    TensorValue::new_complex_values(dtype, Shape::vector(4), values.to_vec())
+                        .unwrap(),
+                )
+            };
+            for primitive in [Primitive::Cummax, Primitive::Cummin] {
+                for reverse in [false, true] {
+                    let mut equation = multi_ad_equation(primitive, &[0], &[1]);
+                    equation.params = axis_params("0", reverse);
+                    let program =
+                        Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                    let polarity = if primitive == Primitive::Cummax {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    let input = value(
+                        &[(1., 2.), (1., 2.), (2., -1.), (2., -1.)]
+                            .map(|(re, im)| (polarity * re, polarity * im)),
+                    );
+                    let direction = value(&[(1., 1.), (3., -1.), (5., 2.), (7., -2.)]);
+                    let seed = value(&[(1., 1.), (2., 2.), (3., 3.), (4., 4.)]);
+                    let (expected_jvp, expected_vjp) = if reverse {
+                        (
+                            [(6., 0.), (6., 0.), (6., 0.), (7., -2.)],
+                            [(0., 0.), (0., 0.), (3., 3.), (7., 7.)],
+                        )
+                    } else {
+                        (
+                            [(1., 1.), (2., 0.), (5., 2.), (6., 0.)],
+                            [(2., 2.), (1., 1.), (5., 5.), (2., 2.)],
+                        )
+                    };
+                    let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                    let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                    let outputs = fj_interpreters::eval_jaxpr(
+                        &pushforward,
+                        &[input.clone(), direction.clone()],
+                    )
+                    .unwrap();
+                    assert_eq!(outputs[1], value(&expected_jvp));
+                    assert_eq!(
+                        jvp(
+                            &program,
+                            std::slice::from_ref(&input),
+                            std::slice::from_ref(&direction)
+                        )
+                        .unwrap()
+                        .tangents,
+                        vec![value(&expected_jvp)]
+                    );
+                    let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                    assert_eq!(
+                        vjp_jaxpr_multi(
+                            &program,
+                            std::slice::from_ref(&input),
+                            std::slice::from_ref(&seed)
+                        )
+                        .unwrap(),
+                        vec![value(&expected_vjp)]
+                    );
+                    assert_eq!(
+                        fj_interpreters::eval_jaxpr(&pullback, &[input, seed]).unwrap(),
+                        vec![value(&expected_vjp)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_handle_nan_empty_and_scalar_inputs() {
+        for primitive in [Primitive::Cummax, Primitive::Cummin] {
+            let equation = multi_ad_equation(primitive, &[0], &[1]);
+            let program = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+            let input = Value::vector_f64(&[1., f64::NAN, 2.]).unwrap();
+            let direction = Value::vector_f64(&[3., 5., 7.]).unwrap();
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&pushforward, &[input.clone(), direction.clone()])
+                    .unwrap();
+            assert_eq!(outputs[1], Value::vector_f64(&[3., 0., 0.]).unwrap());
+            assert_eq!(
+                jvp(&program, std::slice::from_ref(&input), &[direction])
+                    .unwrap()
+                    .tangents,
+                vec![Value::vector_f64(&[3., 0., 0.]).unwrap()]
+            );
+            let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let seed = Value::vector_f64(&[1.; 3]).unwrap();
+            assert_eq!(
+                vjp_jaxpr_multi(
+                    &program,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&seed)
+                )
+                .unwrap(),
+                vec![Value::vector_f64(&[1., 0., 0.]).unwrap()]
+            );
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&pullback, &[input, seed]).unwrap(),
+                vec![Value::vector_f64(&[1., 0., 0.]).unwrap()]
+            );
+            for input in [
+                Value::scalar_f32(2.),
+                shaped_ad_value(DType::F32, &[2, 0, 3], &[]),
+                shaped_ad_value(DType::F64, &[0, 3], &[]),
+            ] {
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&pushforward, &[input.clone(), input.clone()])
+                        .unwrap();
+                assert_eq!(outputs[1], input);
+                let pullback = build_vjp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&pullback, &[input.clone(), input.clone()])
+                        .unwrap(),
+                    vec![input]
+                );
+            }
+            let integer = Value::vector_i64(&[1, 3, 2]).unwrap();
+            let avals = symbolic_input_avals(std::slice::from_ref(&integer));
+            let pushforward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let outputs =
+                fj_interpreters::eval_jaxpr(&pushforward, &[integer.clone(), integer.clone()])
+                    .unwrap();
+            assert_eq!(outputs[1], zeros_like(&integer));
+            assert_eq!(
+                jvp(
+                    &program,
+                    std::slice::from_ref(&integer),
+                    std::slice::from_ref(&integer)
+                )
+                .unwrap()
+                .tangents,
+                vec![zeros_like(&integer)]
+            );
+            assert!(build_jvp_jaxpr(&program).is_err());
+            assert!(build_vjp_jaxpr(&program, &[0]).is_err());
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_have_exact_higher_derivatives_at_ties() {
+        for primitive in [Primitive::Cummax, Primitive::Cummin] {
+            let program = Jaxpr::new(
+                vec![VarId(0)],
+                vec![],
+                vec![VarId(3)],
+                vec![
+                    multi_ad_equation(primitive, &[0], &[1]),
+                    multi_ad_equation(Primitive::Square, &[1], &[2]),
+                    multi_ad_equation(Primitive::ReduceSum, &[2], &[3]),
+                ],
+            );
+            // At equal inputs the prefix Jacobian is [[1, 0], [1/2, 1/2]].
+            // For the sum of squared prefixes, H = 2 J^T J exactly.
+            for dtype in [DType::F32, DType::F64] {
+                let input = shaped_ad_value(dtype, &[2], &[2., 2.]);
+                let direction = shaped_ad_value(dtype, &[2], &[2., 4.]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let gradient = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&gradient, std::slice::from_ref(&input)).unwrap(),
+                    vec![shaped_ad_value(dtype, &[2], &[6., 2.])]
+                );
+                let hvp = build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&hvp, &[input, direction]).unwrap(),
+                    vec![shaped_ad_value(dtype, &[2], &[7., 3.])]
+                );
+            }
+            assert_eq!(
+                symbolic_hessian_jaxpr(&program, &[Value::vector_f64(&[2., 2.]).unwrap()]).unwrap(),
+                shaped_ad_value(DType::F64, &[2, 2], &[2.5, 0.5, 0.5, 0.5])
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_cumulative_extrema_graph_growth_is_logarithmic_and_axes_are_checked() {
+        for length in [3, 31, 1025, 65537] {
+            let aval = AbstractValue {
+                dtype: DType::F32,
+                shape: Shape {
+                    dims: vec![2, length, 3],
+                },
+            };
+            let params = axis_params("1", true);
+            let program = cumulative_extremum_program(Primitive::Cummax, &aval, &params).unwrap();
+            let levels = (u32::BITS - length.leading_zeros()) as usize;
+            assert!(program.equations.len() <= 16 * levels + 3);
+            let mut equation = multi_ad_equation(Primitive::Cummax, &[0], &[1]);
+            equation.params = params;
+            let original = Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+            let forward =
+                build_jvp_jaxpr_with_avals(&original, std::slice::from_ref(&aval)).unwrap();
+            let reverse =
+                build_vjp_jaxpr_with_avals(&original, &[0], std::slice::from_ref(&aval)).unwrap();
+            assert!(forward.equations.len() <= 256 * levels);
+            assert!(reverse.equations.len() <= 256 * levels);
+            for invalid_axis in ["3", "-4", "not-an-axis"] {
+                let params = axis_params(invalid_axis, false);
+                assert!(cumulative_extremum_program(Primitive::Cummax, &aval, &params).is_err());
+            }
+        }
+        let input = shaped_ad_value(DType::F64, &[2, 2], &[1., 2., 3., 4.]);
+        let wrong_shape = Value::vector_f64(&[1.; 4]).unwrap();
+        assert!(
+            evaluate_cumulative_extremum_derivative(
+                Primitive::Cummax,
+                &input,
+                &wrong_shape,
+                &axis_params("0", false),
+                false,
+            )
+            .is_err()
         );
     }
 
@@ -44820,15 +45284,19 @@ mod tests {
             Value::Scalar(fj_core::Literal::F32Bits(_))
         ));
 
-        // Non-differentiable scalars keep legacy F64 widening (AD
-        // convention: gradients of discrete inputs are F64 zeros).
+        // Boolean cotangents keep the legacy eager convention. Unsigned
+        // integer placeholders preserve their dtype, matching staged AD.
         assert!(matches!(
             super::zeros_like(&Value::Scalar(fj_core::Literal::Bool(true))),
             Value::Scalar(fj_core::Literal::F64Bits(_))
         ));
         assert!(matches!(
             super::zeros_like(&Value::Scalar(fj_core::Literal::U32(5))),
-            Value::Scalar(fj_core::Literal::F64Bits(_))
+            Value::Scalar(fj_core::Literal::U32(0))
+        ));
+        assert!(matches!(
+            super::zeros_like(&Value::Scalar(fj_core::Literal::U64(u64::MAX))),
+            Value::Scalar(fj_core::Literal::U64(0))
         ));
 
         // Tensor arm — Complex64 must stay Complex64 (regression for the

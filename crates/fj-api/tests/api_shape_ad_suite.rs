@@ -98,6 +98,74 @@ fn symbolic_structural_ad_composes_tile_and_select_n_with_jit_vmap_and_hvp() {
 }
 
 #[test]
+fn symbolic_cumulative_extrema_ad_composes_with_jit_vmap_and_exact_hvp() {
+    let check = |actual: Vec<Value>, expected: Value| {
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].dtype(), expected.dtype());
+        assert_eq!(
+            actual[0].as_tensor().unwrap().shape,
+            expected.as_tensor().unwrap().shape,
+        );
+        assert_eq!(numbers(&actual[0]), numbers(&expected));
+    };
+    for dtype in [DType::F32, DType::F64] {
+        for maximum in [true, false] {
+            let sign = if maximum { 1.0 } else { -1.0 };
+            let signed = |shape: &[u32], values: &[f64]| {
+                tensor(
+                    dtype,
+                    shape,
+                    &values.iter().map(|value| sign * value).collect::<Vec<_>>(),
+                )
+            };
+            let input = signed(&[4], &[1., 3., 2., 4.]);
+            let program = fj_api::trace_jaxpr_for_values(
+                |inputs| {
+                    let prefixes = if maximum {
+                        inputs[0].cummax(Some(0), false)?
+                    } else {
+                        inputs[0].cummin(Some(0), false)?
+                    };
+                    Ok(vec![prefixes.square()?.reduce_sum(None)?])
+                },
+                std::slice::from_ref(&input),
+            )
+            .unwrap();
+            let avals = input_avals(std::slice::from_ref(&input));
+            let gradient = grad(program.clone())
+                .to_grad_jaxpr_with_avals(&avals)
+                .unwrap();
+            let compiled = jit(gradient.clone());
+            check(
+                compiled.call(vec![input.clone()]).unwrap(),
+                signed(&[4], &[2., 12., 0., 8.]),
+            );
+            // The compiled derivative must follow new prefix winners at
+            // runtime, including balanced tie weights in the mapped row.
+            check(
+                compiled
+                    .call(vec![signed(&[4], &[4., 2., 3., 1.])])
+                    .unwrap(),
+                signed(&[4], &[32., 0., 0., 0.]),
+            );
+            check(
+                fj_api::vmap(gradient)
+                    .call(vec![signed(&[2, 4], &[1., 3., 2., 4., 2., 2., 1., 2.])])
+                    .unwrap(),
+                signed(&[2, 4], &[2., 12., 0., 8., 9., 5., 0., 2.]),
+            );
+            let hvp = fj_api::build_hvp_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            check(
+                jit(hvp)
+                    .call(vec![input, tensor(dtype, &[4], &[3., 5., 7., 11.])])
+                    .unwrap(),
+                tensor(dtype, &[4], &[6., 20., 0., 22.]),
+            );
+        }
+    }
+}
+
+#[test]
 fn traced_qr_derivatives_compose_with_jit_vmap_and_exact_hvp() {
     for (dtype, shape) in [
         (DType::F32, [3, 2]),
