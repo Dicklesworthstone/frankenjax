@@ -847,7 +847,10 @@ mod tests {
         ] {
             let mut ledger = fj_core::TraceTransformLedger::new(program.clone());
             for (index, transform) in transforms.into_iter().enumerate() {
-                ledger.push_transform(transform, format!("empty-while-{index}"));
+                ledger.push_transform(
+                    transform,
+                    format!("empty-while-{}-{index}", transform.as_str()),
+                );
             }
             let response = crate::dispatch(crate::DispatchRequest {
                 mode: fj_core::CompatibilityMode::Strict,

@@ -12368,6 +12368,35 @@ assert traces == ['add', 'sub']
 assert run(p, fj.asarray([1., 1.])).weight.tolist() == [3., 4.]
 assert traces == ['add', 'sub']
 
+# Registered dataclasses must cross the explicit checkpoint region in both
+# primal and derivative traces without dropping their static metadata.
+@fj.checkpoint
+def rematerialized_layer(model, inputs):
+    projected = model.weight * inputs
+    result = projected + model.bias if model.operation == 'add' else projected - model.bias
+    return Model(result, model.bias, model.operation)
+
+checkpoint_inputs = fj.asarray([4., 5.])
+checkpoint_output = fj.jit(rematerialized_layer)(p, checkpoint_inputs)
+assert isinstance(checkpoint_output, Model) and checkpoint_output.operation == 'add'
+assert checkpoint_output.weight.tolist() == [9., 16.] and checkpoint_output.bias.item() == 1.
+checkpoint_gradient = fj.jit(fj.grad(
+    lambda model: rematerialized_layer(model, checkpoint_inputs).weight.square().sum()
+))(p)
+assert isinstance(checkpoint_gradient, Model) and checkpoint_gradient.operation == 'add'
+assert checkpoint_gradient.weight.tolist() == [72., 160.] and checkpoint_gradient.bias.item() == 50.
+checkpoint_direction = Model(fj.asarray([1., 1.]), fj.asarray(2.))
+checkpoint_primal, checkpoint_tangent = fj.jit(
+    lambda model, direction: fj.jvp(
+        lambda argument: rematerialized_layer(argument, checkpoint_inputs),
+        (model,), (direction,)
+    )
+)(p, checkpoint_direction)
+assert isinstance(checkpoint_primal, Model) and isinstance(checkpoint_tangent, Model)
+assert checkpoint_primal.operation == checkpoint_tangent.operation == 'add'
+assert checkpoint_primal.weight.tolist() == [9., 16.] and checkpoint_primal.bias.item() == 1.
+assert checkpoint_tangent.weight.tolist() == [6., 7.] and checkpoint_tangent.bias.item() == 2.
+
 class Metadata:
     def __init__(self, value): self.value = value
     def __hash__(self): return 0
@@ -12431,7 +12460,7 @@ assert isinstance(gradient, Params) and gradient.tag == 'linear'
 assert gradient.weight.tolist() == [72., 160.] and gradient.bias.item() == 50.
 _, push = fj.jvp(lambda model: model.weight * model.bias, (p,), (Params(fj.asarray([1., 1.]), fj.asarray(2.)),))
 assert push.tolist() == [5., 7.]
-_, pull = fj.vjp(lambda model: model.weight * model.bias, p)
+_, pull = fj.vjp(lambda model: model.weight * model.bias, (p,))
 adjoint, = pull(fj.asarray([2., 4.]))
 assert isinstance(adjoint, Params) and adjoint.weight.tolist() == [2., 4.] and adjoint.bias.item() == 16.
 
