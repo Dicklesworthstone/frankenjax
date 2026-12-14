@@ -6274,6 +6274,9 @@ fn primitive_pullback(
                 _ => Ok(vec![zeros_like(&inputs[0])]),
             }
         }
+        Primitive::Sort if inputs.len() > 1 => {
+            evaluate_selection_derivative(primitive, inputs, output_values, gs, params, true)
+        }
         Primitive::Sort => {
             // VJP of sort: unsort the gradient using the argsort permutation.
             // Must respect the `axis` parameter — sort operates along a specific axis.
@@ -6419,7 +6422,11 @@ fn primitive_pullback(
                     }
                     let axis_size = input_t.shape.dims[input_rank - 1] as usize;
                     let k = g_t.shape.dims[g_t.shape.rank() - 1] as usize;
-                    let n_slices = input_t.elements.len() / axis_size;
+                    let n_slices = if axis_size == 0 {
+                        0
+                    } else {
+                        input_t.elements.len() / axis_size
+                    };
                     let idx_vals: Vec<i64> = idx_t
                         .elements
                         .iter()
@@ -12625,7 +12632,11 @@ fn jvp_rule(
                     }
                     let axis_size = p_t.shape.dims[rank - 1] as usize;
                     let k = idx_t.shape.dims[idx_t.shape.rank() - 1] as usize;
-                    let n_slices = p_t.elements.len() / axis_size;
+                    let n_slices = if axis_size == 0 {
+                        0
+                    } else {
+                        p_t.elements.len() / axis_size
+                    };
                     let idx_vals: Vec<i64> = idx_t
                         .elements
                         .iter()
@@ -12904,6 +12915,14 @@ fn jvp_rule_multi(
     params: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, AdError> {
     match primitive {
+        Primitive::Sort | Primitive::TopK => evaluate_selection_derivative(
+            primitive,
+            primals,
+            primal_outputs,
+            tangents,
+            params,
+            false,
+        ),
         Primitive::Split => {
             let tangent = tangents.first().ok_or(AdError::InputArity {
                 expected: 1,
@@ -15584,6 +15603,361 @@ fn symbolic_scatter_mode(params: &BTreeMap<String, String>) -> Result<&str, AdEr
     }
 }
 
+struct SymbolicSelectionPlan {
+    inputs: Vec<AbstractValue>,
+    output_shape: Shape,
+    axis: Option<usize>,
+    flat_len: u32,
+    num_keys: usize,
+}
+
+fn symbolic_selection_plan(
+    equation: &Equation,
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<SymbolicSelectionPlan, AdError> {
+    let avals = var_avals.ok_or_else(|| {
+        AdError::EvalFailed(format!(
+            "symbolic {} derivatives require input shapes; use an AD builder with_avals",
+            equation.primitive.as_str()
+        ))
+    })?;
+    let top_k = equation.primitive == Primitive::TopK;
+    if equation.inputs.is_empty()
+        || (top_k && (equation.inputs.len() != 1 || equation.outputs.len() != 2))
+        || (!top_k && equation.inputs.len() != equation.outputs.len())
+    {
+        return Err(AdError::UnsupportedPrimitive(equation.primitive));
+    }
+    let inputs = equation
+        .inputs
+        .iter()
+        .map(|atom| symbolic_atom_aval(atom, avals))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shape = &inputs[0].shape;
+    let rank = shape.rank();
+    let num_keys = equation
+        .params
+        .get("num_keys")
+        .map(|raw| {
+            raw.trim()
+                .parse::<usize>()
+                .map_err(|_| AdError::EvalFailed(format!("invalid sort num_keys: {raw:?}")))
+        })
+        .transpose()?
+        .unwrap_or(1);
+    if !top_k && (num_keys == 0 || num_keys > inputs.len()) {
+        return Err(AdError::EvalFailed(format!(
+            "sort num_keys={num_keys} must be in 1..={}",
+            inputs.len()
+        )));
+    }
+    let axis = if rank == 0 {
+        if top_k {
+            return Err(AdError::EvalFailed(
+                "top_k operand must have at least one dimension".to_owned(),
+            ));
+        }
+        None
+    } else if top_k {
+        Some(rank - 1)
+    } else {
+        let raw_axis = equation
+            .params
+            .get("axis")
+            .map(|raw| {
+                raw.trim()
+                    .parse::<i64>()
+                    .map_err(|_| AdError::EvalFailed(format!("invalid sort axis: {raw:?}")))
+            })
+            .transpose()?
+            .unwrap_or(rank as i64 - 1);
+        let axis = if raw_axis < 0 {
+            raw_axis + rank as i64
+        } else {
+            raw_axis
+        };
+        if axis < 0 || axis as usize >= rank {
+            return Err(AdError::EvalFailed(format!(
+                "sort axis {raw_axis} out of bounds for rank {rank}"
+            )));
+        }
+        Some(axis as usize)
+    };
+    let flat_len = if shape.dims.contains(&0) {
+        0
+    } else {
+        shape
+            .dims
+            .iter()
+            .try_fold(1u32, |size, &dimension| size.checked_mul(dimension))
+            .ok_or_else(|| {
+                AdError::EvalFailed(
+                    "symbolic selection operand exceeds the flattened dimension range".to_owned(),
+                )
+            })?
+    };
+    let output_shape = symbolic_atom_aval(&Atom::Var(equation.outputs[0]), avals)?.shape;
+    Ok(SymbolicSelectionPlan {
+        inputs,
+        output_shape,
+        axis,
+        flat_len,
+        num_keys,
+    })
+}
+
+/// Convert per-axis selection indices to exact row-major offsets. The generated
+/// integer IR uses O(rank) equations with index tensors of output size, including
+/// for strided axes. No floating-point conversion or dense permutation matrix is
+/// involved, so selection also preserves low-precision and complex payloads.
+fn emit_symbolic_selection_indices(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    plan: &SymbolicSelectionPlan,
+    axis: usize,
+) -> VarId {
+    let shape_string = plan
+        .output_shape
+        .dims
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let iota_params = |dimension: usize| {
+        BTreeMap::from([
+            ("shape".to_owned(), shape_string.clone()),
+            ("dimension".to_owned(), dimension.to_string()),
+            ("dtype".to_owned(), "I64".to_owned()),
+        ])
+    };
+    let permutation = if equation.primitive == Primitive::TopK {
+        equation.outputs[1]
+    } else if plan.num_keys == 1 {
+        builder.emit_unary_params(
+            Primitive::Argsort,
+            equation.inputs[0].clone(),
+            equation.params.clone(),
+        )
+    } else {
+        // Sort the original lexicographic keys with an index payload. Using
+        // the actual primitive retains its stable tie and NaN ordering.
+        let positions = builder.emit(
+            Primitive::BroadcastedIota,
+            SmallVec::new(),
+            iota_params(axis),
+        );
+        let mut inputs = SmallVec::from_vec(equation.inputs[..plan.num_keys].to_vec());
+        inputs.push(Atom::Var(positions));
+        let outputs: SmallVec<[VarId; 2]> =
+            (0..inputs.len()).map(|_| builder.fresh_var()).collect();
+        let permutation = outputs[plan.num_keys];
+        builder.equations.push(Equation {
+            primitive: Primitive::Sort,
+            inputs,
+            outputs,
+            params: equation.params.clone(),
+            sub_jaxprs: Vec::new(),
+            effects: Vec::new(),
+        });
+        permutation
+    };
+    let mut stride = 1u32;
+    let mut offsets = None;
+    for (dimension, &size) in plan.inputs[0].shape.dims.iter().enumerate().rev() {
+        if dimension == axis || size > 1 {
+            let coordinate = if dimension == axis {
+                permutation
+            } else {
+                builder.emit(
+                    Primitive::BroadcastedIota,
+                    SmallVec::new(),
+                    iota_params(dimension),
+                )
+            };
+            let scaled = if stride == 1 {
+                coordinate
+            } else {
+                builder.emit_binary(
+                    Primitive::Mul,
+                    Atom::Var(coordinate),
+                    Atom::Lit(Literal::I64(i64::from(stride))),
+                )
+            };
+            offsets = Some(match offsets {
+                Some(previous) => {
+                    builder.emit_binary(Primitive::Add, Atom::Var(previous), Atom::Var(scaled))
+                }
+                None => scaled,
+            });
+        }
+        // symbolic_selection_plan has already checked the full product.
+        stride *= size;
+    }
+    offsets.unwrap_or(permutation)
+}
+
+fn emit_symbolic_selection_jvp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    tangents: &[Atom],
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<VarId>, AdError> {
+    let plan = symbolic_selection_plan(equation, var_avals)?;
+    let empty = plan.output_shape.dims.contains(&0);
+    let indices = plan
+        .axis
+        .filter(|_| !empty)
+        .map(|axis| emit_symbolic_selection_indices(builder, equation, &plan, axis));
+    let mut outputs = Vec::with_capacity(equation.outputs.len());
+    for (index, input) in plan.inputs.iter().enumerate() {
+        let tangent = if empty || is_non_differentiable_dtype(input.dtype) {
+            builder.emit_zeros_like(Atom::Var(equation.outputs[index]))
+        } else if let Some(indices) = indices {
+            let flat = builder.emit_unary_params(
+                Primitive::Reshape,
+                tangents[index].clone(),
+                BTreeMap::from([("new_shape".to_owned(), plan.flat_len.to_string())]),
+            );
+            builder.emit_binary_params(
+                Primitive::Gather,
+                Atom::Var(flat),
+                Atom::Var(indices),
+                BTreeMap::from([("slice_sizes".to_owned(), "1".to_owned())]),
+            )
+        } else {
+            builder.emit_unary(Primitive::Copy, tangents[index].clone())
+        };
+        outputs.push(tangent);
+    }
+    if equation.primitive == Primitive::TopK {
+        outputs.push(builder.emit_zeros_like(Atom::Var(equation.outputs[1])));
+    }
+    Ok(outputs)
+}
+
+fn emit_symbolic_selection_vjp(
+    builder: &mut SymbolicJaxprBuilder,
+    equation: &Equation,
+    cotangents: &[Option<VarId>],
+    need_input: &[bool],
+    var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+) -> Result<Vec<Option<VarId>>, AdError> {
+    let plan = symbolic_selection_plan(equation, var_avals)?;
+    let mut result = vec![None; plan.inputs.len()];
+    let active = |index: usize| {
+        need_input[index]
+            && cotangents[index].is_some()
+            && !is_non_differentiable_dtype(plan.inputs[index].dtype)
+    };
+    if !(0..plan.inputs.len()).any(active) {
+        return Ok(result);
+    }
+    let empty = plan.output_shape.dims.contains(&0);
+    let indices = plan
+        .axis
+        .filter(|_| !empty)
+        .map(|axis| emit_symbolic_selection_indices(builder, equation, &plan, axis));
+    for (index, gradient) in result.iter_mut().enumerate() {
+        if !active(index) {
+            continue;
+        }
+        let Some(cotangent) = cotangents[index] else {
+            continue;
+        };
+        *gradient = Some(if empty {
+            builder.emit_zeros_like(equation.inputs[index].clone())
+        } else if let Some(indices) = indices {
+            let zero = builder.emit_zeros_like(equation.inputs[index].clone());
+            let flat = builder.emit_unary_params(
+                Primitive::Reshape,
+                Atom::Var(zero),
+                BTreeMap::from([("new_shape".to_owned(), plan.flat_len.to_string())]),
+            );
+            // Sort and top-k produce distinct indices within each slice;
+            // row-major offsets also distinguish slices. Overwrite preserves
+            // the cotangent's signed zeros, unlike addition into a zero base.
+            let scattered = builder.emit(
+                Primitive::Scatter,
+                smallvec::smallvec![Atom::Var(flat), Atom::Var(indices), Atom::Var(cotangent)],
+                BTreeMap::from([("mode".to_owned(), "overwrite".to_owned())]),
+            );
+            builder.emit_binary_params(
+                Primitive::Reshape,
+                Atom::Var(scattered),
+                equation.inputs[index].clone(),
+                BTreeMap::from([("like".to_owned(), "true".to_owned())]),
+            )
+        } else {
+            builder.emit_unary(Primitive::Copy, Atom::Var(cotangent))
+        });
+    }
+    Ok(result)
+}
+
+/// Eager multi-output sorting uses the same permutation rules as staged AD.
+/// Retaining supplied primal results also lets TopK route its value tangent
+/// without repeating selection, while its integer index tangent stays zero.
+fn evaluate_selection_derivative(
+    primitive: Primitive,
+    inputs: &[Value],
+    outputs: &[Value],
+    seeds: &[Value],
+    params: &BTreeMap<String, String>,
+    reverse: bool,
+) -> Result<Vec<Value>, AdError> {
+    require_input_arity(seeds, if reverse { outputs.len() } else { inputs.len() })?;
+    let arguments = [inputs, outputs, seeds].concat();
+    let avals = symbolic_input_avals(&arguments)
+        .into_iter()
+        .enumerate()
+        .map(|(index, aval)| (VarId(index as u32), aval))
+        .collect::<BTreeMap<_, _>>();
+    let equation = Equation {
+        primitive,
+        inputs: (0..inputs.len())
+            .map(|index| Atom::Var(VarId(index as u32)))
+            .collect(),
+        outputs: (inputs.len()..inputs.len() + outputs.len())
+            .map(|index| VarId(index as u32))
+            .collect(),
+        params: params.clone(),
+        sub_jaxprs: Vec::new(),
+        effects: Vec::new(),
+    };
+    let mut builder = SymbolicJaxprBuilder::new(arguments.len() as u32);
+    let seed_start = inputs.len() + outputs.len();
+    let outvars = if reverse {
+        let cotangents = (seed_start..arguments.len())
+            .map(|index| Some(VarId(index as u32)))
+            .collect::<Vec<_>>();
+        emit_symbolic_selection_vjp(
+            &mut builder,
+            &equation,
+            &cotangents,
+            &vec![true; inputs.len()],
+            Some(&avals),
+        )?
+        .into_iter()
+        .enumerate()
+        .map(|(index, gradient)| {
+            gradient.unwrap_or_else(|| builder.emit_zeros_like(equation.inputs[index].clone()))
+        })
+        .collect()
+    } else {
+        let tangents = (seed_start..arguments.len())
+            .map(|index| Atom::Var(VarId(index as u32)))
+            .collect::<Vec<_>>();
+        emit_symbolic_selection_jvp(&mut builder, &equation, &tangents, Some(&avals))?
+    };
+    let program = Jaxpr::new(
+        (0..arguments.len() as u32).map(VarId).collect(),
+        Vec::new(),
+        outvars,
+        builder.equations,
+    );
+    forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
+}
+
 fn symbolic_scatter_index_mode(params: &BTreeMap<String, String>) -> Result<&str, AdError> {
     let mode = params
         .get("index_mode")
@@ -16954,6 +17328,10 @@ fn emit_symbolic_jvp_equation(
     let p = |i: usize| p_in[i].clone();
     let t = |i: usize| t_in[i].clone();
 
+    if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
+        return emit_symbolic_selection_jvp(builder, eqn, &t_in, var_avals);
+    }
+
     if eqn.primitive == Primitive::Det {
         let cofactors = emit_symbolic_det_cofactors(builder, eqn, var_avals)?;
         let product = builder.emit_binary(Primitive::Mul, Atom::Var(cofactors), t(0));
@@ -18082,6 +18460,10 @@ fn emit_symbolic_vjp_outputs(
             expected_at_least: p_out.len(),
             actual: output_cotangents.len(),
         });
+    }
+
+    if matches!(eqn.primitive, Primitive::Sort | Primitive::TopK) {
+        return emit_symbolic_selection_vjp(builder, eqn, output_cotangents, need_input, var_avals);
     }
 
     if eqn.primitive == Primitive::Slogdet {
@@ -22754,6 +23136,361 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn symbolic_selection_sort_routes_stable_ties_on_strided_and_negative_axes() {
+        let cases = [
+            (
+                vec![2, 3],
+                "-1",
+                false,
+                [20., 10., 30., 60., 40., 50.],
+                [2., 1., 3., 5., 6., 4.],
+            ),
+            (
+                vec![2, 3],
+                "1",
+                true,
+                [10., 30., 20., 40., 50., 60.],
+                [1., 3., 2., 4., 5., 6.],
+            ),
+            (
+                vec![2, 3],
+                "0",
+                false,
+                [40., 20., 60., 10., 50., 30.],
+                [4., 2., 6., 1., 5., 3.],
+            ),
+            (
+                vec![2, 3],
+                "0",
+                true,
+                [10., 50., 30., 40., 20., 60.],
+                [1., 5., 3., 4., 2., 6.],
+            ),
+            (
+                vec![1, 2, 3],
+                "1",
+                false,
+                [40., 20., 60., 10., 50., 30.],
+                [4., 2., 6., 1., 5., 3.],
+            ),
+        ];
+        for dtype in [DType::F32, DType::F64] {
+            for (shape, axis, descending, expected_jvp, expected_vjp) in &cases {
+                let mut sort = multi_ad_equation(Primitive::Sort, &[1], &[2]);
+                sort.params = BTreeMap::from([
+                    ("axis".to_owned(), (*axis).to_owned()),
+                    ("descending".to_owned(), descending.to_string()),
+                ]);
+                let f = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(2)], vec![sort]);
+                let input = shaped_ad_value(dtype, shape, &[3., 1., 3., 2., 2., 0.]);
+                let direction = shaped_ad_value(dtype, shape, &[10., 20., 30., 40., 50., 60.]);
+                let cotangent = shaped_ad_value(dtype, shape, &[1., 2., 3., 4., 5., 6.]);
+                let avals = symbolic_input_avals(std::slice::from_ref(&input));
+                let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+                forward.validate_well_formed().unwrap();
+                let outputs =
+                    fj_interpreters::eval_jaxpr(&forward, &[input.clone(), direction]).unwrap();
+                assert_eq!(outputs[1], shaped_ad_value(dtype, shape, expected_jvp));
+                let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+                reverse.validate_well_formed().unwrap();
+                assert_eq!(
+                    fj_interpreters::eval_jaxpr(&reverse, &[input, cotangent]).unwrap(),
+                    vec![shaped_ad_value(dtype, shape, expected_vjp)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_selection_topk_batches_route_values_and_ignore_index_tangents() {
+        for dtype in [DType::F32, DType::F64] {
+            let mut selection = multi_ad_equation(Primitive::TopK, &[1], &[2, 3]);
+            selection.params.insert("k".to_owned(), "2".to_owned());
+            let f = Jaxpr::new(
+                vec![VarId(1)],
+                vec![],
+                vec![VarId(2), VarId(3)],
+                vec![selection],
+            );
+            let input = shaped_ad_value(dtype, &[2, 4], &[3., 1., 3., 2., 0., 5., 4., 5.]);
+            let direction = shaped_ad_value(dtype, &[2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let eager = jvp(
+                &f,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&direction),
+            )
+            .unwrap();
+            let (_, linearized) = linearize_jaxpr(&f, std::slice::from_ref(&input)).unwrap();
+            assert_eq!(
+                linearized
+                    .pushforward(std::slice::from_ref(&direction))
+                    .unwrap(),
+                eager.tangents
+            );
+            let outputs =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), direction]).unwrap();
+            assert_eq!(
+                outputs[2],
+                shaped_ad_value(dtype, &[2, 2], &[1., 3., 6., 8.])
+            );
+            assert_eq!(outputs[3], zeros_like(&outputs[1]));
+            assert_eq!(outputs[2..], eager.tangents);
+            let cotangent = shaped_ad_value(dtype, &[2, 2], &[10., 20., 30., 40.]);
+            let index_seed = Value::Tensor(
+                TensorValue::new_i64_values(Shape { dims: vec![2, 2] }, vec![99; 4]).unwrap(),
+            );
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let expected = vec![shaped_ad_value(
+                dtype,
+                &[2, 4],
+                &[10., 0., 20., 0., 0., 30., 0., 40.],
+            )];
+            assert_eq!(
+                vjp_jaxpr_multi(
+                    &f,
+                    std::slice::from_ref(&input),
+                    &[cotangent.clone(), index_seed.clone()]
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&reverse, &[input, cotangent, index_seed]).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_selection_multikey_sort_preserves_complex_payload_and_integer_keys() {
+        let complex = |values: &[(f32, f32)]| {
+            Value::Tensor(
+                TensorValue::new(
+                    DType::Complex64,
+                    Shape::vector(values.len() as u32),
+                    values
+                        .iter()
+                        .map(|&(re, im)| Literal::from_complex64(re, im))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let mut sort = multi_ad_equation(Primitive::Sort, &[1, 2, 3], &[4, 5, 6]);
+        sort.params.insert("num_keys".to_owned(), "2".to_owned());
+        let f = Jaxpr::new(
+            vec![VarId(1), VarId(2), VarId(3)],
+            vec![],
+            vec![VarId(4), VarId(5), VarId(6)],
+            vec![sort],
+        );
+        let inputs = vec![
+            Value::vector_f64(&[1., 1., 0., 1.]).unwrap(),
+            Value::vector_i64(&[2, 1, 9, 1]).unwrap(),
+            complex(&[(1., 1.), (2., -1.), (3., 2.), (4., -2.)]),
+        ];
+        let directions = vec![
+            Value::vector_f64(&[10., 20., 30., 40.]).unwrap(),
+            Value::vector_i64(&[42; 4]).unwrap(),
+            complex(&[(10., 1.), (20., -1.), (30., 2.), (-0., -2.)]),
+        ];
+        let avals = symbolic_input_avals(&inputs);
+        let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+        let eager = jvp(&f, &inputs, &directions).unwrap();
+        let (_, linearized) = linearize_jaxpr(&f, &inputs).unwrap();
+        assert_eq!(linearized.pushforward(&directions).unwrap(), eager.tangents);
+        let outputs =
+            fj_interpreters::eval_jaxpr(&forward, &[inputs.clone(), directions].concat()).unwrap();
+        assert_eq!(outputs[3..], eager.tangents);
+        assert_eq!(
+            outputs[3],
+            Value::vector_f64(&[30., 20., 40., 10.]).unwrap()
+        );
+        assert_eq!(outputs[4], Value::vector_i64(&[0; 4]).unwrap());
+        assert_eq!(
+            outputs[5],
+            complex(&[(30., 2.), (20., -1.), (-0., -2.), (10., 1.)])
+        );
+        let seeds = vec![
+            Value::vector_f64(&[1., 2., 3., 4.]).unwrap(),
+            Value::vector_i64(&[99; 4]).unwrap(),
+            complex(&[(5., 1.), (6., -1.), (7., 2.), (-0., -2.)]),
+        ];
+        let reverse = build_vjp_jaxpr_with_avals(&f, &[0, 1, 2], &avals).unwrap();
+        let expected = vec![
+            Value::vector_f64(&[4., 2., 1., 3.]).unwrap(),
+            Value::vector_i64(&[0; 4]).unwrap(),
+            complex(&[(-0., -2.), (6., -1.), (5., 1.), (7., 2.)]),
+        ];
+        assert_eq!(vjp_jaxpr_multi(&f, &inputs, &seeds).unwrap(), expected);
+        assert_eq!(
+            fj_interpreters::eval_jaxpr(&reverse, &[inputs, seeds].concat()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn symbolic_selection_higher_order_ranking_loss_is_exact() {
+        for primitive in [Primitive::Sort, Primitive::TopK] {
+            let mut selection = multi_ad_equation(
+                primitive,
+                &[1],
+                if primitive == Primitive::Sort {
+                    &[2]
+                } else {
+                    &[2, 3]
+                },
+            );
+            selection
+                .params
+                .insert("descending".to_owned(), "true".to_owned());
+            if primitive == Primitive::TopK {
+                selection.params.insert("k".to_owned(), "2".to_owned());
+            }
+            let f = Jaxpr::new(
+                vec![VarId(1)],
+                vec![],
+                vec![VarId(5)],
+                vec![
+                    selection,
+                    multi_ad_equation(Primitive::Square, &[2], &[4]),
+                    multi_ad_equation(Primitive::ReduceSum, &[4], &[5]),
+                ],
+            );
+            let input = Value::vector_f64(&[3., 1., 2.]).unwrap();
+            let direction = Value::vector_f64(&[2., 4., 6.]).unwrap();
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let grad = build_grad_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            let expected = if primitive == Primitive::Sort {
+                [6., 2., 4.]
+            } else {
+                [6., 0., 4.]
+            };
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&grad, std::slice::from_ref(&input)).unwrap(),
+                vec![Value::vector_f64(&expected).unwrap()]
+            );
+            let hvp = build_hvp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            hvp.validate_well_formed().unwrap();
+            let expected = if primitive == Primitive::Sort {
+                [4., 8., 12.]
+            } else {
+                [4., 0., 12.]
+            };
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(&hvp, &[input, direction]).unwrap(),
+                vec![Value::vector_f64(&expected).unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_selection_handles_empty_axes_zero_k_and_scalar_sort() {
+        for (dims, k) in [(vec![2, 0], 0), (vec![0, 3], 2), (vec![2, 3], 0)] {
+            let mut selection = multi_ad_equation(Primitive::TopK, &[1], &[2, 3]);
+            selection.params.insert("k".to_owned(), k.to_string());
+            let f = Jaxpr::new(
+                vec![VarId(1)],
+                vec![],
+                vec![VarId(2), VarId(3)],
+                vec![selection],
+            );
+            let count = dims.iter().product::<u32>() as usize;
+            let input = shaped_ad_value(DType::F32, &dims, &vec![1.; count]);
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let out =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), input.clone()]).unwrap();
+            assert_eq!(out[2], zeros_like(&out[0]));
+            assert_eq!(out[3], zeros_like(&out[1]));
+            assert_eq!(
+                jvp(
+                    &f,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&input)
+                )
+                .unwrap()
+                .tangents,
+                out[2..]
+            );
+            assert_eq!(
+                jvp_rule(
+                    Primitive::TopK,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&input),
+                    &f.equations[0].params
+                )
+                .unwrap(),
+                out[2]
+            );
+            assert_eq!(
+                vjp_jaxpr_multi(&f, std::slice::from_ref(&input), &out[..2]).unwrap(),
+                vec![zeros_like(&input)]
+            );
+            let reverse = build_vjp_jaxpr_with_avals(&f, &[0], &avals).unwrap();
+            assert_eq!(
+                fj_interpreters::eval_jaxpr(
+                    &reverse,
+                    &[input.clone(), out[0].clone(), out[1].clone()]
+                )
+                .unwrap(),
+                vec![zeros_like(&input)]
+            );
+        }
+        for input in [
+            Value::scalar_f64(3.),
+            shaped_ad_value(DType::F32, &[0, 2], &[]),
+        ] {
+            let f = Jaxpr::new(
+                vec![VarId(1)],
+                vec![],
+                vec![VarId(2)],
+                vec![multi_ad_equation(Primitive::Sort, &[1], &[2])],
+            );
+            let avals = symbolic_input_avals(std::slice::from_ref(&input));
+            let forward = build_jvp_jaxpr_with_avals(&f, &avals).unwrap();
+            let out =
+                fj_interpreters::eval_jaxpr(&forward, &[input.clone(), input.clone()]).unwrap();
+            assert_eq!(out[1], input);
+        }
+    }
+
+    #[test]
+    fn symbolic_selection_rejects_missing_shapes_and_invalid_parameters() {
+        let mut sort = multi_ad_equation(Primitive::Sort, &[1], &[2]);
+        let mut f = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(2)], vec![sort.clone()]);
+        assert!(
+            build_jvp_jaxpr(&f)
+                .unwrap_err()
+                .to_string()
+                .contains("input shapes")
+        );
+        let avals = [AbstractValue {
+            dtype: DType::F64,
+            shape: Shape::vector(3),
+        }];
+        for (key, value) in [
+            ("axis", "3"),
+            ("axis", "-2"),
+            ("num_keys", "0"),
+            ("num_keys", "2"),
+        ] {
+            sort.params = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+            f.equations[0] = sort.clone();
+            assert!(build_jvp_jaxpr_with_avals(&f, &avals).is_err());
+            assert!(build_vjp_jaxpr_with_avals(&f, &[0], &avals).is_err());
+        }
+        let mut topk = multi_ad_equation(Primitive::TopK, &[1], &[2, 3]);
+        topk.params.insert("k".to_owned(), "4".to_owned());
+        f.equations[0] = topk;
+        f.outvars = vec![VarId(2), VarId(3)];
+        assert!(build_jvp_jaxpr_with_avals(&f, &avals).is_err());
+        assert!(build_vjp_jaxpr_with_avals(&f, &[0], &avals).is_err());
     }
 
     #[test]

@@ -393,3 +393,58 @@ fn oracle_topk_complex64_lexicographic() {
         .collect();
     assert_eq!(got_idx, vec![1, 3]);
 }
+
+#[test]
+fn symbolic_topk_ranked_loss_composes_with_jit_vmap_and_exact_hessian() {
+    // f(x) = top_k(x, 2)[0]^2 + 3 * top_k(x, 2)[1]^2.
+    // The selected coordinates vary between rows, so a permutation captured
+    // from the tracing inputs would produce the wrong second-row gradient.
+    let input = make_f64_tensor(&[4], vec![3.0, 1.0, 4.0, 2.0]);
+    let program = fj_api::trace_jaxpr_for_values(
+        |xs| {
+            let (values, _) = xs[0].top_k(2)?;
+            let weights = values.bind_constant(make_f64_tensor(&[2], vec![1.0, 3.0]))?;
+            Ok(vec![values.square()?.mul(&weights)?.reduce_sum(None)?])
+        },
+        std::slice::from_ref(&input),
+    )
+    .unwrap();
+    let avals = [fj_core::AbstractValue {
+        dtype: DType::F64,
+        shape: Shape::vector(4),
+    }];
+    let gradient = fj_api::grad(program.clone())
+        .to_grad_jaxpr_with_avals(&avals)
+        .expect("top-k gradients must have a composable symbolic lowering");
+    let compiled = fj_api::jit(gradient.clone());
+    assert_eq!(
+        compiled.call(vec![input.clone()]).unwrap(),
+        vec![make_f64_tensor(&[4], vec![18.0, 0.0, 8.0, 0.0])]
+    );
+    assert_eq!(
+        compiled
+            .call(vec![make_f64_tensor(&[4], vec![1.0, 8.0, 2.0, 7.0])])
+            .unwrap(),
+        vec![make_f64_tensor(&[4], vec![0.0, 16.0, 0.0, 42.0])]
+    );
+    let batch = make_f64_tensor(&[2, 4], vec![3.0, 1.0, 4.0, 2.0, 1.0, 8.0, 2.0, 7.0]);
+    assert_eq!(
+        fj_api::vmap(gradient).call(vec![batch]).unwrap(),
+        vec![make_f64_tensor(
+            &[2, 4],
+            vec![18.0, 0.0, 8.0, 0.0, 0.0, 16.0, 0.0, 42.0],
+        )]
+    );
+    let hessian = fj_api::hessian(program)
+        .call_symbolic(vec![input])
+        .expect("ranked objectives must support exact higher derivatives");
+    assert_eq!(
+        hessian,
+        make_f64_tensor(
+            &[4, 4],
+            vec![
+                6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            ],
+        )
+    );
+}

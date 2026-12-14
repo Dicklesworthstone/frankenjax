@@ -581,3 +581,44 @@ fn oracle_sort_multi_operand_2d_axis1_applies_per_row_permutation() {
         "values follow the per-row key permutation"
     );
 }
+
+#[test]
+fn symbolic_sort_rank_loss_preserves_middle_axis_and_stable_ties() {
+    let input = make_f64_tensor(
+        &[2, 3, 2],
+        vec![3.0, 2.0, 1.0, 2.0, 4.0, 1.0, 6.0, -1.0, 2.0, 7.0, 5.0, 0.0],
+    );
+    let program = fj_api::trace_jaxpr_for_values(
+        |xs| {
+            let sorted = xs[0].sort(Some(1), false)?;
+            let weights = sorted.bind_constant(make_f64_tensor(&[1, 3, 1], vec![1.0, 2.0, 4.0]))?;
+            Ok(vec![sorted.mul(&weights)?.reduce_sum(None)?])
+        },
+        std::slice::from_ref(&input),
+    )
+    .unwrap();
+    let avals = [fj_core::AbstractValue {
+        dtype: DType::F64,
+        shape: Shape {
+            dims: vec![2, 3, 2],
+        },
+    }];
+    // Ranking weights route back along each independent axis-1 lane. The two
+    // equal 2s in the first block retain their relative order, receiving 2, 4.
+    let gradient = fj_api::grad(program.clone())
+        .to_grad_jaxpr_with_avals(&avals)
+        .expect("sort gradients must lower symbolically");
+    assert_eq!(
+        fj_api::jit(gradient).call(vec![input.clone()]).unwrap(),
+        vec![make_f64_tensor(
+            &[2, 3, 2],
+            vec![2.0, 2.0, 1.0, 4.0, 4.0, 1.0, 4.0, 1.0, 1.0, 4.0, 2.0, 2.0],
+        )]
+    );
+    let pushforward = fj_api::build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+    let tangent = make_f64_tensor(&[2, 3, 2], (1..=12).map(f64::from).collect());
+    assert_eq!(
+        fj_api::jit(pushforward).call(vec![input, tangent]).unwrap(),
+        vec![Value::scalar_f64(99.0), Value::scalar_f64(182.0)]
+    );
+}
