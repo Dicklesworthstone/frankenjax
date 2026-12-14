@@ -283,7 +283,9 @@ fn rectangular_factorizations_keep_every_batch_axis_and_output_dtype() {
                         continue;
                     }
                     let references: Vec<_> = batch
-                        .chunks_exact(6)
+                        .as_chunks::<6>()
+                        .0
+                        .iter()
                         .map(|slice| native(primitive, &[array(dtype, &[m, n], slice)], full))
                         .collect();
                     let expected = stack_slices(&references, &[2, 2]);
@@ -324,7 +326,9 @@ fn square_operations_keep_batch_scalars_spectra_and_complex_inverses() {
             Primitive::Eig,
         ] {
             let references: Vec<_> = data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|slice| native(primitive, &[array(dtype, &[2, 2], slice)], false))
                 .collect();
             let expected = stack_slices(&references, &[2, 1]);
@@ -426,8 +430,10 @@ fn raw_and_traced_factorizations_support_cached_jvp_and_exact_vjp() {
             let inputs = vec![array(dtype, &[2, 1, 2, 2], &data)];
             let tangents = vec![array(dtype, &[2, 1, 2, 2], &direction)];
             let references: Vec<_> = data
-                .chunks_exact(4)
-                .zip(direction.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(direction.as_chunks::<4>().0.iter())
                 .map(|(input, tangent)| {
                     fj_api::jvp(
                         &raw(primitive),
