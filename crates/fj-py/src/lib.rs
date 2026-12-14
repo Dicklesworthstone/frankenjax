@@ -1247,6 +1247,656 @@ fn integer_array_index(
     .map(Some)
 }
 
+enum PythonUpdateAxis {
+    Slice {
+        start: i64,
+        step: i64,
+        length: u32,
+        basic_axis: usize,
+    },
+    Index(PythonTraceInput),
+}
+
+struct PythonUpdateIndex {
+    axes: Vec<PythonUpdateAxis>,
+    shape: Vec<u32>,
+    advanced_shape: Vec<u32>,
+    insertion_axis: usize,
+}
+
+fn update_broadcast_shape(left: &[u32], right: &[u32]) -> PyResult<Vec<u32>> {
+    let rank = left.len().max(right.len());
+    let mut shape = vec![1; rank];
+    for offset in 0..rank {
+        let a = left.iter().rev().nth(offset).copied().unwrap_or(1);
+        let b = right.iter().rev().nth(offset).copied().unwrap_or(1);
+        shape[rank - 1 - offset] = if a == b || b == 1 {
+            a
+        } else if a == 1 {
+            b
+        } else {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "integer index shapes cannot be broadcast together: {left:?} and {right:?}"
+            )));
+        };
+    }
+    Ok(shape)
+}
+
+/// Describe the selected axes without reading any dynamic index values. Each
+/// source axis contributes either a slice coordinate or a broadcast integer
+/// coordinate; new axes affect only the selection's shape.
+fn python_update_index(dims: &[u32], index: &Bound<'_, PyAny>) -> PyResult<PythonUpdateIndex> {
+    let items: Vec<_> = if let Ok(tuple) = index.downcast::<PyTuple>() {
+        tuple.iter().collect()
+    } else {
+        vec![index.clone()]
+    };
+    if items
+        .iter()
+        .filter(|item| item.is_instance_of::<PyEllipsis>())
+        .count()
+        > 1
+    {
+        return Err(pyo3::exceptions::PyIndexError::new_err(
+            "an index can only have a single ellipsis ('...')",
+        ));
+    }
+    let consumed = items
+        .iter()
+        .filter(|item| !item.is_none() && !item.is_instance_of::<PyEllipsis>())
+        .count();
+    if consumed > dims.len() {
+        return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+            "Too many indices: array is {}-dimensional, but {consumed} were indexed",
+            dims.len()
+        )));
+    }
+    let mut axes = Vec::with_capacity(dims.len());
+    let mut basic_shape = Vec::new();
+    let mut advanced_shape = Vec::new();
+    let mut integer_positions = Vec::new();
+    let mut insertion_axis = None;
+    for (position, item) in items.iter().enumerate() {
+        if item.is_none() {
+            basic_shape.push(1);
+            continue;
+        }
+        if item.is_instance_of::<PyEllipsis>() {
+            for &length in &dims[axes.len()..axes.len() + dims.len() - consumed] {
+                axes.push(PythonUpdateAxis::Slice {
+                    start: 0,
+                    step: 1,
+                    length,
+                    basic_axis: basic_shape.len(),
+                });
+                basic_shape.push(length);
+            }
+            continue;
+        }
+        if let Ok(slice) = item.downcast::<PySlice>() {
+            let size = isize::try_from(dims[axes.len()])
+                .map_err(|_| value_error("array dimension does not fit isize"))?;
+            let normalized = slice.indices(size)?;
+            let length = u32::try_from(normalized.slicelength)
+                .map_err(|_| value_error("slice length does not fit u32"))?;
+            axes.push(PythonUpdateAxis::Slice {
+                start: normalized.start as i64,
+                // No second coordinate exists for a singleton or empty slice.
+                step: if length <= 1 {
+                    1
+                } else {
+                    normalized.step as i64
+                },
+                length,
+                basic_axis: basic_shape.len(),
+            });
+            basic_shape.push(length);
+            continue;
+        }
+        if item.is_instance_of::<PyBool>() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "boolean indexing is not supported; use select for traced masks",
+            ));
+        }
+        let input = if let Ok(tracer) = item.extract::<PyRef<'_, PyTracer>>() {
+            PythonTraceInput::Tracer(tracer.inner.clone())
+        } else if let Ok(array) = item.extract::<PyRef<'_, PyValue>>() {
+            array.ensure_not_deleted()?;
+            PythonTraceInput::Value(array.inner.clone())
+        } else if item.hasattr("__array__")? {
+            let array = py_asarray(index.py(), item, None, None)?;
+            PythonTraceInput::from_python(array.bind(index.py()))?
+        } else {
+            let value = item.extract::<i64>().map_err(|_| {
+                pyo3::exceptions::PyIndexError::new_err(
+                    "indices must be integers, integer arrays, slices, ellipsis, or None",
+                )
+            })?;
+            PythonTraceInput::Value(Value::scalar_i64(value))
+        };
+        let aval = input.aval();
+        if !matches!(
+            aval.dtype,
+            DType::I32 | DType::I64 | DType::U32 | DType::U64
+        ) {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "array indexing requires an integer index; got dtype={:?}, shape={:?}",
+                aval.dtype, aval.shape.dims
+            )));
+        }
+        advanced_shape = update_broadcast_shape(&advanced_shape, &aval.shape.dims)?;
+        integer_positions.push(position);
+        insertion_axis.get_or_insert(basic_shape.len());
+        axes.push(PythonUpdateAxis::Index(input));
+    }
+    for &length in &dims[axes.len()..] {
+        axes.push(PythonUpdateAxis::Slice {
+            start: 0,
+            step: 1,
+            length,
+            basic_axis: basic_shape.len(),
+        });
+        basic_shape.push(length);
+    }
+    let separated = integer_positions
+        .windows(2)
+        .any(|positions| positions[1] != positions[0] + 1);
+    let insertion_axis = if separated {
+        0
+    } else {
+        insertion_axis.unwrap_or(0)
+    };
+    let mut shape = basic_shape;
+    shape.splice(
+        insertion_axis..insertion_axis,
+        advanced_shape.iter().copied(),
+    );
+    Ok(PythonUpdateIndex {
+        axes,
+        shape,
+        advanced_shape,
+        insertion_axis,
+    })
+}
+
+fn update_reshape(input: PythonTraceInput, shape: &[u32]) -> PyResult<PythonTraceInput> {
+    if input.aval().shape.dims == shape {
+        return Ok(input);
+    }
+    index_primitive(
+        fj_core::Primitive::Reshape,
+        &[input],
+        [("new_shape".to_owned(), index_dimensions_param(shape))].into(),
+    )
+}
+
+fn update_broadcast(input: PythonTraceInput, shape: &[u32]) -> PyResult<PythonTraceInput> {
+    let dims = input.aval().shape.dims;
+    if dims == shape {
+        return Ok(input);
+    }
+    if dims.len() > shape.len()
+        || dims
+            .iter()
+            .rev()
+            .zip(shape.iter().rev())
+            .any(|(&source, &target)| source != 1 && source != target)
+    {
+        return Err(value_error(format!(
+            "indexed update shape {dims:?} cannot be broadcast to selection shape {shape:?}"
+        )));
+    }
+    index_primitive(
+        fj_core::Primitive::BroadcastInDim,
+        &[input],
+        [
+            ("shape".to_owned(), index_dimensions_param(shape)),
+            (
+                "broadcast_dimensions".to_owned(),
+                index_dimensions_param(
+                    &(shape.len() - dims.len()..shape.len()).collect::<Vec<_>>(),
+                ),
+            ),
+        ]
+        .into(),
+    )
+}
+
+fn update_cast(input: PythonTraceInput, dtype: DType) -> PyResult<PythonTraceInput> {
+    if input.aval().dtype == dtype {
+        return Ok(input);
+    }
+    index_primitive(
+        fj_core::Primitive::ConvertElementType,
+        &[input],
+        [("new_dtype".to_owned(), format!("{dtype:?}"))].into(),
+    )
+}
+
+fn update_advanced_coordinate(
+    input: PythonTraceInput,
+    plan: &PythonUpdateIndex,
+) -> PyResult<PythonTraceInput> {
+    let input = update_broadcast(input, &plan.advanced_shape)?;
+    let mut shape = vec![1; plan.shape.len()];
+    shape[plan.insertion_axis..plan.insertion_axis + plan.advanced_shape.len()]
+        .copy_from_slice(&plan.advanced_shape);
+    update_reshape(input, &shape)
+}
+
+/// Keep a validity mask before clipping coordinates for overflow-safe integer
+/// linearization. Clipping a flat index alone would alias an invalid coordinate
+/// into a different source row, and casting U64::MAX first would make it negative.
+fn normalize_update_index(
+    input: PythonTraceInput,
+    size: u32,
+    wrap_negative: bool,
+) -> PyResult<(PythonTraceInput, PythonTraceInput)> {
+    use fj_core::Primitive;
+    let scalar = |value| PythonTraceInput::Value(Value::scalar_i64(value));
+    let dtype = input.aval().dtype;
+    if matches!(dtype, DType::U32 | DType::U64) {
+        let unsigned = |value| {
+            PythonTraceInput::Value(Value::Scalar(if dtype == DType::U32 {
+                Literal::U32(value)
+            } else {
+                Literal::U64(u64::from(value))
+            }))
+        };
+        let valid = index_primitive(
+            Primitive::Lt,
+            &[input.clone(), unsigned(size)],
+            Default::default(),
+        )?;
+        let clipped = index_primitive(
+            Primitive::Min,
+            &[input, unsigned(size.saturating_sub(1))],
+            Default::default(),
+        )?;
+        return Ok((update_cast(clipped, DType::I64)?, valid));
+    }
+    let mut signed = update_cast(input, DType::I64)?;
+    if wrap_negative {
+        let negative = index_primitive(
+            Primitive::Lt,
+            &[signed.clone(), scalar(0)],
+            Default::default(),
+        )?;
+        let increment = index_primitive(
+            Primitive::Select,
+            &[negative, scalar(i64::from(size)), scalar(0)],
+            Default::default(),
+        )?;
+        signed = index_primitive(Primitive::Add, &[signed, increment], Default::default())?;
+    }
+    let lower = index_primitive(
+        Primitive::Ge,
+        &[signed.clone(), scalar(0)],
+        Default::default(),
+    )?;
+    let upper = index_primitive(
+        Primitive::Lt,
+        &[signed.clone(), scalar(i64::from(size))],
+        Default::default(),
+    )?;
+    let valid = index_primitive(Primitive::BitwiseAnd, &[lower, upper], Default::default())?;
+    let clipped = index_primitive(
+        Primitive::Clamp,
+        &[scalar(0), signed, scalar(i64::from(size.saturating_sub(1)))],
+        Default::default(),
+    )?;
+    Ok((clipped, valid))
+}
+
+fn update_iota(length: u32, anchor: Option<&fj_trace::TracerRef>) -> PyResult<PythonTraceInput> {
+    if let Some(anchor) = anchor {
+        fj_trace::TracerRef::iota_in(&anchor.context(), length, DType::I64)
+            .map(PythonTraceInput::Tracer)
+            .map_err(trace_error_to_py_err)
+    } else {
+        fj_lax::eval_primitive(
+            fj_core::Primitive::Iota,
+            &[],
+            &[
+                ("length".to_owned(), length.to_string()),
+                ("dtype".to_owned(), "I64".to_owned()),
+            ]
+            .into(),
+        )
+        .map(PythonTraceInput::Value)
+        .map_err(value_error)
+    }
+}
+
+fn update_element_count(shape: &[u32]) -> PyResult<u32> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape.iter().try_fold(1_u32, |count, &size| {
+        count.checked_mul(size).ok_or_else(|| {
+            value_error("indexed update element count exceeds the supported flat dimension size")
+        })
+    })
+}
+
+/// Lower a functional update into ordinary index algebra and one Scatter.
+/// The graph grows with rank, not with the number of selected elements, and
+/// only selected coordinates are formed (never a full source-sized index grid).
+fn python_indexed_update(
+    operand: PythonTraceInput,
+    index: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+    combine: &str,
+    mode: Option<&str>,
+    wrap_negative: bool,
+) -> PyResult<PythonTraceInput> {
+    use fj_core::Primitive;
+    let clip = match mode {
+        None | Some("promise_in_bounds" | "drop" | "fill" | "fill_or_drop") => false,
+        Some("clip") => true,
+        Some(other) => {
+            return Err(value_error(format!(
+                "unknown indexed update mode {other:?}"
+            )));
+        }
+    };
+    let aval = operand.aval();
+    let plan = python_update_index(&aval.shape.dims, index)?;
+    let updates = if let Ok(tracer) = values.extract::<PyRef<'_, PyTracer>>() {
+        PythonTraceInput::Tracer(tracer.inner.clone())
+    } else if values.extract::<PyRef<'_, PyValue>>().is_ok()
+        || values.is_instance_of::<PyBool>()
+        || values.is_instance_of::<PyInt>()
+        || values.is_instance_of::<PyFloat>()
+        || values.is_instance_of::<PyComplex>()
+    {
+        PythonTraceInput::Value(py_constant_value(values, Some(aval.dtype))?)
+    } else {
+        let array = py_asarray(values.py(), values, None, None)?;
+        PythonTraceInput::from_python(array.bind(values.py()))?
+    };
+    let updates = update_broadcast(updates, &plan.shape)?;
+    let count = update_element_count(&aval.shape.dims)?;
+    let selected = update_element_count(&plan.shape)?;
+    if count == 0 || selected == 0 {
+        return Ok(operand);
+    }
+    let anchor = std::iter::once(&operand)
+        .chain(std::iter::once(&updates))
+        .chain(plan.axes.iter().filter_map(|axis| match axis {
+            PythonUpdateAxis::Index(input) => Some(input),
+            PythonUpdateAxis::Slice { .. } => None,
+        }))
+        .find_map(|input| match input {
+            PythonTraceInput::Tracer(tracer) => Some(tracer),
+            PythonTraceInput::Value(_) => None,
+        });
+    let scalar = |value| PythonTraceInput::Value(Value::scalar_i64(value));
+    let mut linear = scalar(0);
+    let mut valid = PythonTraceInput::Value(Value::scalar_bool(true));
+    for (axis, &size) in plan.axes.iter().zip(&aval.shape.dims) {
+        let coordinate = match axis {
+            PythonUpdateAxis::Slice {
+                start,
+                step,
+                length,
+                basic_axis,
+            } => {
+                let mut coordinate = update_iota(*length, anchor)?;
+                if *step != 1 {
+                    coordinate = index_primitive(
+                        Primitive::Mul,
+                        &[coordinate, scalar(*step)],
+                        Default::default(),
+                    )?;
+                }
+                if *start != 0 {
+                    coordinate = index_primitive(
+                        Primitive::Add,
+                        &[coordinate, scalar(*start)],
+                        Default::default(),
+                    )?;
+                }
+                let output_axis = basic_axis
+                    + usize::from(*basic_axis >= plan.insertion_axis) * plan.advanced_shape.len();
+                let mut shape = vec![1; plan.shape.len()];
+                shape[output_axis] = *length;
+                update_reshape(coordinate, &shape)?
+            }
+            PythonUpdateAxis::Index(input) => {
+                let (coordinate, in_bounds) =
+                    normalize_update_index(input.clone(), size, wrap_negative)?;
+                if !clip {
+                    let in_bounds = update_advanced_coordinate(in_bounds, &plan)?;
+                    valid = index_primitive(
+                        Primitive::BitwiseAnd,
+                        &[valid, in_bounds],
+                        Default::default(),
+                    )?;
+                }
+                update_advanced_coordinate(coordinate, &plan)?
+            }
+        };
+        linear = index_primitive(
+            Primitive::Mul,
+            &[linear, scalar(i64::from(size))],
+            Default::default(),
+        )?;
+        linear = index_primitive(Primitive::Add, &[linear, coordinate], Default::default())?;
+    }
+    linear = update_broadcast(linear, &plan.shape)?;
+    if !clip {
+        linear = index_primitive(
+            Primitive::Select,
+            &[valid, linear, scalar(i64::from(count))],
+            Default::default(),
+        )?;
+    }
+    let dtype = fj_lax::promote_dtype_public(aval.dtype, updates.aval().dtype);
+    let operand = update_reshape(update_cast(operand, dtype)?, &[count])?;
+    let updates = update_reshape(update_cast(updates, dtype)?, &[selected])?;
+    let indices = update_reshape(linear, &[selected])?;
+    let output = index_primitive(
+        Primitive::Scatter,
+        &[operand, indices, updates],
+        [
+            ("mode".to_owned(), combine.to_owned()),
+            ("index_mode".to_owned(), "fill_or_drop".to_owned()),
+        ]
+        .into(),
+    )?;
+    update_reshape(update_cast(output, aval.dtype)?, &aval.shape.dims)
+}
+
+#[pyclass(name = "_IndexUpdateHelper")]
+struct PyIndexUpdateHelper {
+    source: Option<Py<PyAny>>,
+}
+
+#[pyclass(name = "_IndexUpdateRef")]
+struct PyIndexUpdateRef {
+    source: Option<Py<PyAny>>,
+    index: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl PyIndexUpdateHelper {
+    fn __getitem__(&self, index: &Bound<'_, PyAny>) -> PyResult<PyIndexUpdateRef> {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| runtime_error("indexed update helper has been cleared"))?;
+        Ok(PyIndexUpdateRef {
+            source: Some(source.clone_ref(index.py())),
+            index: Some(index.clone().unbind()),
+        })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(source) = &self.source {
+            visit.call(source)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.source = None;
+    }
+}
+
+impl PyIndexUpdateRef {
+    fn apply_update(
+        &self,
+        values: &Bound<'_, PyAny>,
+        combine: &str,
+        _hints: (bool, bool),
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let py = values.py();
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| runtime_error("indexed update reference has been cleared"))?;
+        let index = self
+            .index
+            .as_ref()
+            .ok_or_else(|| runtime_error("indexed update reference has been cleared"))?;
+        // CPU scatter preserves input order. Sorted/unique hints are accepted,
+        // but general index linearization makes no stronger ordering promise.
+        let output = python_indexed_update(
+            PythonTraceInput::from_python(source.bind(py))?,
+            index.bind(py),
+            values,
+            combine,
+            mode,
+            wrap_negative_indices,
+        )?;
+        match output {
+            PythonTraceInput::Value(value) => {
+                Py::new(py, PyValue::from_value(value)).map(Py::into_any)
+            }
+            PythonTraceInput::Tracer(tracer) => {
+                Py::new(py, PyTracer::from_tracer(tracer)).map(Py::into_any)
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl PyIndexUpdateRef {
+    /// Return an array with the indexed elements replaced by values.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn set(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "overwrite",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    /// Add every indexed update, including repeated indices.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn add(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "add",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    /// Multiply by every indexed update, including repeated indices.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn multiply(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "mul",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    /// Take the minimum of the original and every indexed update.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn min(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "min",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    /// Take the maximum of the original and every indexed update.
+    #[pyo3(signature = (values, *, indices_are_sorted=false, unique_indices=false, mode=None, wrap_negative_indices=true))]
+    fn max(
+        &self,
+        values: &Bound<'_, PyAny>,
+        indices_are_sorted: bool,
+        unique_indices: bool,
+        mode: Option<&str>,
+        wrap_negative_indices: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.apply_update(
+            values,
+            "max",
+            (indices_are_sorted, unique_indices),
+            mode,
+            wrap_negative_indices,
+        )
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(source) = &self.source {
+            visit.call(source)?;
+        }
+        if let Some(index) = &self.index {
+            visit.call(index)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.source = None;
+        self.index = None;
+    }
+}
+
 #[pyclass(name = "Tracer", unsendable)]
 #[derive(Clone)]
 struct PyTracer {
@@ -1309,6 +1959,13 @@ impl PyTracer {
     #[classattr]
     fn __array_priority__() -> i32 {
         1000
+    }
+
+    #[getter]
+    fn at(slf: &Bound<'_, Self>) -> PyIndexUpdateHelper {
+        PyIndexUpdateHelper {
+            source: Some(slf.clone().into_any().unbind()),
+        }
     }
 
     #[getter]
@@ -2580,6 +3237,14 @@ impl PyValue {
     #[classattr]
     fn __array_priority__() -> i32 {
         100
+    }
+
+    #[getter]
+    fn at(slf: &Bound<'_, Self>) -> PyResult<PyIndexUpdateHelper> {
+        slf.borrow().ensure_not_deleted()?;
+        Ok(PyIndexUpdateHelper {
+            source: Some(slf.clone().into_any().unbind()),
+        })
     }
 
     fn __add__(slf: &Bound<'_, Self>, rhs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -12178,6 +12843,8 @@ fn frankenjax(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Array", m.getattr("PyValue")?)?;
     m.add_class::<PyJaxpr>()?;
     m.add_class::<PyTracer>()?;
+    m.add_class::<PyIndexUpdateHelper>()?;
+    m.add_class::<PyIndexUpdateRef>()?;
     m.add_class::<PyCheckpoint>()?;
     m.add_class::<PyStagedProgram>()?;
     m.add_class::<PyVjpPullback>()?;
@@ -17949,6 +18616,360 @@ for dtype in ['float32', 'float64']:
                 None,
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_preserve_index_layouts_and_all_combiners() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+i = fj.Array.vector_i64([2, 0]).reshape(2, 1)
+j = fj.Array.vector_i64([3, 1, 1]).reshape(1, 3)
+# Independent coordinate enumerations fix both advanced-axis placement and
+# the order of duplicate updates. The reference never calls array indexing.
+cases = [
+    (lambda a, i, j: a.at[i, j, :], (2, 3, 5),
+     [20*r+5*c+k for r in [2, 0] for c in [3, 1, 1] for k in range(5)]),
+    (lambda a, i, j: a.at[i, :, j], (2, 3, 4),
+     [20*r+5*c+k for r in [2, 0] for k in [3, 1, 1] for c in range(4)]),
+    (lambda a, i, j: a.at[:, i, j], (3, 2, 3),
+     [20*r+5*c+k for r in range(3) for c in [2, 0] for k in [3, 1, 1]]),
+    (lambda a, i, j: a.at[1, :, j], (1, 3, 4),
+     [20+5*c+k for k in [3, 1, 1] for c in range(4)]),
+    (lambda a, i, j: a.at[:, i, ..., j], (2, 3, 3),
+     [20*r+5*c+k for c in [2, 0] for k in [3, 1, 1] for r in range(3)]),
+    (lambda a, i, j: a.at[None, i, :, j, None], (2, 3, 1, 4, 1),
+     [20*r+5*c+k for r in [2, 0] for k in [3, 1, 1] for c in range(4)]),
+    (lambda a, i, j: a.at[::-1, i, ::-2], (3, 2, 1, 3),
+     [20*r+5*c+k for r in [2, 1, 0] for c in [2, 0] for k in [4, 2, 0]]),
+    (lambda a, i, j: a.at[1:, None, ...], (2, 1, 4, 5),
+     [20*r+5*c+k for r in [1, 2] for c in range(4) for k in range(5)]),
+]
+def reference(base, destinations, updates, method):
+    out = base[:]
+    for destination, update in zip(destinations, updates):
+        old = out[destination]
+        out[destination] = {
+            'set': lambda: update,
+            'add': lambda: old + update,
+            'multiply': lambda: old * update,
+            'min': lambda: min(old, update),
+            'max': lambda: max(old, update),
+        }[method]()
+    return out
+
+base = list(range(60))
+for dtype in ['F32', 'F64', 'I64']:
+    a = fj.Array.vector_f64(base).reshape(3, 4, 5).astype(dtype)
+    for select, shape, destinations in cases:
+        values = [1 + position % 5 for position in range(len(destinations))]
+        updates = fj.Array.vector_f64(values).reshape(shape).astype(dtype)
+        for method in ['set', 'add', 'multiply', 'min', 'max']:
+            def operation(a, i, j, u):
+                return getattr(select(a, i, j), method)(u)
+            expected = reference(base, destinations, values, method)
+            for result in (operation(a, i, j, updates), fj.jit(operation)(a, i, j, updates)):
+                assert result.shape == a.shape and result.dtype == dtype
+                assert result.ravel().tolist() == expected, (dtype, method, shape, result.tolist(), expected)
+            assert a.ravel().tolist() == base, 'functional updates must preserve the source'
+
+a = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(3, 2)
+assert a.at[1:, None, :].add(10.0).tolist() == [[1, 2], [13, 14], [15, 16]]
+assert fj.jit(lambda x: x.at[1:, None, :].set(7.0))(a).tolist() == [[1, 2], [7, 7], [7, 7]]
+scalar = fj.Array.scalar_f64(3.0)
+assert scalar.at[()].set(5.0).shape == ()
+assert fj.jit(lambda x: x.at[None, ...].multiply(2.0))(scalar).item() == 6.0
+complex_array = fj.Array.vector_f64([1, 2]).astype('Complex64') + 1j
+assert complex_array.at[1].set(3+4j).tolist() == [1+1j, 3+4j]
+assert fj.jit(lambda a: a.at[0].multiply(2j))(complex_array).tolist() == [-2+2j, 2+1j]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("functional indexed update layout/combiners failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_handle_bounds_dtypes_empty_shapes_and_cache_reuse() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            globals
+                .set_item(
+                    "wide_index",
+                    Py::new(
+                        py,
+                        PyValue::from_value(Value::Tensor(
+                            TensorValue::new(
+                                DType::U64,
+                                Shape::vector(3),
+                                vec![Literal::U64(u64::MAX), Literal::U64(0), Literal::U64(2)],
+                            )
+                            .unwrap(),
+                        )),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+a = fj.Array.vector_f64(list(range(12))).reshape(3, 4)
+r = fj.Array.vector_i64([0, 2, -1, -4, 1, -(2**63), 2**63-1])
+c = fj.Array.vector_i64([4, 0, -1, 1, -5, 2, 0])
+u = fj.Array.vector_f64([10, 20, 30, 40, 50, 60, 70])
+cases = [
+    (None, True, [0, 1, 2, 3, 4, 5, 6, 7, 28, 9, 10, 41]),
+    ('promise_in_bounds', True, [0, 1, 2, 3, 4, 5, 6, 7, 28, 9, 10, 41]),
+    ('drop', False, [0, 1, 2, 3, 4, 5, 6, 7, 28, 9, 10, 11]),
+    ('clip', True, [0, 41, 62, 13, 54, 5, 6, 7, 98, 9, 10, 41]),
+    ('clip', False, [30, 41, 62, 13, 54, 5, 6, 7, 98, 9, 10, 11]),
+]
+for mode, wrap, expected in cases:
+    calls = []
+    def update(x, r, c, u):
+        calls.append(1)
+        return x.at[r, c].add(u, mode=mode, wrap_negative_indices=wrap,
+                              indices_are_sorted=False, unique_indices=False)
+    assert update(a, r, c, u).ravel().tolist() == expected
+    calls.clear()
+    compiled = fj.jit(update)
+    assert compiled(a, r, c, u).ravel().tolist() == expected
+    rr = fj.Array.vector_i64([0]*7)
+    cc = fj.Array.vector_i64([1]*7)
+    second = compiled(a, rr, cc, u)
+    assert second.ravel().tolist() == [0, 281, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert len(calls) == 1, 'runtime index values must not specialize the JIT cache'
+assert a.at[9, 0].set(100.0).tolist() == a.tolist()
+assert a.at[-1, -1].set(100.0).ravel().tolist()[-1] == 100.0
+assert a.at[-1, -1].set(100.0, wrap_negative_indices=False).tolist() == a.tolist()
+assert a.at[0, 99].set(100.0, mode='clip').ravel().tolist()[3] == 100.0
+
+wide = wide_index
+assert wide.tolist() == [2**64-1, 0, 2]
+base = fj.Array.vector_f64([10, 20, 30])
+values = fj.Array.vector_f64([5, 6, 7])
+assert base.at[wide].add(values).tolist() == [16, 20, 37]
+assert fj.jit(lambda x, i, u: x.at[i].add(u, mode='clip'))(base, wide, values).tolist() == [16, 20, 42]
+large = fj.Array.vector_i64([2**60+3, 2**60+5])
+assert large.at[1].set(2**60+9).tolist() == [2**60+3, 2**60+9]
+assert fj.jit(lambda x: x.at[0].add(1))(large).tolist() == [2**60+4, 2**60+5]
+# Compute in the promoted dtype and cast the result back, not each update.
+integral = fj.Array.vector_i64([-3, 1])
+assert integral.at[0].add(1.7).tolist() == [-1, 1]
+assert fj.jit(lambda x: x.at[0].multiply(0.5))(integral).tolist() == [-1, 1]
+
+empty_index = fj.Array.vector_i64([])
+assert base.at[empty_index].set(9.0).tolist() == base.tolist()
+assert fj.jit(lambda x: x.at[1:1].max(9.0))(base).tolist() == base.tolist()
+empty = fj.Array.vector_f64([]).reshape(0, 3)
+assert empty.at[fj.Array.vector_i64([0, 1])].add(2.0).shape == (0, 3)
+assert fj.jit(lambda x, u: x.at[:, None, :].set(u))(empty, 4.0).shape == (0, 3)
+assert fj.grad(lambda u: base.at[empty_index].add(u).sum())(2.0).item() == 0.0
+
+small = fj.make_jaxpr(lambda x, i, u: x.at[i].add(u), [a, fj.Array.vector_i64([0]), 2.0])
+large_ir = fj.make_jaxpr(lambda x, i, u: x.at[i].add(u), [a, fj.Array.vector_i64([0]*128), 2.0])
+assert small.num_equations == large_ir.num_equations
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("functional indexed update bounds/dtypes failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_compose_with_ad_batching_scan_and_checkpoint() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+indices = fj.Array.vector_i64([0, 0, 2])
+x = fj.Array.vector_f64([1.5, 2.5, 3.5])
+u = fj.Array.vector_f64([0.7, 1.2, 4.0])
+def reference(a, values, method):
+    out = a[:]
+    for position, value in zip([0, 0, 2], values):
+        old = out[position]
+        out[position] = {
+            'set': lambda: value,
+            'add': lambda: old + value,
+            'multiply': lambda: old * value,
+            'min': lambda: min(old, value),
+            'max': lambda: max(old, value),
+        }[method]()
+    return sum(value*value for value in out)
+def finite_difference(a, values, method, argument):
+    result = []
+    for position in range(3):
+        plus_a, minus_a = a[:], a[:]
+        plus_u, minus_u = values[:], values[:]
+        plus, minus = (plus_a, minus_a) if argument == 0 else (plus_u, minus_u)
+        plus[position] += 1e-5
+        minus[position] -= 1e-5
+        result.append((reference(plus_a, plus_u, method) - reference(minus_a, minus_u, method)) / 2e-5)
+    return result
+for method in ['set', 'add', 'multiply', 'min', 'max']:
+    def loss(a, values):
+        return getattr(a.at[indices], method)(values).square().sum()
+    expected = [finite_difference(x.tolist(), u.tolist(), method, arg) for arg in [0, 1]]
+    derivative = fj.grad(loss, argnums=(0, 1))
+    for execute in (derivative, fj.jit(derivative)):
+        actual = execute(x, u)
+        for gradient, numerical in zip(actual, expected):
+            assert all(abs(a-b) < 2e-7 * max(1.0, abs(b))
+                       for a, b in zip(gradient.tolist(), numerical)), (method, gradient.tolist(), numerical)
+    primal, tangent = fj.jit(lambda a, v: fj.jvp(lambda b: loss(b, u), (a,), (v,)))(
+        x, fj.Array.vector_f64([0.2, -0.3, 0.7]))
+    assert abs(primal.item() - reference(x.tolist(), u.tolist(), method)) < 1e-12
+    expected_tangent = sum(a*b for a, b in zip(expected[0], [0.2, -0.3, 0.7]))
+    assert abs(tangent.item() - expected_tangent) < 2e-7 * max(1.0, abs(expected_tangent))
+
+def add_loss(a, values):
+    return a.at[indices].add(values).square().sum()
+def assert_close(actual, expected):
+    assert all(abs(a-b) < 1e-12 * max(1.0, abs(b)) for a, b in zip(actual, expected)), (actual, expected)
+second = fj.jit(fj.grad(lambda values: fj.grad(add_loss, argnums=1)(x, values).sum()))(u)
+assert second.tolist() == [4.0, 4.0, 2.0]
+assert_close(fj.jit(fj.grad(fj.checkpoint(lambda values: add_loss(x, values))))(u).tolist(), [6.8, 6.8, 15.0])
+zeros = fj.Array.vector_f64([0.0, 3.0])
+zero_derivative = fj.jit(fj.grad(lambda v: fj.Array.vector_f64([2.0]).at[fj.Array.vector_i64([0, 0])].multiply(v).sum()))(zeros)
+assert zero_derivative.tolist() == [6.0, 0.0]
+
+batch = fj.Array.vector_f64([1, 2, 3, 4, 5, 6]).reshape(2, 3)
+ids = fj.Array.vector_i64([0, 0, 2, -1]).reshape(2, 2)
+updates = fj.Array.vector_f64([10, 20, 30, 40]).reshape(2, 2)
+mapped = fj.jit(fj.vmap(lambda a, i, v: a.at[i].add(v)))
+assert mapped(batch, ids, updates).tolist() == [[31, 2, 3], [4, 5, 76]]
+shared = fj.jit(fj.vmap(lambda i, v: x.at[i].add(v)))
+assert shared(ids, updates).tolist() == [[31.5, 2.5, 3.5], [1.5, 2.5, 73.5]]
+mapped_gradient = fj.jit(fj.vmap(fj.grad(lambda a, i, v: a.at[i].add(v).square().sum(), argnums=2)))
+assert mapped_gradient(batch, ids, updates).tolist() == [[62, 62], [152, 152]]
+
+def scan_loss(values):
+    def step(carry, item):
+        position, value = item
+        return carry.at[position].add(value), None
+    final, _ = fj.lax.scan(step, x, (indices, values))
+    return final.square().sum()
+assert_close(fj.jit(fj.grad(scan_loss))(u).tolist(), [6.8, 6.8, 15.0])
+assert fj.jit(fj.grad(lambda values: fj.grad(scan_loss)(values).sum()))(u).tolist() == [4.0, 4.0, 2.0]
+
+# Gradient projection recovers both original input dtypes after promotion.
+gx, gu = fj.jit(fj.grad(add_loss, argnums=(0, 1)))(x.astype('F32'), u)
+assert gx.dtype == 'F32' and gu.dtype == 'F64'
+assert all(abs(a-b) < 1e-6 for a, b in zip(gu.tolist(), [6.8, 6.8, 15.0]))
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("functional indexed update transform composition failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_indexed_updates_validate_inputs_and_collect_helper_cycles() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import gc
+import weakref
+import threading
+def rejects(kind, message, function):
+    try:
+        function()
+    except kind as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError('expected indexed update validation failure')
+a = fj.Array.vector_f64([1, 2, 3])
+rejects(IndexError, 'integer', lambda: a.at[1.5].set(2.0))
+rejects(IndexError, 'integer', lambda: a.at[fj.Array.vector_f64([0.0])].set(2.0))
+rejects(IndexError, 'boolean', lambda: a.at[True].add(2.0))
+rejects(IndexError, 'Too many', lambda: a.at[0, 0].set(2.0))
+rejects(IndexError, 'ellipsis', lambda: a.at[..., ...].set(2.0))
+rejects(ValueError, 'slice step', lambda: a.at[::0].add(2.0))
+rejects(ValueError, 'broadcast', lambda: a.at[:2].add(fj.Array.vector_f64([1, 2, 3])))
+rejects(ValueError, 'mode', lambda: a.at[0].set(2.0, mode='unknown'))
+matrix = a.reshape(3, 1)
+rejects(IndexError, 'broadcast', lambda: matrix.at[fj.Array.vector_i64([0, 1]), fj.Array.vector_i64([0, 0, 0])].set(2.0))
+
+deleted = fj.Array.vector_f64([1, 2])
+pending = deleted.at[0]
+deleted.delete()
+rejects(RuntimeError, 'deleted', lambda: pending.set(3.0))
+rejects(RuntimeError, 'deleted', lambda: deleted.at)
+
+class Index:
+    def __index__(self):
+        return 1
+index = Index()
+reference = weakref.ref(index)
+index.update = a.at[index]
+assert index.update.add(4.0).tolist() == [1, 6, 3]
+del index
+gc.collect()
+assert reference() is None, 'the helper must expose index/source references to Python GC'
+pending = a.at[1]
+results = []
+thread = threading.Thread(target=lambda: results.append(pending.add(5.0).tolist()))
+thread.start()
+thread.join()
+assert results == [[1, 7, 3]]
+
+escaped = []
+def capture(x):
+    escaped.append(x.at[0])
+    return x
+try:
+    fj.jit(capture)(a)
+    rejects(RuntimeError, 'unbound', lambda: escaped[0].set(4.0))
+finally:
+    escaped.clear()
+assert fj.jit(lambda x: x.at[1].add(3.0))(a).tolist() == [1, 5, 3]
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("functional indexed update validation/lifetime failed: {error}");
+            });
         });
     }
 
