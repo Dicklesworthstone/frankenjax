@@ -39,7 +39,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Dicklesworthstone/franken_whisper
-          ref: c6ac6f5bc217a7bebdf1e1d2b73722914eafb9b6
+          ref: 81d2e3783c58a2e318376862a145f502b10ac0b9
           path: tools
           persist-credentials: false
           sparse-checkout-cone-mode: false

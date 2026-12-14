@@ -2223,9 +2223,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            BackendError::ExecutionInterrupted(
-                ExecutionError::CheckpointBudgetExceeded { limit: 16 }
-            )
+            BackendError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                limit: 16
+            })
         );
         assert_eq!(
             backend
@@ -2248,7 +2248,10 @@ mod tests {
     fn execution_budget_is_shared_with_parallel_wave_workers() {
         use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
 
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
         pool.install(|| {
             let jaxpr = make_tensor_ready_wave_jaxpr(8);
             let mut env = HashMap::default();
@@ -2270,11 +2273,14 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error,
-                InterpreterError::ExecutionInterrupted(
-                    ExecutionError::CheckpointBudgetExceeded { limit: 4 }
-                )
+                InterpreterError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                    limit: 4
+                })
             );
-            assert_eq!(remaining, 8, "interrupted wave must not publish partial results");
+            assert_eq!(
+                remaining, 8,
+                "interrupted wave must not publish partial results"
+            );
             assert!(executed.iter().all(|done| !done));
             assert!(!fj_core::execution_context_active());
         });

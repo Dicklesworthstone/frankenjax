@@ -1415,8 +1415,7 @@ pub fn eval_equation_single(
         });
     }
     let resolved = resolve_equation_inputs(equation, env)?;
-    eval_primitive(equation.primitive, &resolved, &equation.params)
-        .map_err(InterpreterError::from)
+    eval_primitive(equation.primitive, &resolved, &equation.params).map_err(InterpreterError::from)
 }
 
 pub fn eval_jaxpr_with_consts(
@@ -15143,15 +15142,7 @@ fn run_dense_plan_into_core(
     if execution_context_active() {
         out.clear();
         execution_checkpoint()?;
-        return run_dense_env_into(
-            jaxpr,
-            const_values,
-            args,
-            env,
-            &plan.last_use,
-            scratch,
-            out,
-        );
+        return run_dense_env_into(jaxpr, const_values, args, env, &plan.last_use, scratch, out);
     }
 
     // Try each monomorphic scalar-arith executor; each bails (returns None) on the
@@ -16144,9 +16135,7 @@ fn run_dense_env_into(
         // Fast path: fuse a maximal cheap-elementwise run starting here into one
         // chunked pass (materializes only the final output). Bails to the normal
         // path below for anything not fuse-eligible.
-        if !controlled
-            && let Some(run) = try_fuse_elementwise_chain(jaxpr, i, env, last_use)
-        {
+        if !controlled && let Some(run) = try_fuse_elementwise_chain(jaxpr, i, env, last_use) {
             let tensor = match run.values {
                 FusedValues::F64(values) => TensorValue::new_f64_values(run.shape, values),
                 FusedValues::F32(values) => TensorValue::new_f32_values(run.shape, values),
@@ -16298,7 +16287,9 @@ mod tests {
 
     #[test]
     fn execution_controls_reject_cancelled_and_expired_empty_programs() {
-        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+        use fj_core::{
+            CancellationToken, ExecutionContext, ExecutionError, with_execution_context,
+        };
 
         let jaxpr = Jaxpr::new(vec![VarId(1)], vec![], vec![VarId(1)], vec![]);
         let args = [Value::scalar_i64(7)];
@@ -16329,20 +16320,18 @@ mod tests {
 
         let jaxpr = make_while_control_flow_jaxpr(0, 1_000_000);
         let context = ExecutionContext::default().with_checkpoint_budget(32);
-        let error = with_execution_context(&context, || {
-            eval_jaxpr(&jaxpr, &[Value::scalar_i64(1)])
-        })
-        .unwrap_err();
+        let error =
+            with_execution_context(&context, || eval_jaxpr(&jaxpr, &[Value::scalar_i64(1)]))
+                .unwrap_err();
         assert_eq!(
             error,
-            InterpreterError::ExecutionInterrupted(
-                ExecutionError::CheckpointBudgetExceeded { limit: 32 }
-            )
+            InterpreterError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                limit: 32
+            })
         );
 
-        let xs = Value::Tensor(
-            TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap(),
-        );
+        let xs =
+            Value::Tensor(TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap());
         for reverse in [false, true] {
             let jaxpr = make_scan_sub_jaxpr_control_flow_jaxpr(reverse);
             let context = ExecutionContext::default().with_checkpoint_budget(32);
@@ -16352,9 +16341,9 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error,
-                InterpreterError::ExecutionInterrupted(
-                    ExecutionError::CheckpointBudgetExceeded { limit: 32 }
-                )
+                InterpreterError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                    limit: 32
+                })
             );
         }
         assert!(!fj_core::execution_context_active());
@@ -16371,15 +16360,13 @@ mod tests {
         let mut runner = compiled.runner();
         assert_eq!(runner.eval(&args).unwrap(), expected.as_slice());
         let context = ExecutionContext::default().with_checkpoint_budget(4);
-        let error = with_execution_context(&context, || {
-            runner.eval(&args).map(<[Value]>::to_vec)
-        })
-        .unwrap_err();
+        let error = with_execution_context(&context, || runner.eval(&args).map(<[Value]>::to_vec))
+            .unwrap_err();
         assert_eq!(
             error,
-            InterpreterError::ExecutionInterrupted(
-                ExecutionError::CheckpointBudgetExceeded { limit: 4 }
-            )
+            InterpreterError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                limit: 4
+            })
         );
         assert_eq!(runner.eval(&args).unwrap(), expected.as_slice());
         assert!(!fj_core::execution_context_active());

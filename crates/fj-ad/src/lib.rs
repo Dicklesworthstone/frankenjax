@@ -84,12 +84,6 @@ impl From<fj_lax::EvalError> for AdError {
     }
 }
 
-impl From<fj_interpreters::InterpreterError> for AdError {
-    fn from(error: fj_interpreters::InterpreterError) -> Self {
-        ad_eval_error(error)
-    }
-}
-
 fn ad_execution_checkpoint() -> Result<(), AdError> {
     fj_core::execution_checkpoint().map_err(AdError::ExecutionInterrupted)
 }
@@ -100,15 +94,6 @@ fn ad_eval_error<E: std::fmt::Display + 'static>(error: E) -> AdError {
     let erased = &error as &dyn std::any::Any;
     if let Some(fj_lax::EvalError::ExecutionInterrupted(interruption)) =
         erased.downcast_ref::<fj_lax::EvalError>()
-    {
-        return AdError::ExecutionInterrupted(interruption.clone());
-    }
-    if let Some(
-        fj_interpreters::InterpreterError::ExecutionInterrupted(interruption)
-        | fj_interpreters::InterpreterError::Primitive(
-            fj_lax::EvalError::ExecutionInterrupted(interruption),
-        ),
-    ) = erased.downcast_ref::<fj_interpreters::InterpreterError>()
     {
         return AdError::ExecutionInterrupted(interruption.clone());
     }
@@ -2021,8 +2006,7 @@ fn value_add(a: &Value, b: &Value) -> Result<Value, AdError> {
             f64::from_bits(*a_bits) + f64::from_bits(*b_bits),
         )));
     }
-    eval_primitive(Primitive::Add, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Add, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 fn zeros_like(v: &Value) -> Value {
@@ -2076,8 +2060,7 @@ fn matrix_inverse_transpose(a: &Value) -> Result<Value, AdError> {
 
     let identity = create_identity_matrix(n, a_t.dtype())?;
 
-    eval_primitive(Primitive::Solve, &[a_t, identity], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Solve, &[a_t, identity], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 fn create_identity_matrix(n: usize, dtype: DType) -> Result<Value, AdError> {
@@ -2095,8 +2078,7 @@ fn create_identity_matrix(n: usize, dtype: DType) -> Result<Value, AdError> {
 
 /// Matrix multiply A @ B using Dot primitive
 fn matrix_multiply(a: &Value, b: &Value) -> Result<Value, AdError> {
-    eval_primitive(Primitive::Dot, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Dot, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 /// Multiply a scalar by a value
@@ -2125,8 +2107,8 @@ fn matrix_trace(a: &Value) -> Result<Value, AdError> {
     let k = n.min(m);
 
     let diagonal = (0..k).map(|i| t.elements[i * m + i]).collect();
-    let diagonal = TensorValue::new(t.dtype, Shape::vector(k as u32), diagonal)
-        .map_err(ad_eval_error)?;
+    let diagonal =
+        TensorValue::new(t.dtype, Shape::vector(k as u32), diagonal).map_err(ad_eval_error)?;
     eval_primitive(
         Primitive::ReduceSum,
         &[Value::Tensor(diagonal)],
@@ -2566,8 +2548,7 @@ fn trigamma_value(x: &Value) -> Result<Value, AdError> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Value::Tensor(
-                TensorValue::new(dtype, tensor.shape.clone(), elements)
-                    .map_err(ad_eval_error)?,
+                TensorValue::new(dtype, tensor.shape.clone(), elements).map_err(ad_eval_error)?,
             ))
         }
     }
@@ -2581,8 +2562,7 @@ fn value_mul(a: &Value, b: &Value) -> Result<Value, AdError> {
             f64::from_bits(*a_bits) * f64::from_bits(*b_bits),
         )));
     }
-    eval_primitive(Primitive::Mul, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Mul, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 /// Elementwise ∂/∂a of the regularized lower incomplete gamma P(a, x),
@@ -2592,8 +2572,7 @@ fn igamma_grad_a_value(a: &Value, x: &Value) -> Result<Value, AdError> {
 }
 
 fn value_neg(a: &Value) -> Result<Value, AdError> {
-    eval_primitive(Primitive::Neg, std::slice::from_ref(a), &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Neg, std::slice::from_ref(a), &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 /// Replace exact zeros in `x` with one, leaving all other elements unchanged.
@@ -2734,19 +2713,16 @@ fn sort_jvp_value(
     }
 
     Ok(Value::Tensor(
-        TensorValue::new(dt.dtype, xt.shape.clone(), result)
-            .map_err(ad_eval_error)?,
+        TensorValue::new(dt.dtype, xt.shape.clone(), result).map_err(ad_eval_error)?,
     ))
 }
 
 fn value_div(a: &Value, b: &Value) -> Result<Value, AdError> {
-    eval_primitive(Primitive::Div, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Div, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 fn value_sub(a: &Value, b: &Value) -> Result<Value, AdError> {
-    eval_primitive(Primitive::Sub, &[a.clone(), b.clone()], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Sub, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 fn value_select(cond: &Value, on_true: &Value, on_false: &Value) -> Result<Value, AdError> {
@@ -2821,8 +2797,7 @@ fn clamp_active_indicators(
     let one = scalar_constant_matching_dtype(1.0, dtype_ref);
     let zero = scalar_constant_matching_dtype(0.0, dtype_ref);
     let cmp = |p: Primitive, a: &Value, b: &Value| {
-        eval_primitive(p, &[a.clone(), b.clone()], &BTreeMap::new())
-            .map_err(ad_eval_error)
+        eval_primitive(p, &[a.clone(), b.clone()], &BTreeMap::new()).map_err(ad_eval_error)
     };
     let ind = |mask: Value| value_select(&mask, &one, &zero);
 
@@ -3286,11 +3261,11 @@ fn contraction_vjp(
         } else {
             [inputs[0].clone(), g.clone()]
         };
-        let mut grad = eval_primitive(plan.primitive, &operands, &plan.params)
-            .map_err(ad_eval_error)?;
+        let mut grad =
+            eval_primitive(plan.primitive, &operands, &plan.params).map_err(ad_eval_error)?;
         if let Some(transpose) = plan.transpose {
-            grad = eval_primitive(Primitive::Transpose, &[grad], &transpose)
-                .map_err(ad_eval_error)?;
+            grad =
+                eval_primitive(Primitive::Transpose, &[grad], &transpose).map_err(ad_eval_error)?;
         }
         if shape(&grad) != shapes[index] {
             return Err(AdError::EvalFailed(format!(
@@ -3767,9 +3742,7 @@ fn bind_sub_jaxpr_consts_as_invars(sub: &Jaxpr) -> std::borrow::Cow<'_, Jaxpr> {
 fn slice_value_axis0(value: &Value, index: usize) -> Result<Value, AdError> {
     match value {
         Value::Scalar(lit) => Ok(Value::Scalar(*lit)),
-        Value::Tensor(t) => t
-            .slice_axis0(index)
-            .map_err(ad_eval_error),
+        Value::Tensor(t) => t.slice_axis0(index).map_err(ad_eval_error),
     }
 }
 
@@ -3787,8 +3760,7 @@ fn stack_values_axis0(
                     dims.extend_from_slice(&t.shape.dims[1..]);
                 }
                 Ok(Value::Tensor(
-                    TensorValue::new(t.dtype, Shape { dims }, vec![])
-                        .map_err(ad_eval_error)?,
+                    TensorValue::new(t.dtype, Shape { dims }, vec![]).map_err(ad_eval_error)?,
                 ))
             }
         };
@@ -3831,8 +3803,7 @@ fn stack_values_axis0(
                 }
             }
             Ok(Value::Tensor(
-                TensorValue::new(dtype, Shape { dims }, elements)
-                    .map_err(ad_eval_error)?,
+                TensorValue::new(dtype, Shape { dims }, elements).map_err(ad_eval_error)?,
             ))
         }
     }
@@ -4027,8 +3998,7 @@ fn eval_sub_jaxpr_equation(equation: &Equation, inputs: &[Value]) -> Result<Vec<
             }
             Ok(result)
         }
-        _ => fj_lax::eval_primitive_multi(primitive, inputs, params)
-            .map_err(ad_eval_error),
+        _ => fj_lax::eval_primitive_multi(primitive, inputs, params).map_err(ad_eval_error),
     }
 }
 
@@ -4392,8 +4362,8 @@ fn jvp_with_sub_jaxprs(
             })
         }
         _ => {
-            let primal_outs = fj_lax::eval_primitive_multi(primitive, primals, params)
-                .map_err(ad_eval_error)?;
+            let primal_outs =
+                fj_lax::eval_primitive_multi(primitive, primals, params).map_err(ad_eval_error)?;
             let tangent_outs = if primal_outs.len() > 1 {
                 jvp_rule_multi(primitive, primals, tangents, &primal_outs, params)?
             } else {
@@ -4654,8 +4624,8 @@ fn primitive_pullback(
             let x = &inputs[0];
             let pi = scalar_constant_matching_dtype(std::f64::consts::PI, x);
             let pi_x = value_mul(&pi, x)?;
-            let cos_pi_x = eval_primitive(Primitive::Cos, &[pi_x], params)
-                .map_err(ad_eval_error)?;
+            let cos_pi_x =
+                eval_primitive(Primitive::Cos, &[pi_x], params).map_err(ad_eval_error)?;
             let sinc_x = eval_primitive(Primitive::Sinc, std::slice::from_ref(x), params)
                 .map_err(ad_eval_error)?;
             let numer = value_sub(&cos_pi_x, &sinc_x)?;
@@ -4917,12 +4887,12 @@ fn primitive_pullback(
             let x_pow_am1 = eval_primitive(Primitive::Pow, &[x.clone(), a_minus_1], params)
                 .map_err(ad_eval_error)?;
             let neg_x = value_neg(x)?;
-            let exp_neg_x = eval_primitive(Primitive::Exp, &[neg_x], params)
-                .map_err(ad_eval_error)?;
+            let exp_neg_x =
+                eval_primitive(Primitive::Exp, &[neg_x], params).map_err(ad_eval_error)?;
             let lgamma_a = eval_primitive(Primitive::Lgamma, std::slice::from_ref(a), params)
                 .map_err(ad_eval_error)?;
-            let gamma_a = eval_primitive(Primitive::Exp, &[lgamma_a], params)
-                .map_err(ad_eval_error)?;
+            let gamma_a =
+                eval_primitive(Primitive::Exp, &[lgamma_a], params).map_err(ad_eval_error)?;
             let numer = value_mul(&x_pow_am1, &exp_neg_x)?;
             let dx = value_div(&numer, &gamma_a)?;
             let da = igamma_grad_a_value(a, x)?;
@@ -4937,12 +4907,12 @@ fn primitive_pullback(
             let x_pow_am1 = eval_primitive(Primitive::Pow, &[x.clone(), a_minus_1], params)
                 .map_err(ad_eval_error)?;
             let neg_x = value_neg(x)?;
-            let exp_neg_x = eval_primitive(Primitive::Exp, &[neg_x], params)
-                .map_err(ad_eval_error)?;
+            let exp_neg_x =
+                eval_primitive(Primitive::Exp, &[neg_x], params).map_err(ad_eval_error)?;
             let lgamma_a = eval_primitive(Primitive::Lgamma, std::slice::from_ref(a), params)
                 .map_err(ad_eval_error)?;
-            let gamma_a = eval_primitive(Primitive::Exp, &[lgamma_a], params)
-                .map_err(ad_eval_error)?;
+            let gamma_a =
+                eval_primitive(Primitive::Exp, &[lgamma_a], params).map_err(ad_eval_error)?;
             let numer = value_mul(&x_pow_am1, &exp_neg_x)?;
             let dx = value_div(&numer, &gamma_a)?;
             let neg_dx = value_neg(&dx)?;
@@ -4973,11 +4943,11 @@ fn primitive_pullback(
             let lgamma_b = eval_primitive(Primitive::Lgamma, std::slice::from_ref(b), params)
                 .map_err(ad_eval_error)?;
             let ab = value_add(a, b)?;
-            let lgamma_ab = eval_primitive(Primitive::Lgamma, &[ab], params)
-                .map_err(ad_eval_error)?;
+            let lgamma_ab =
+                eval_primitive(Primitive::Lgamma, &[ab], params).map_err(ad_eval_error)?;
             let log_beta = value_sub(&value_add(&lgamma_a, &lgamma_b)?, &lgamma_ab)?;
-            let beta = eval_primitive(Primitive::Exp, &[log_beta], params)
-                .map_err(ad_eval_error)?;
+            let beta =
+                eval_primitive(Primitive::Exp, &[log_beta], params).map_err(ad_eval_error)?;
             let numer = value_mul(&x_pow, &omx_pow)?;
             let dx = value_div(&numer, &beta)?;
             // NaN-poison the unsupported a/b grads (0·NaN = NaN, shape-matched).
@@ -4998,10 +4968,10 @@ fn primitive_pullback(
         Primitive::BesselI0e => {
             // d/dx I0e(x) = I1e(x) - sign(x) * I0e(x)
             let x = &inputs[0];
-            let i0e = eval_primitive(Primitive::BesselI0e, inputs, params)
-                .map_err(ad_eval_error)?;
-            let i1e = eval_primitive(Primitive::BesselI1e, inputs, params)
-                .map_err(ad_eval_error)?;
+            let i0e =
+                eval_primitive(Primitive::BesselI0e, inputs, params).map_err(ad_eval_error)?;
+            let i1e =
+                eval_primitive(Primitive::BesselI1e, inputs, params).map_err(ad_eval_error)?;
             let sign_x = eval_primitive(Primitive::Sign, std::slice::from_ref(x), params)
                 .map_err(ad_eval_error)?;
             let sign_i0e = value_mul(&sign_x, &i0e)?;
@@ -5184,8 +5154,8 @@ fn primitive_pullback(
             match input {
                 Value::Scalar(_) => Ok(vec![g.clone()]),
                 Value::Tensor(t) => {
-                    let output_val = eval_primitive(primitive, inputs, params)
-                        .map_err(ad_eval_error)?;
+                    let output_val =
+                        eval_primitive(primitive, inputs, params).map_err(ad_eval_error)?;
 
                     let kept_axes = if let Some(axes_str) = params.get("axes") {
                         let reduced_axes: Vec<usize> = axes_str
@@ -6526,8 +6496,7 @@ fn primitive_pullback(
 
         // Cbrt: d/dx cbrt(x) = 1 / (3 * cbrt(x)^2)
         Primitive::Cbrt => {
-            let cbrt_x = eval_primitive(Primitive::Cbrt, inputs, params)
-                .map_err(ad_eval_error)?;
+            let cbrt_x = eval_primitive(Primitive::Cbrt, inputs, params).map_err(ad_eval_error)?;
             let cbrt_sq = value_mul(&cbrt_x, &cbrt_x)?;
             // Match the "3" constant to cbrt_x's dtype so Complex64
             // intermediates don't widen via F64 constant promotion.
@@ -6676,8 +6645,8 @@ fn primitive_pullback(
                     }
                 };
                 let phase = value_mul(g, sign)?;
-                let imag = eval_primitive(Primitive::Imag, &[phase], params)
-                    .map_err(ad_eval_error)?;
+                let imag =
+                    eval_primitive(Primitive::Imag, &[phase], params).map_err(ad_eval_error)?;
                 eval_primitive(Primitive::Complex, &[g_logabsdet.clone(), imag], params)
                     .map_err(ad_eval_error)?
             } else {
@@ -7809,13 +7778,11 @@ fn dynamic_update_slice_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, A
     )?;
 
     let grad_operand = Value::Tensor(
-        TensorValue::new(g_dtype, g_tensor.shape.clone(), g_op_literals)
-            .map_err(ad_eval_error)?,
+        TensorValue::new(g_dtype, g_tensor.shape.clone(), g_op_literals).map_err(ad_eval_error)?,
     );
 
     let grad_update = Value::Tensor(
-        TensorValue::new(g_dtype, update.shape.clone(), g_upd_literals)
-            .map_err(ad_eval_error)?,
+        TensorValue::new(g_dtype, update.shape.clone(), g_upd_literals).map_err(ad_eval_error)?,
     );
 
     // Return grad for operand, update, and zero for each start index
@@ -8181,12 +8148,8 @@ fn scan_jvp(
             let mut carry_tangent = tangents[0].clone();
             if reverse {
                 for index in (0..leading_dim).rev() {
-                    let x_slice = xs
-                        .slice_axis0(index)
-                        .map_err(ad_eval_error)?;
-                    let x_tangent = xs_tangent
-                        .slice_axis0(index)
-                        .map_err(ad_eval_error)?;
+                    let x_slice = xs.slice_axis0(index).map_err(ad_eval_error)?;
+                    let x_tangent = xs_tangent.slice_axis0(index).map_err(ad_eval_error)?;
                     let next_tangent = jvp_rule(
                         body_op,
                         &[carry_primal.clone(), x_slice.clone()],
@@ -8200,12 +8163,8 @@ fn scan_jvp(
                 }
             } else {
                 for index in 0..leading_dim {
-                    let x_slice = xs
-                        .slice_axis0(index)
-                        .map_err(ad_eval_error)?;
-                    let x_tangent = xs_tangent
-                        .slice_axis0(index)
-                        .map_err(ad_eval_error)?;
+                    let x_slice = xs.slice_axis0(index).map_err(ad_eval_error)?;
+                    let x_tangent = xs_tangent.slice_axis0(index).map_err(ad_eval_error)?;
                     let next_tangent = jvp_rule(
                         body_op,
                         &[carry_primal.clone(), x_slice.clone()],
@@ -9030,8 +8989,7 @@ fn dilate_spatial(tensor: &TensorValue, factors: &[usize]) -> Result<TensorValue
             coord[ax] = 0;
         }
     }
-    TensorValue::new(tensor.dtype, Shape { dims: new_dims }, out)
-        .map_err(ad_eval_error)
+    TensorValue::new(tensor.dtype, Shape { dims: new_dims }, out).map_err(ad_eval_error)
 }
 
 /// Like [`dilate_spatial`] but fills the inserted (hole) positions with `fill`
@@ -9079,8 +9037,7 @@ fn dilate_with_fill(
             coord[ax] = 0;
         }
     }
-    TensorValue::new(tensor.dtype, Shape { dims: new_dims }, out)
-        .map_err(ad_eval_error)
+    TensorValue::new(tensor.dtype, Shape { dims: new_dims }, out).map_err(ad_eval_error)
 }
 
 /// Reduction init literal (the value reduce_window dilation-holes carry), typed to
@@ -9121,8 +9078,7 @@ fn deflate_spatial_slice(v: &Value, factors: &[usize]) -> Result<Value, AdError>
         ("limit_indices".to_owned(), limits.join(",")),
         ("strides".to_owned(), strides.join(",")),
     ]);
-    eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p)
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p).map_err(ad_eval_error)
 }
 
 fn conv_vjp_grouped(
@@ -9176,13 +9132,11 @@ fn conv_vjp_grouped(
             ("start_indices".to_owned(), starts.join(",")),
             ("limit_indices".to_owned(), limits.join(",")),
         ]);
-        eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p)
-            .map_err(ad_eval_error)
+        eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p).map_err(ad_eval_error)
     };
     let concat_last = |parts: &[Value], rank: usize| -> Result<Value, AdError> {
         let p = BTreeMap::from([("dimension".to_owned(), (rank - 1).to_string())]);
-        eval_primitive(Primitive::Concatenate, parts, &p)
-            .map_err(ad_eval_error)
+        eval_primitive(Primitive::Concatenate, parts, &p).map_err(ad_eval_error)
     };
 
     let mut inner = params.clone();
@@ -9248,13 +9202,11 @@ fn conv_vjp_batch_grouped(
             ("start_indices".to_owned(), starts.join(",")),
             ("limit_indices".to_owned(), limits.join(",")),
         ]);
-        eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p)
-            .map_err(ad_eval_error)
+        eval_primitive(Primitive::Slice, std::slice::from_ref(v), &p).map_err(ad_eval_error)
     };
     let concat_axis = |parts: &[Value], axis: usize| -> Result<Value, AdError> {
         let p = BTreeMap::from([("dimension".to_owned(), axis.to_string())]);
-        eval_primitive(Primitive::Concatenate, parts, &p)
-            .map_err(ad_eval_error)
+        eval_primitive(Primitive::Concatenate, parts, &p).map_err(ad_eval_error)
     };
 
     let mut inner = params.clone();
@@ -9612,8 +9564,7 @@ fn scatter_ad_layout(
 ) -> Result<ScatterAdLayout, AdError> {
     // Validate the complete primal contract, including update shape/dtype and
     // index policy, even when the result or update slices have no elements.
-    let output = eval_primitive(Primitive::Scatter, primals, params)
-        .map_err(ad_eval_error)?;
+    let output = eval_primitive(Primitive::Scatter, primals, params).map_err(ad_eval_error)?;
     let Value::Tensor(output) = output else {
         return Err(AdError::EvalFailed(
             "scatter requires a tensor operand".to_owned(),
@@ -9972,8 +9923,7 @@ fn broadcast_g_to_shape_with_axes(
         let g_dtype = dtype_for_literal(lit);
         let elements = vec![*lit; count];
         return Ok(Value::Tensor(
-            TensorValue::new(g_dtype, target_shape.clone(), elements)
-                .map_err(ad_eval_error)?,
+            TensorValue::new(g_dtype, target_shape.clone(), elements).map_err(ad_eval_error)?,
         ));
     }
     // If g is already a tensor, attempt broadcast via eval_primitive
@@ -10184,8 +10134,7 @@ fn reduce_prod_vjp_tensor(
         suffixes[bucket] *= values[index];
     }
     Ok(Value::Tensor(
-        TensorValue::new(tensor.dtype, tensor.shape.clone(), elements)
-            .map_err(ad_eval_error)?,
+        TensorValue::new(tensor.dtype, tensor.shape.clone(), elements).map_err(ad_eval_error)?,
     ))
 }
 
@@ -10784,8 +10733,7 @@ fn cholesky_conjugate(value: &Value) -> Result<Value, AdError> {
 /// Conjugate transpose, retaining the matrix's real or complex dtype.
 fn cholesky_adjoint(value: &Value) -> Result<Value, AdError> {
     let conjugate = cholesky_conjugate(value)?;
-    eval_primitive(Primitive::Transpose, &[conjugate], &BTreeMap::new())
-        .map_err(ad_eval_error)
+    eval_primitive(Primitive::Transpose, &[conjugate], &BTreeMap::new()).map_err(ad_eval_error)
 }
 
 fn cholesky_hermitian_part(value: &Value) -> Result<Value, AdError> {
@@ -10849,8 +10797,7 @@ fn cholesky_project_lower(value: &Value, halve_diagonal: bool) -> Result<Value, 
 /// to a Hermitian adjoint pairing, solve with L^H on both sides, project back
 /// onto Hermitian perturbations, and conjugate the resulting cotangent.
 fn cholesky_vjp(inputs: &[Value], g: &Value) -> Result<Vec<Value>, AdError> {
-    let l = eval_primitive(Primitive::Cholesky, inputs, &BTreeMap::new())
-        .map_err(ad_eval_error)?;
+    let l = eval_primitive(Primitive::Cholesky, inputs, &BTreeMap::new()).map_err(ad_eval_error)?;
     if tensor_value(g, "Cholesky cotangent")?.shape != tensor_value(&l, "Cholesky factor")?.shape {
         return Err(AdError::EvalFailed(
             "gradient shape doesn't match Cholesky factor".to_owned(),
@@ -10967,8 +10914,7 @@ fn solve_vjp(
     let x = match output_values.first() {
         Some(output) => output,
         None => {
-            recomputed = eval_primitive(primitive, inputs, params)
-                .map_err(ad_eval_error)?;
+            recomputed = eval_primitive(primitive, inputs, params).map_err(ad_eval_error)?;
             &recomputed
         }
     };
@@ -10988,8 +10934,7 @@ fn solve_vjp(
             .map_err(ad_eval_error)?;
         (at, params)
     };
-    let z = eval_primitive(primitive, &[at, g.clone()], solve_params)
-        .map_err(ad_eval_error)?;
+    let z = eval_primitive(primitive, &[at, g.clone()], solve_params).map_err(ad_eval_error)?;
     let zx = eval_primitive(
         Primitive::DotGeneral,
         &[z.clone(), x.clone()],
@@ -11018,8 +10963,8 @@ fn solve_vjp(
 /// would lose imaginary Hermitian directions and produce complex diagonals.
 fn cholesky_jvp(primals: &[Value], tangents: &[Value]) -> Result<Value, AdError> {
     require_input_arity(tangents, 1)?;
-    let l = eval_primitive(Primitive::Cholesky, primals, &BTreeMap::new())
-        .map_err(ad_eval_error)?;
+    let l =
+        eval_primitive(Primitive::Cholesky, primals, &BTreeMap::new()).map_err(ad_eval_error)?;
     if tensor_value(&tangents[0], "Cholesky tangent")?.shape
         != tensor_value(&l, "Cholesky factor")?.shape
     {
@@ -11059,8 +11004,7 @@ fn solve_jvp(
             "solve tangent shape doesn't match primal".to_owned(),
         ));
     }
-    let x = eval_primitive(primitive, primals, params)
-        .map_err(ad_eval_error)?;
+    let x = eval_primitive(primitive, primals, params).map_err(ad_eval_error)?;
     let mut da = tangents[0].clone();
     if primitive == Primitive::TriangularSolve {
         da = triangular_solve_projection(&da, params)?;
@@ -11070,8 +11014,7 @@ fn solve_jvp(
         }
     }
     let rhs = value_sub(&tangents[1], &matrix_multiply(&da, &x)?)?;
-    eval_primitive(primitive, &[primals[0].clone(), rhs], params)
-        .map_err(ad_eval_error)
+    eval_primitive(primitive, &[primals[0].clone(), rhs], params).map_err(ad_eval_error)
 }
 
 // ── Forward-mode JVP ───────────────────────────────────────────────
@@ -12288,8 +12231,8 @@ fn jvp_rule(
             // TopK JVP: gather tangents at the same positions as top-k values.
             // The tangent follows the same selection as the primal.
             // Returns tangent for values; indices tangent is zeros.
-            let outputs = eval_primitive_multi(Primitive::TopK, primals, params)
-                .map_err(ad_eval_error)?;
+            let outputs =
+                eval_primitive_multi(Primitive::TopK, primals, params).map_err(ad_eval_error)?;
             let indices = &outputs[1];
             match (&primals[0], &tangents[0], indices) {
                 (Value::Scalar(_), Value::Scalar(t), _) => Ok(Value::Scalar(*t)),
@@ -12566,8 +12509,7 @@ fn build_complex_tensor(dims: Vec<u32>, data: &[(f64, f64)]) -> Result<Value, Ad
         .iter()
         .map(|&(re, im)| Literal::from_complex128(re, im))
         .collect();
-    let t = TensorValue::new(DType::Complex128, Shape { dims }, elements)
-        .map_err(ad_eval_error)?;
+    let t = TensorValue::new(DType::Complex128, Shape { dims }, elements).map_err(ad_eval_error)?;
     Ok(Value::Tensor(t))
 }
 
@@ -12745,9 +12687,11 @@ fn value_and_grad_jaxpr_inner_with_custom_vjp_key(
         {
             return Ok(result);
         }
-        if let Some(result) =
-            try_dense_f64_square_plus_linear_reducesum_value_and_grad(jaxpr, args, custom_vjp_rule_key)?
-        {
+        if let Some(result) = try_dense_f64_square_plus_linear_reducesum_value_and_grad(
+            jaxpr,
+            args,
+            custom_vjp_rule_key,
+        )? {
             return Ok(result);
         }
         if let Some(result) =
@@ -13363,8 +13307,7 @@ fn evaluate_batched_linalg_derivative(
     let outputs = if outputs.len() == layout.output_core_avals.len() {
         outputs
     } else {
-        recomputed = eval_primitive_multi(primitive, inputs, params)
-            .map_err(ad_eval_error)?;
+        recomputed = eval_primitive_multi(primitive, inputs, params).map_err(ad_eval_error)?;
         &recomputed
     };
     let references = if transpose { outputs } else { inputs };
@@ -22789,16 +22732,15 @@ fn jacfwd_from_prepared(
         .filter(|e| primitive_is_compute_heavy(e.primitive))
         .count();
     let heavy_work = heavy_ops.saturating_mul(input_dim);
-    let n_threads = if fj_core::execution_context_active()
-        || heavy_work < JVP_COLUMN_HEAVY_WORK_THRESHOLD
-    {
-        1
-    } else {
-        let cores = std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1);
-        cores.min(input_dim).max(1)
-    };
+    let n_threads =
+        if fj_core::execution_context_active() || heavy_work < JVP_COLUMN_HEAVY_WORK_THRESHOLD {
+            1
+        } else {
+            let cores = std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1);
+            cores.min(input_dim).max(1)
+        };
 
     let columns: Vec<Vec<f64>> = if n_threads <= 1 {
         (0..input_dim)
@@ -23668,10 +23610,7 @@ fn hessian_adjacent_pair_sum(
 /// Validate the public Hessian boundary before any analytical shortcut.
 /// Zero-sized tensor inputs are valid and produce an empty Hessian, but the
 /// objective must still pass symbolic scalar-output and shape validation.
-fn hessian_input_dimensions(
-    jaxpr: &Jaxpr,
-    args: &[Value],
-) -> Result<(Vec<usize>, usize), AdError> {
+fn hessian_input_dimensions(jaxpr: &Jaxpr, args: &[Value]) -> Result<(Vec<usize>, usize), AdError> {
     ad_execution_checkpoint()?;
     if args.is_empty() {
         return Err(AdError::InputArity {
@@ -23791,8 +23730,8 @@ fn evaluate_symbolic_hessian(
     let zero_tangents: Vec<Value> = args.iter().map(zeros_like).collect();
     for basis_idx in 0..input_dim {
         ad_execution_checkpoint()?;
-        let (arg_idx, local_idx) = global_basis_to_arg_index(input_lengths, basis_idx)
-            .ok_or_else(|| {
+        let (arg_idx, local_idx) =
+            global_basis_to_arg_index(input_lengths, basis_idx).ok_or_else(|| {
                 AdError::EvalFailed(format!("unable to resolve basis index {basis_idx}"))
             })?;
         let mut tangents = zero_tangents.clone();
@@ -23954,12 +23893,8 @@ mod tests {
             reason: "typed AD interruption".to_owned(),
         };
         let errors = [
-            ad_eval_error(fj_lax::EvalError::ExecutionInterrupted(interruption.clone())),
-            ad_eval_error(fj_interpreters::InterpreterError::ExecutionInterrupted(
+            ad_eval_error(fj_lax::EvalError::ExecutionInterrupted(
                 interruption.clone(),
-            )),
-            ad_eval_error(fj_interpreters::InterpreterError::Primitive(
-                fj_lax::EvalError::ExecutionInterrupted(interruption.clone()),
             )),
             ad_eval_error(AdError::ExecutionInterrupted(interruption)),
         ];
@@ -24002,7 +23937,8 @@ mod tests {
         })
         .unwrap();
         let reverse =
-            with_execution_context(&healthy, || jacrev_jaxpr_inner(&jaxpr, &primals, None)).unwrap();
+            with_execution_context(&healthy, || jacrev_jaxpr_inner(&jaxpr, &primals, None))
+                .unwrap();
         assert_eq!(forward, reverse);
         assert!(!fj_core::execution_context_active());
     }
@@ -24056,7 +23992,8 @@ mod tests {
         let healthy = ExecutionContext::default().with_checkpoint_budget(1_000_000);
         let matrix = with_execution_context(&healthy, || hessian_jaxpr(&jaxpr, &primals)).unwrap();
         assert_tensor_f64(&matrix, &[1, 1], &[2.0]);
-        let product = with_execution_context(&healthy, || hvp(&jaxpr, &primals, &tangents)).unwrap();
+        let product =
+            with_execution_context(&healthy, || hvp(&jaxpr, &primals, &tangents)).unwrap();
         assert_eq!(product, vec![Value::scalar_f64(2.0)]);
         assert!(!fj_core::execution_context_active());
     }
@@ -42229,11 +42166,7 @@ mod tests {
                 tensor(DType::F32, &[0, 3]),
                 "shape",
             ),
-            (
-                tensor(DType::F32, &[2]),
-                tensor(DType::F64, &[2]),
-                "dtype",
-            ),
+            (tensor(DType::F32, &[2]), tensor(DType::F64, &[2]), "dtype"),
             (
                 tensor(DType::F32, &[0, 2]),
                 tensor(DType::F64, &[0, 2]),
@@ -42419,19 +42352,20 @@ mod tests {
                     }),
                     (false, true) => register_custom_jaxpr_jvp(&jaxpr, move |_, _| {
                         observed.fetch_add(1, Ordering::SeqCst);
-                        Err(AdError::EvalFailed("opaque Jaxpr JVP was executed".to_owned()))
+                        Err(AdError::EvalFailed(
+                            "opaque Jaxpr JVP was executed".to_owned(),
+                        ))
                     }),
                     (false, false) => register_custom_jaxpr_vjp(&jaxpr, move |_, _, _| {
                         observed.fetch_add(1, Ordering::SeqCst);
-                        Err(AdError::EvalFailed("opaque Jaxpr VJP was executed".to_owned()))
+                        Err(AdError::EvalFailed(
+                            "opaque Jaxpr VJP was executed".to_owned(),
+                        ))
                     }),
                 }
                 for dtype in [DType::BF16, DType::F16, DType::F32, DType::F64] {
-                    let args = [cast_ad_value(
-                        &Value::vector_f64(&[1.0, 2.0]).unwrap(),
-                        dtype,
-                    )
-                    .unwrap()];
+                    let args =
+                        [cast_ad_value(&Value::vector_f64(&[1.0, 2.0]).unwrap(), dtype).unwrap()];
                     let tangents = [ones_like(&args[0])];
                     let errors = [
                         hessian_jaxpr(&jaxpr, &args).unwrap_err(),
@@ -50751,8 +50685,8 @@ mod tests {
         super::register_custom_jaxpr_jvp_with_key(
             "test_jacfwd_wide_key",
             move |primals, tangents| {
-                let p_out = fj_interpreters::eval_jaxpr(&wide_jaxpr, primals)
-                    .map_err(ad_eval_error)?;
+                let p_out =
+                    fj_interpreters::eval_jaxpr(&wide_jaxpr, primals).map_err(ad_eval_error)?;
                 let t_flat = super::flatten_value_to_f64(&tangents[0])?;
                 // Custom JVP scales directional derivative by 10.0
                 let sum_t: f64 = t_flat.iter().map(|v| 10.0 * v).sum();

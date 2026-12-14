@@ -1614,11 +1614,8 @@ fn dispatch_ref_inner(request: DispatchRequestRef<'_>) -> Result<DispatchRespons
                 .iter()
                 .map(|&idx| request.args[idx].clone())
                 .collect();
-            let staged = fj_interpreters::staging::stage_jaxpr(
-                &effective_jaxpr,
-                &unknowns,
-                &known_values,
-            );
+            let staged =
+                fj_interpreters::staging::stage_jaxpr(&effective_jaxpr, &unknowns, &known_values);
             let staged = staged.map_err(|error| {
                 if let Some(interruption) = staging_execution_interruption(&error) {
                     DispatchError::Interpreter(InterpreterError::ExecutionInterrupted(interruption))
@@ -3906,8 +3903,8 @@ fn finish_vmap_batch_results(
                 .map(Value::Tensor)
                 .map_err(|e| TransformExecutionError::TensorBuild(e.to_string()))?
         };
-        let placed = batching::move_batch_dim_from_front(&front, target)
-            .map_err(batch_dispatch_error)?;
+        let placed =
+            batching::move_batch_dim_from_front(&front, target).map_err(batch_dispatch_error)?;
         outputs.push(placed);
     }
 
@@ -4302,8 +4299,7 @@ mod tests {
         fj_ad::register_custom_jaxpr_vjp_with_key(rule_key, move |primals, _, cotangent| {
             observed_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(vec![Value::scalar_f64(
-                3.0 * primals[0].as_f64_scalar().unwrap()
-                    * cotangent.as_f64_scalar().unwrap(),
+                3.0 * primals[0].as_f64_scalar().unwrap() * cotangent.as_f64_scalar().unwrap(),
             )])
         });
         let request = |permission: Option<&str>| {

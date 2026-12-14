@@ -103,7 +103,8 @@ impl ExecutionContext {
     /// deadline remains in force.
     #[must_use]
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
-        self.limits.push(Arc::new(ExecutionLimit::Deadline(deadline)));
+        self.limits
+            .push(Arc::new(ExecutionLimit::Deadline(deadline)));
         self
     }
 
@@ -140,7 +141,7 @@ impl ExecutionContext {
         for limit in &self.limits {
             if let ExecutionLimit::Checkpoints { limit, remaining } = limit.as_ref() {
                 remaining
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                         value.checked_sub(1)
                     })
                     .map_err(|_| ExecutionError::CheckpointBudgetExceeded { limit: *limit })?;
@@ -151,7 +152,11 @@ impl ExecutionContext {
 
     fn inherit(&mut self, context: &Self) {
         for limit in &context.limits {
-            if !self.limits.iter().any(|existing| Arc::ptr_eq(existing, limit)) {
+            if !self
+                .limits
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, limit))
+            {
                 self.limits.push(Arc::clone(limit));
             }
         }
@@ -251,7 +256,10 @@ mod tests {
         );
         assert!(!execution_context_active());
         token.reset();
-        assert_eq!(with_execution_context(&context, execution_checkpoint), Ok(()));
+        assert_eq!(
+            with_execution_context(&context, execution_checkpoint),
+            Ok(())
+        );
 
         let expired = context.with_deadline(Instant::now());
         assert_eq!(
@@ -288,7 +296,10 @@ mod tests {
         let context = ExecutionContext::default().with_checkpoint_budget(1);
         with_execution_context(&context, || {
             let captured = current_execution_context().unwrap();
-            assert_eq!(with_execution_context(&captured, execution_checkpoint), Ok(()));
+            assert_eq!(
+                with_execution_context(&captured, execution_checkpoint),
+                Ok(())
+            );
             assert_eq!(
                 execution_checkpoint(),
                 Err(ExecutionError::CheckpointBudgetExceeded { limit: 1 })

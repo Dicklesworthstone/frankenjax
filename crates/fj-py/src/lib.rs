@@ -13799,6 +13799,7 @@ mod tests {
             globals.set_item("fj", module).unwrap();
             py.run(
                 pyo3::ffi::c_str!(r#"
+import typing  # Complete initialization before concurrent dataclass annotation checks.
 from dataclasses import dataclass, field
 
 @fj.tree_util.register_dataclass
@@ -17575,6 +17576,7 @@ assert all(watch() is None for watch in watches), 'callback/key cycles were reta
             py.run(
                 pyo3::ffi::c_str!(
                     r#"
+import typing  # Complete initialization before concurrent dataclass annotation checks.
 from dataclasses import dataclass, field
 
 class ShapeOnly:

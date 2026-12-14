@@ -713,9 +713,10 @@ pub fn eval_shape_avals(
     // Reuse the tracer's abstract interpreter so public shape queries, staged
     // transforms, and nested control-flow regions enforce the same rules.
     // This also rejects shadowed bindings instead of silently replacing them.
-    let env = fj_trace::infer_jaxpr_var_avals(jaxpr, in_avals).map_err(|err| ApiError::EvalError {
-        detail: format!("eval_shape: {err}"),
-    })?;
+    let env =
+        fj_trace::infer_jaxpr_var_avals(jaxpr, in_avals).map_err(|err| ApiError::EvalError {
+            detail: format!("eval_shape: {err}"),
+        })?;
     jaxpr
         .outvars
         .iter()

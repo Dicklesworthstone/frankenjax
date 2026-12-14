@@ -11276,7 +11276,9 @@ mod tests {
 
     #[test]
     fn execution_cancellation_stops_functional_while_after_first_body() {
-        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+        use fj_core::{
+            CancellationToken, ExecutionContext, ExecutionError, with_execution_context,
+        };
 
         let token = CancellationToken::new();
         let context = ExecutionContext::new(token.clone());
@@ -11306,7 +11308,9 @@ mod tests {
 
     #[test]
     fn execution_cancellation_is_observed_after_final_scan_callback() {
-        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+        use fj_core::{
+            CancellationToken, ExecutionContext, ExecutionError, with_execution_context,
+        };
 
         let token = CancellationToken::new();
         let context = ExecutionContext::new(token.clone());
@@ -11334,9 +11338,8 @@ mod tests {
     fn execution_budgets_cover_primitive_scans_and_fori_loop() {
         use fj_core::{ExecutionContext, ExecutionError, with_execution_context};
 
-        let xs = Value::Tensor(
-            TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap(),
-        );
+        let xs =
+            Value::Tensor(TensorValue::new_i64_values(Shape::vector(128), vec![1; 128]).unwrap());
         for (primitive, inputs) in [
             (Primitive::Scan, vec![Value::scalar_i64(0), xs.clone()]),
             (Primitive::AssociativeScan, vec![xs]),
@@ -11348,9 +11351,9 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error,
-                EvalError::ExecutionInterrupted(
-                    ExecutionError::CheckpointBudgetExceeded { limit: 8 }
-                )
+                EvalError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                    limit: 8
+                })
             );
         }
         let context = ExecutionContext::default().with_checkpoint_budget(8);
@@ -11365,9 +11368,7 @@ mod tests {
         assert!(body_calls > 0 && body_calls < 100_000);
         assert_eq!(
             error,
-            EvalError::ExecutionInterrupted(
-                ExecutionError::CheckpointBudgetExceeded { limit: 8 }
-            )
+            EvalError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded { limit: 8 })
         );
         let expired = ExecutionContext::default().with_deadline(std::time::Instant::now());
         assert_eq!(

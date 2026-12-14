@@ -172,9 +172,9 @@ mod tests {
             ] {
                 assert!(matches!(
                     error,
-                    ApiError::ExecutionInterrupted(
-                        ExecutionError::CheckpointBudgetExceeded { limit: 23 }
-                    )
+                    ApiError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                        limit: 23
+                    })
                 ));
             }
         }

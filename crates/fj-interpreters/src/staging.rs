@@ -443,37 +443,45 @@ mod tests {
 
     #[test]
     fn execution_controls_reach_cached_staging_and_known_outputs() {
-        use fj_core::{CancellationToken, ExecutionContext, ExecutionError, with_execution_context};
+        use fj_core::{
+            CancellationToken, ExecutionContext, ExecutionError, with_execution_context,
+        };
 
         let program = build_program(ProgramSpec::Square);
         let inputs = [Value::scalar_f64(3.0)];
         let staged = stage_jaxpr(&program, &[false], &inputs).unwrap();
-        assert_eq!(execute_staged(&staged, &[]).unwrap(), vec![Value::scalar_f64(9.0)]);
+        assert_eq!(
+            execute_staged(&staged, &[]).unwrap(),
+            vec![Value::scalar_f64(9.0)]
+        );
         let token = CancellationToken::new();
         token.cancel("cancel staged execution");
         let context = ExecutionContext::new(token);
         assert!(matches!(
             with_execution_context(&context, || stage_jaxpr(&program, &[false], &inputs)),
-            Err(StagingError::KnownEval(InterpreterError::ExecutionInterrupted(
-                ExecutionError::Cancelled { .. }
-            )))
+            Err(StagingError::KnownEval(
+                InterpreterError::ExecutionInterrupted(ExecutionError::Cancelled { .. })
+            ))
         ));
         assert!(matches!(
             with_execution_context(&context, || execute_staged(&staged, &[])),
-            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
-                ExecutionError::Cancelled { .. }
-            )))
+            Err(StagingError::UnknownEval(
+                InterpreterError::ExecutionInterrupted(ExecutionError::Cancelled { .. })
+            ))
         ));
 
         let expired = ExecutionContext::default().with_deadline(Instant::now());
         assert!(matches!(
             with_execution_context(&expired, || execute_staged(&staged, &[])),
-            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
-                ExecutionError::DeadlineExceeded
-            )))
+            Err(StagingError::UnknownEval(
+                InterpreterError::ExecutionInterrupted(ExecutionError::DeadlineExceeded)
+            ))
         ));
         assert!(!fj_core::execution_context_active());
-        assert_eq!(execute_staged(&staged, &[]).unwrap(), vec![Value::scalar_f64(9.0)]);
+        assert_eq!(
+            execute_staged(&staged, &[]).unwrap(),
+            vec![Value::scalar_f64(9.0)]
+        );
     }
 
     #[test]
@@ -486,9 +494,11 @@ mod tests {
         let context = ExecutionContext::default().with_checkpoint_budget(2);
         assert!(matches!(
             with_execution_context(&context, || execute_staged(&staged, &inputs)),
-            Err(StagingError::UnknownEval(InterpreterError::ExecutionInterrupted(
-                ExecutionError::CheckpointBudgetExceeded { limit: 2 }
-            )))
+            Err(StagingError::UnknownEval(
+                InterpreterError::ExecutionInterrupted(ExecutionError::CheckpointBudgetExceeded {
+                    limit: 2
+                })
+            ))
         ));
         assert_eq!(
             execute_staged(&staged, &inputs).unwrap(),
