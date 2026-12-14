@@ -4688,8 +4688,10 @@ fn complex_extremum_prefix(values: &mut [(f64, f64)], maximum: bool) {
         return;
     }
     let mut odd: Vec<_> = values
-        .chunks_exact(2)
-        .map(|pair| crate::arithmetic::complex_extremum(pair[0], pair[1], maximum))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[left, right]| crate::arithmetic::complex_extremum(left, right, maximum))
         .collect();
     complex_extremum_prefix(&mut odd, maximum);
     for index in 1..values.len() {
