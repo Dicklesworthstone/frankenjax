@@ -1280,6 +1280,23 @@ to avoid overflowing the gamma/beta normalizers. Endpoint expressions retain
 the analytic derivatives of integer shapes, including shape one. Very large
 shape parameters can still overflow the direct endpoint expression.
 
+Python callables use `fj.lax.igamma(a, x)`, `fj.lax.igammac(a, x)`, and
+`fj.lax.betainc(a, b, x)`. These entry points support eager arrays and
+scalars, broadcasting, and tracing. Python scalar parameters follow the common
+precision of the typed operands; explicitly typed arrays keep their own
+precision. Calls containing only Python floats use F64. Constant CDF calls
+inside a traced function are staged into its graph, so `eval_shape` remains
+abstract even when all operands are constants or captured arrays.
+
+```python
+x = fj.asarray([0.25, 0.5, 0.75], dtype="F32")
+loss = lambda values: fj.lax.betainc(2.0, 3.0, values).sum()
+
+gradient = fj.jit(fj.grad(loss))(x)
+direction = fj.asarray([1.0, 1.0, 1.0], dtype="F32")
+product, = fj.hvp(loss, [x], [direction])
+```
+
 Activity is structural: a numerical zero tangent does not turn a differentiated
 shape parameter into a constant. Unsupported symbolic derivatives of the shape
 parameters return an error. Endpoint handling follows FrankenJAX's analytic

@@ -12244,7 +12244,7 @@ fn random_gamma(key: &Bound<'_, PyAny>, alpha: f64, shape: Vec<u32>) -> PyResult
     .map_err(runtime_error)
 }
 
-// ── Dual-dispatch helpers for nn, linalg, and fft submodules ────────
+// ── Dual-dispatch helpers for lax, nn, linalg, and fft submodules ───
 
 fn eval_traced_single(
     py: Python<'_>,
@@ -12345,6 +12345,54 @@ fn dispatch_binary_op(
     Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
         "expected Tracer or Array (PyValue) arguments",
     ))
+}
+
+fn dispatch_cdf_operands(
+    py: Python<'_>,
+    operands: &[&Bound<'_, PyAny>],
+    f: impl FnOnce(&[fj_trace::TracerRef]) -> Result<fj_trace::TracerRef, fj_trace::TraceError>,
+) -> PyResult<Py<PyAny>> {
+    // Resolve all strong operands before coercing weak Python scalars. Using
+    // only the first Array or tracer would round a weak value to F16 even when
+    // a later F64 operand requires the result to retain that precision.
+    let dtype = common_array_dtype(operands.iter().filter_map(|obj| {
+        obj.extract::<PyRef<'_, PyTracer>>()
+            .map(|tracer| tracer.inner.aval().dtype)
+            .or_else(|_| {
+                obj.extract::<PyRef<'_, PyValue>>()
+                    .map(|value| value.inner.dtype())
+            })
+            .ok()
+    }))?;
+    if let Some(anchor) = operands
+        .iter()
+        .find_map(|obj| obj.extract::<PyRef<'_, PyTracer>>().ok())
+    {
+        let inputs = operands
+            .iter()
+            .map(|obj| py_any_to_tracer_with_dtype(&anchor.inner, obj, dtype))
+            .collect::<PyResult<Vec<_>>>()?;
+        let out = f(&inputs).map_err(trace_error_to_py_err)?;
+        return Ok(Py::new(py, PyTracer::from_tracer(out))?.into_any());
+    }
+    // With no Array operands, ordinary Python floats retain the default F64
+    // dtype. Explicit Array dtypes are never changed by weak-scalar coercion.
+    let values = operands
+        .iter()
+        .map(|obj| py_constant_value(obj, dtype))
+        .collect::<PyResult<Vec<_>>>()?;
+    if fj_trace::is_tracing() {
+        // A constant expression inside jit/grad/eval_shape must be recorded in
+        // the active graph instead of opening an eager numerical evaluation.
+        let inputs = values
+            .into_iter()
+            .map(fj_trace::TracerRef::constant)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(trace_error_to_py_err)?;
+        let out = f(&inputs).map_err(trace_error_to_py_err)?;
+        return Ok(Py::new(py, PyTracer::from_tracer(out))?.into_any());
+    }
+    Ok(Py::new(py, eval_traced_single(py, &values, f)?)?.into_any())
 }
 
 fn dispatch_array_operands<'py>(
@@ -13035,6 +13083,39 @@ fn dispatch_python_branches<'py>(
         return Err(value_error("unexpected control-flow output leaves"));
     }
     Ok(result)
+}
+
+/// Regularized lower incomplete gamma P(a, x), with elementwise broadcasting.
+#[pyfunction(name = "igamma")]
+fn py_lax_igamma(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    dispatch_cdf_operands(py, &[a, x], |inputs| inputs[0].igamma(&inputs[1]))
+}
+
+/// Regularized upper incomplete gamma Q(a, x), with elementwise broadcasting.
+#[pyfunction(name = "igammac")]
+fn py_lax_igammac(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    dispatch_cdf_operands(py, &[a, x], |inputs| inputs[0].igammac(&inputs[1]))
+}
+
+/// Regularized incomplete beta I_x(a, b), with elementwise broadcasting.
+#[pyfunction(name = "betainc")]
+fn py_lax_betainc(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    dispatch_cdf_operands(py, &[a, b, x], |inputs| {
+        inputs[0].betainc(&inputs[1], &inputs[2])
+    })
 }
 
 /// Select between two callable branches with matching result trees and arrays.
@@ -13829,6 +13910,9 @@ fn register_submodules(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&tree_mod)?;
 
     let lax_mod = PyModule::new(py, "lax")?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_igamma, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_igammac, &lax_mod)?)?;
+    lax_mod.add_function(wrap_pyfunction!(py_lax_betainc, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_cond, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_switch, &lax_mod)?)?;
     lax_mod.add_function(wrap_pyfunction!(py_lax_while_loop, &lax_mod)?)?;
@@ -19637,6 +19721,253 @@ for operation in [lambda: deleted + 1, lambda: 1 + deleted, lambda: -deleted]:
                 None,
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn python_lax_cdfs_preserve_precision_broadcast_and_trace_every_operand() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+
+cases = (
+    (fj.lax.igamma, (2.0,), lambda x: 1.0 - math.exp(-x) * (1.0 + x)),
+    (fj.lax.igammac, (2.0,), lambda x: math.exp(-x) * (1.0 + x)),
+    (fj.lax.betainc, (2.0, 3.0), lambda x: 6*x*x - 8*x**3 + 3*x**4),
+)
+samples = [0.0, 0.25, 0.75, 1.0]
+
+def check(actual, expected, dtype, shape):
+    assert actual.dtype == dtype and actual.shape == shape, (actual.dtype, actual.shape)
+    numbers = actual.ravel().tolist()
+    assert len(numbers) == len(expected)
+    tolerance = 3e-5 if dtype == 'F32' else 3e-11
+    for number, reference in zip(numbers, expected):
+        assert math.isfinite(number) and abs(number-reference) <= tolerance*(1+abs(reference)), (
+            number, reference
+        )
+
+for operation, parameters, reference in cases:
+    check(operation(*parameters, 0.25), [reference(0.25)], 'F64', ())
+    constant = lambda: operation(*parameters, 0.25)
+    check(fj.jit(constant)(), [reference(0.25)], 'F64', ())
+    scaled = lambda weight: weight * operation(*parameters, 0.25)
+    check(fj.jit(fj.grad(scaled))(fj.asarray(2.0)), [reference(0.25)], 'F64', ())
+    captured_parameters = [fj.asarray(value, dtype='F32') for value in parameters]
+    captured_x = fj.asarray([0.25, 0.75], dtype='F32')
+
+    def abstract_only():
+        with fj.no_execution(True):
+            graph = fj.make_jaxpr(constant, [])
+            assert operation.__name__ in graph.primitives, graph.primitives
+            metadata = fj.eval_shape(fj.jit(constant), ())
+            assert metadata.shape == () and metadata.dtype == 'F64'
+            gradient = fj.eval_shape(fj.jit(fj.grad(scaled)), (fj.ShapeDtypeStruct((), 'F64'),))
+            assert gradient.shape == () and gradient.dtype == 'F64'
+            captured = fj.eval_shape(lambda: operation(*captured_parameters, captured_x), ())
+            assert captured.shape == (2,) and captured.dtype == 'F32'
+    # Any hidden eager CDF evaluation while tracing would exhaust this budget.
+    fj.with_execution_context(fj.ExecutionContext(checkpoint_budget=0), abstract_only)
+
+for dtype in ('F32', 'F64'):
+    x = fj.asarray(samples, dtype=dtype)
+    empty = fj.asarray([], dtype=dtype).reshape((0, 2))
+    for operation, parameters, reference in cases:
+        expected = [reference(value) for value in samples]
+        check(operation(*parameters, x), expected, dtype, (4,))
+        compiled = fj.jit(lambda value: operation(*parameters, value))
+        check(compiled(x), expected, dtype, (4,))
+        check(compiled(x), expected, dtype, (4,))
+        check(operation(*parameters, empty), [], dtype, (0, 2))
+        check(compiled(empty), [], dtype, (0, 2))
+
+        # The floating point precision of a weak Python shape parameter follows
+        # the Array; all three beta operands also support NumPy broadcasting.
+        first = fj.asarray([[2.0], [2.0]], dtype=dtype)
+        check(operation(first, *parameters[1:], x), expected*2, dtype, (2, 4))
+
+        # Trace each slot independently, including captured Array operands.
+        arguments = [fj.asarray(value, dtype=dtype) for value in (*parameters, 0.25)]
+        for index in range(len(arguments)):
+            def traced(value):
+                inputs = list(arguments)
+                inputs[index] = value
+                return operation(*inputs)
+            check(fj.jit(traced)(arguments[index]), [reference(0.25)], dtype, ())
+
+        # Explicitly typed scalar Arrays are strong operands, not weak scalars.
+        strong = fj.asarray(2.0, dtype='F64')
+        check(operation(strong, *parameters[1:], x), expected, 'F64', (4,))
+
+check(fj.lax.betainc(2.0, fj.asarray(3.0, dtype='F32'), 0.25), [0.26171875], 'F32', ())
+check(fj.lax.betainc(fj.asarray(2.0, dtype='F32'), fj.asarray(3.0, dtype='F64'), 0.25),
+      [0.26171875], 'F64', ())
+
+# A weak scalar must use every strong operand's common precision. For the
+# uniform beta distribution I_x(1, 1) = x, including x not representable in F16.
+for probability in (1e-8, 1.0 - 1e-8):
+    arguments = [fj.asarray(1.0, dtype='F16'), fj.asarray(1.0, dtype='F64'), probability]
+    check(fj.lax.betainc(*arguments), [probability], 'F64', ())
+    for index in range(3):
+        def mixed(value):
+            inputs = list(arguments)
+            inputs[index] = value
+            return fj.lax.betainc(*inputs)
+        check(fj.jit(mixed)(arguments[index]), [probability], 'F64', ())
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python CDF operand dispatch failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_lax_cdfs_compose_exact_x_derivatives_with_jit_vmap_and_hvp() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+import math
+
+cases = (
+    (lambda x: fj.lax.igamma(2.0, x),
+     lambda x: x*math.exp(-x), lambda x: (1-x)*math.exp(-x)),
+    (lambda x: fj.lax.igammac(2.0, x),
+     lambda x: -x*math.exp(-x), lambda x: (x-1)*math.exp(-x)),
+    (lambda x: fj.lax.betainc(2.0, 3.0, x),
+     lambda x: 12*x*(1-x)**2, lambda x: 12-48*x+36*x*x),
+)
+samples, directions = [0.0, 0.25, 0.75, 1.0], [2.0, -1.0, 0.5, 3.0]
+
+def check(actual, expected, dtype):
+    assert actual.dtype == dtype
+    tolerance = 3e-5 if dtype == 'F32' else 3e-11
+    numbers = actual.ravel().tolist()
+    assert len(numbers) == len(expected)
+    for number, reference in zip(numbers, expected):
+        assert math.isfinite(number) and abs(number-reference) <= tolerance*(1+abs(reference)), (
+            number, reference
+        )
+
+for dtype in ('F32', 'F64'):
+    x = fj.asarray(samples, dtype=dtype)
+    direction = fj.asarray(directions, dtype=dtype)
+    scalar = fj.asarray(0.25, dtype=dtype)
+    for function, first, second in cases:
+        gradient = fj.grad(function)
+        check(gradient(scalar), [first(0.25)], dtype)
+        mapped = fj.jit(fj.vmap(gradient))
+        check(mapped(x), [first(value) for value in samples], dtype)
+        check(mapped(x), [first(value) for value in samples], dtype)
+        curvature = fj.jit(fj.vmap(fj.grad(gradient)))
+        check(curvature(x), [second(value) for value in samples], dtype)
+        primal, tangent = fj.jit(lambda values, delta: fj.jvp(function, (values,), (delta,)))(
+            x, direction
+        )
+        check(primal, function(x).tolist(), dtype)
+        check(tangent, [first(value)*delta for value, delta in zip(samples, directions)], dtype)
+
+        # Direct HVP and staged forward-over-reverse agree, without a dense
+        # Hessian allocation or numerical differentiation of the CDF kernel.
+        loss = lambda values: function(values).sum()
+        expected = [second(value)*delta for value, delta in zip(samples, directions)]
+        product, = fj.hvp(loss, [x], [direction])
+        assert product.shape == x.shape
+        check(product, expected, dtype)
+        _, staged_product = fj.jit(lambda values, delta: fj.jvp(
+            fj.grad(loss), (values,), (delta,)
+        ))(x, direction)
+        check(staged_product, expected, dtype)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python exact CDF derivatives failed: {error}");
+            });
+        });
+    }
+
+    #[test]
+    fn python_lax_cdfs_reject_invalid_operands_and_preserve_cancellation() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let module = PyModule::new(py, "frankenjax").unwrap();
+            frankenjax(&module).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("fj", module).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+x = fj.asarray([0.25, 0.75], dtype='F32')
+cases = ((fj.lax.igamma, (2.0,)), (fj.lax.igammac, (2.0,)),
+         (fj.lax.betainc, (2.0, 3.0)))
+
+def rejects(error_type, function, fragment):
+    try:
+        function()
+    except error_type as error:
+        assert fragment in str(error).lower(), str(error)
+    else:
+        raise AssertionError('CDF accepted invalid operands')
+
+for operation, parameters in cases:
+    rejects(TypeError, lambda: operation(*parameters, object()), 'unsupported operand')
+    rejects(TypeError, lambda: operation(object(), *parameters[1:], x), 'unsupported operand')
+    rejects(ValueError, lambda: operation(fj.asarray([2., 2., 2.]), *parameters[1:], x), 'shape')
+    for invalid in (1, True, 1+0j):
+        rejects(RuntimeError, lambda: operation(*parameters, invalid), 'floating operands')
+    for invalid in (fj.asarray([1, 2]), fj.asarray([True, False]), fj.asarray([1+0j, 2+0j])):
+        rejects(RuntimeError, lambda: operation(*parameters, invalid), 'floating operands')
+        rejects(RuntimeError, lambda: fj.jit(lambda value: operation(*parameters, value))(invalid),
+                'floating operands')
+    deleted = fj.asarray(2.0)
+    deleted.delete()
+    rejects(RuntimeError, lambda: operation(deleted, *parameters[1:], x), 'deleted')
+    rejects(TypeError, lambda: operation(), 'required')
+
+    token = fj.CancellationToken()
+    token.cancel('stop the CDF')
+    context = fj.ExecutionContext(token)
+    for evaluate in (lambda: operation(*parameters, 0.25),
+                     lambda: operation(*parameters, x),
+                     lambda: fj.jit(lambda value: operation(*parameters, value))(x)):
+        try:
+            fj.with_execution_context(context, evaluate)
+        except fj.CancelledError as error:
+            assert error.reason == 'stop the CDF'
+        else:
+            raise AssertionError('CDF evaluation bypassed execution controls')
+    token.reset()
+    assert operation(*parameters, x).shape == (2,)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap_or_else(|error| {
+                error.print(py);
+                panic!("Python CDF validation failed: {error}");
+            });
         });
     }
 
