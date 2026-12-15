@@ -550,7 +550,6 @@ fn jit_vmap_grad_selects_per_lane_branch_captures() {
     }
 }
 
-
 #[test]
 fn pmap_collective_scan_preserves_dynamic_captures_reverse_order_and_empty_shapes() {
     for reverse in [false, true] {
@@ -692,9 +691,9 @@ fn pmap_collective_while_conditions_and_bodies_share_captures_and_execution_limi
         .expect_err("collective loop execution consumes the enclosing checkpoint budget");
     assert!(matches!(
         error,
-        fj_api::ApiError::ExecutionInterrupted(
-            fj_api::ExecutionError::CheckpointBudgetExceeded { limit: 32 }
-        )
+        fj_api::ApiError::ExecutionInterrupted(fj_api::ExecutionError::CheckpointBudgetExceeded {
+            limit: 32
+        })
     ));
     assert!(!fj_api::execution_context_active());
     assert_eq!(mapped.call(args(20.0)).unwrap(), response.outputs);

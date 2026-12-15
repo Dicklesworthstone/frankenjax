@@ -13991,19 +13991,23 @@ fn eval_ternary_elementwise(
     let a_val = &inputs[0];
     let b_val = &inputs[1];
     let x_val = &inputs[2];
+    let out_dtype = promote_dtype(promote_dtype(a_val.dtype(), b_val.dtype()), x_val.dtype());
 
     // All scalars -> scalar output
     if let (Value::Scalar(a), Value::Scalar(b), Value::Scalar(x)) = (a_val, b_val, x_val) {
         let a_f = a.as_f64().unwrap_or(0.0);
         let b_f = b.as_f64().unwrap_or(0.0);
         let x_f = x.as_f64().unwrap_or(0.0);
-        return Ok(Value::Scalar(Literal::from_f64(op(a_f, b_f, x_f))));
+        return Ok(Value::Scalar(real_literal_from_f64(
+            out_dtype,
+            op(a_f, b_f, x_f),
+        )));
     }
 
     // Convert scalars to 0-d tensors for uniform handling
     let scalar_to_tensor = |v: &Value| -> Result<TensorValue, EvalError> {
         match v {
-            Value::Scalar(lit) => TensorValue::new(DType::F64, Shape { dims: vec![] }, vec![*lit])
+            Value::Scalar(lit) => TensorValue::new(v.dtype(), Shape { dims: vec![] }, vec![*lit])
                 .map_err(EvalError::from),
             Value::Tensor(t) => Ok(t.clone()),
         }
@@ -14028,7 +14032,7 @@ fn eval_ternary_elementwise(
     let total_elements: usize = out_shape.dims.iter().map(|&d| d as usize).product();
     if total_elements == 0 {
         return Ok(Value::Tensor(TensorValue::new(
-            DType::F64,
+            out_dtype,
             out_shape,
             vec![],
         )?));
@@ -14084,11 +14088,12 @@ fn eval_ternary_elementwise(
                     start += len;
                 }
             });
-            let elements: Vec<Literal> = out.into_iter().map(Literal::from_f64).collect();
+            let elements: Vec<Literal> = out
+                .into_iter()
+                .map(|value| real_literal_from_f64(out_dtype, value))
+                .collect();
             return Ok(Value::Tensor(TensorValue::new(
-                DType::F64,
-                out_shape,
-                elements,
+                out_dtype, out_shape, elements,
             )?));
         }
     }
@@ -14096,13 +14101,11 @@ fn eval_ternary_elementwise(
     let mut elements = Vec::with_capacity(total_elements);
     let mut multi = Vec::with_capacity(rank);
     for flat in 0..total_elements {
-        elements.push(Literal::from_f64(eval_at(flat, &mut multi)));
+        elements.push(real_literal_from_f64(out_dtype, eval_at(flat, &mut multi)));
     }
 
     Ok(Value::Tensor(TensorValue::new(
-        DType::F64,
-        out_shape,
-        elements,
+        out_dtype, out_shape, elements,
     )?))
 }
 
@@ -19606,8 +19609,7 @@ mod tests {
         });
         // f32 = JAX's DEFAULT float dtype, and its incomplete-gamma is even SLOWER there (igamma
         // 461.7ms, igammac 4041.4ms). fj's binary expensive path threads f32 too (is_expensive_binary
-        // -> eval_same_shape_f32_expensive_parallel, computed in f64, output f32). (betainc's ternary
-        // path always emits f64 regardless of input dtype, so its f32 case is omitted here.)
+        // -> eval_same_shape_f32_expensive_parallel, computed in f64, output f32).
         let to_f32 = |v: &Value| {
             let s: Vec<f32> = v
                 .as_tensor()
@@ -20702,6 +20704,152 @@ mod tests {
                     got_slice[r * inner + j].to_bits(),
                     want.to_bits(),
                     "mismatch at ({r},{j})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn betainc_preserves_floating_dtype_and_broadcast_shape() {
+        let scalar = |dtype, value| Value::Scalar(real_literal_from_f64(dtype, value));
+        let tensor = |dtype, dims: &[u32], values: &[f64]| {
+            Value::Tensor(
+                TensorValue::new(
+                    dtype,
+                    Shape {
+                        dims: dims.to_vec(),
+                    },
+                    values
+                        .iter()
+                        .map(|&value| real_literal_from_f64(dtype, value))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let xs = [0.0, 0.25, 0.5, 0.75, 1.0];
+        // I_x(2,3) = 6x^2 - 8x^3 + 3x^4. All inputs are exactly
+        // representable in every supported floating precision.
+        let expected = [0.0, 0.26171875, 0.6875, 0.94921875, 1.0];
+        for dtype in [DType::BF16, DType::F16, DType::F32, DType::F64] {
+            let tolerance = match dtype {
+                DType::BF16 => 0.002,
+                DType::F16 => 0.0003,
+                DType::F32 => 1e-7,
+                _ => 1e-12,
+            };
+            for (&x, &expected) in xs.iter().zip(&expected) {
+                let result = eval_betainc(
+                    Primitive::Betainc,
+                    &[scalar(dtype, 2.0), scalar(dtype, 3.0), scalar(dtype, x)],
+                )
+                .unwrap();
+                assert_eq!(result.dtype(), dtype);
+                assert!((result.as_f64_scalar().unwrap() - expected).abs() <= tolerance);
+            }
+            let result = eval_betainc(
+                Primitive::Betainc,
+                &[
+                    scalar(dtype, 2.0),
+                    tensor(dtype, &[2, 1], &[3.0, 3.0]),
+                    tensor(dtype, &[1, 5], &xs),
+                ],
+            )
+            .unwrap();
+            let result = result.as_tensor().unwrap();
+            assert_eq!(result.dtype, dtype);
+            assert_eq!(result.shape.dims, [2, 5]);
+            for (value, expected) in result.elements.iter().zip(expected.iter().cycle()) {
+                assert!((value.as_f64().unwrap() - expected).abs() <= tolerance);
+            }
+            for (dims, xs) in [(&[][..], &[0.5][..]), (&[2, 0][..], &[][..])] {
+                let result = eval_betainc(
+                    Primitive::Betainc,
+                    &[
+                        scalar(dtype, 2.0),
+                        scalar(dtype, 3.0),
+                        tensor(dtype, dims, xs),
+                    ],
+                )
+                .unwrap();
+                let result = result.as_tensor().unwrap();
+                assert_eq!(result.dtype, dtype);
+                assert_eq!(result.shape.dims, dims);
+                assert_eq!(result.len(), xs.len());
+            }
+        }
+    }
+
+    #[test]
+    fn betainc_promotes_mixed_floats_and_rejects_nonfloating_operands() {
+        for (a, b, x, expected) in [
+            (DType::BF16, DType::F16, DType::F16, DType::F32),
+            (DType::F32, DType::BF16, DType::F16, DType::F32),
+            (DType::F16, DType::F32, DType::F64, DType::F64),
+        ] {
+            let inputs = [
+                Value::Scalar(real_literal_from_f64(a, 2.0)),
+                Value::Scalar(real_literal_from_f64(b, 3.0)),
+                Value::Scalar(real_literal_from_f64(x, 0.5)),
+            ];
+            let result = eval_betainc(Primitive::Betainc, &inputs).unwrap();
+            assert_eq!(result.dtype(), expected);
+            assert!((result.as_f64_scalar().unwrap() - 0.6875).abs() < 1e-7);
+        }
+        // The existing floating-only primitive policy remains in force; no
+        // integer result is produced by truncating a promoted CDF value.
+        for invalid in [
+            Literal::Bool(true),
+            Literal::I64(2),
+            Literal::U32(2),
+            Literal::from_complex64(2.0, 0.0),
+            Literal::from_complex128(2.0, 0.0),
+        ] {
+            for index in 0..3 {
+                let mut inputs = [
+                    Value::scalar_f64(2.0),
+                    Value::scalar_f64(3.0),
+                    Value::scalar_f64(0.5),
+                ];
+                inputs[index] = Value::Scalar(invalid);
+                assert!(matches!(
+                    eval_betainc(Primitive::Betainc, &inputs),
+                    Err(EvalError::TypeMismatch {
+                        primitive: Primitive::Betainc,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn betainc_threaded_low_precision_matches_rounded_serial() {
+        let n = EXPENSIVE_BINARY_PARALLEL_MIN + 17;
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let xs: Vec<_> = (0..n)
+                .map(|i| real_literal_from_f64(dtype, (i as f64 + 0.5) / n as f64))
+                .collect();
+            let x = Value::Tensor(
+                TensorValue::new(dtype, Shape::vector(n as u32), xs.clone()).unwrap(),
+            );
+            let result = eval_betainc(
+                Primitive::Betainc,
+                &[
+                    Value::Scalar(real_literal_from_f64(dtype, 2.5)),
+                    Value::Scalar(real_literal_from_f64(dtype, 3.5)),
+                    x,
+                ],
+            )
+            .unwrap();
+            let result = result.as_tensor().unwrap();
+            assert_eq!(result.dtype, dtype);
+            for (index, (&x, actual)) in xs.iter().zip(result.elements.iter()).enumerate() {
+                let expected =
+                    real_literal_from_f64(dtype, betainc_approx(2.5, 3.5, x.as_f64().unwrap()));
+                assert_eq!(
+                    *actual, expected,
+                    "{dtype:?} threaded beta CDF lane {index}"
                 );
             }
         }

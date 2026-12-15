@@ -1271,6 +1271,21 @@ For each basis vector e_k in input space:
 ```
 Cost: `input_dim` exact forward-over-reverse passes with zero finite-difference step-size error. Returns a symmetric `[input_dim, input_dim]` matrix.
 
+The incomplete gamma CDFs (`igamma`, `igammac`) and incomplete beta CDF
+(`betainc`) support exact symbolic derivatives with respect to `x` when their
+shape parameters are fixed, captured, or explicitly stopped. Their density
+graphs compose with nested gradients, compiled and mapped derivatives,
+Hessians, and Hessian-vector products. Interior calculations use log densities
+to avoid overflowing the gamma/beta normalizers. Endpoint expressions retain
+the analytic derivatives of integer shapes, including shape one. Very large
+shape parameters can still overflow the direct endpoint expression.
+
+Activity is structural: a numerical zero tangent does not turn a differentiated
+shape parameter into a constant. Unsupported symbolic derivatives of the shape
+parameters return an error. Endpoint handling follows FrankenJAX's analytic
+continuation conventions and does not claim bit-for-bit JAX parity at
+singularities or extreme nonfinite inputs.
+
 ### FFT Implementation (fj-lax)
 
 The FFT primitives use a **radix-2 Cooley-Tukey fast path** for power-of-two lengths and keep the direct **O(n^2) DFT** fallback for non-power-of-two lengths. The fallback remains the simple reference path, while common FFT lengths get O(n log n) execution.

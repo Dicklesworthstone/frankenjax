@@ -4878,46 +4878,15 @@ fn primitive_pullback(
             let factor = value_mul(&coeff, &exp_term)?;
             Ok(vec![value_mul(g, &factor)?])
         }
-        Primitive::Igamma => {
-            // d/dx igamma(a, x) = x^(a-1) * exp(-x) / Gamma(a)
-            // d/da igamma(a, x) = igamma_grad_a(a, x) (JAX's dedicated series)
-            let a = &inputs[0];
-            let x = &inputs[1];
-            let a_minus_1 = value_sub(a, &scalar_constant_matching_dtype(1.0, a))?;
-            let x_pow_am1 = eval_primitive(Primitive::Pow, &[x.clone(), a_minus_1], params)
-                .map_err(ad_eval_error)?;
-            let neg_x = value_neg(x)?;
-            let exp_neg_x =
-                eval_primitive(Primitive::Exp, &[neg_x], params).map_err(ad_eval_error)?;
-            let lgamma_a = eval_primitive(Primitive::Lgamma, std::slice::from_ref(a), params)
-                .map_err(ad_eval_error)?;
-            let gamma_a =
-                eval_primitive(Primitive::Exp, &[lgamma_a], params).map_err(ad_eval_error)?;
-            let numer = value_mul(&x_pow_am1, &exp_neg_x)?;
-            let dx = value_div(&numer, &gamma_a)?;
-            let da = igamma_grad_a_value(a, x)?;
+        Primitive::Igamma | Primitive::Igammac => {
+            // Keep the existing shape-parameter series, and share the stable
+            // x-density with symbolic differentiation. Q = 1 - P.
+            let mut da = igamma_grad_a_value(&inputs[0], &inputs[1])?;
+            if primitive == Primitive::Igammac {
+                da = value_neg(&da)?;
+            }
+            let dx = cdf_x_derivative(primitive, inputs)?;
             Ok(vec![value_mul(g, &da)?, value_mul(g, &dx)?])
-        }
-        Primitive::Igammac => {
-            // d/dx igammac(a, x) = -d/dx igamma(a, x)
-            // d/da igammac(a, x) = -igamma_grad_a(a, x)  (Q = 1 - P)
-            let a = &inputs[0];
-            let x = &inputs[1];
-            let a_minus_1 = value_sub(a, &scalar_constant_matching_dtype(1.0, a))?;
-            let x_pow_am1 = eval_primitive(Primitive::Pow, &[x.clone(), a_minus_1], params)
-                .map_err(ad_eval_error)?;
-            let neg_x = value_neg(x)?;
-            let exp_neg_x =
-                eval_primitive(Primitive::Exp, &[neg_x], params).map_err(ad_eval_error)?;
-            let lgamma_a = eval_primitive(Primitive::Lgamma, std::slice::from_ref(a), params)
-                .map_err(ad_eval_error)?;
-            let gamma_a =
-                eval_primitive(Primitive::Exp, &[lgamma_a], params).map_err(ad_eval_error)?;
-            let numer = value_mul(&x_pow_am1, &exp_neg_x)?;
-            let dx = value_div(&numer, &gamma_a)?;
-            let neg_dx = value_neg(&dx)?;
-            let neg_da = value_neg(&igamma_grad_a_value(a, x)?)?;
-            Ok(vec![value_mul(g, &neg_da)?, value_mul(g, &neg_dx)?])
         }
         Primitive::Betainc => {
             // JAX (lax.special) registers `betainc_grad_not_implemented` for the a and b
@@ -4929,27 +4898,7 @@ fn primitive_pullback(
             // rejects). d/dx I_x(a,b) = x^{a-1} * (1-x)^{b-1} / B(a,b).
             let a = &inputs[0];
             let b = &inputs[1];
-            let x = &inputs[2];
-            let one = scalar_constant_matching_dtype(1.0, x);
-            let a_m1 = value_sub(a, &one)?;
-            let b_m1 = value_sub(b, &one)?;
-            let one_minus_x = value_sub(&one, x)?;
-            let x_pow = eval_primitive(Primitive::Pow, &[x.clone(), a_m1], params)
-                .map_err(ad_eval_error)?;
-            let omx_pow = eval_primitive(Primitive::Pow, &[one_minus_x, b_m1], params)
-                .map_err(ad_eval_error)?;
-            let lgamma_a = eval_primitive(Primitive::Lgamma, std::slice::from_ref(a), params)
-                .map_err(ad_eval_error)?;
-            let lgamma_b = eval_primitive(Primitive::Lgamma, std::slice::from_ref(b), params)
-                .map_err(ad_eval_error)?;
-            let ab = value_add(a, b)?;
-            let lgamma_ab =
-                eval_primitive(Primitive::Lgamma, &[ab], params).map_err(ad_eval_error)?;
-            let log_beta = value_sub(&value_add(&lgamma_a, &lgamma_b)?, &lgamma_ab)?;
-            let beta =
-                eval_primitive(Primitive::Exp, &[log_beta], params).map_err(ad_eval_error)?;
-            let numer = value_mul(&x_pow, &omx_pow)?;
-            let dx = value_div(&numer, &beta)?;
+            let dx = cdf_x_derivative(primitive, inputs)?;
             // NaN-poison the unsupported a/b grads (0·NaN = NaN, shape-matched).
             let nan_a = value_mul(&zeros_like(a), &scalar_constant_matching_dtype(f64::NAN, a))?;
             let nan_b = value_mul(&zeros_like(b), &scalar_constant_matching_dtype(f64::NAN, b))?;
@@ -11771,47 +11720,22 @@ fn jvp_rule(
             let factor = ep(Primitive::Mul, &[coeff, exp_term])?;
             ep(Primitive::Mul, &[factor, tangents[0].clone()])
         }
-        Primitive::Igamma => {
-            // JVP = (∂/∂a) da + (∂/∂x) dx, with
-            //   ∂/∂x = x^(a-1) exp(-x) / Γ(a),  ∂/∂a = igamma_grad_a(a, x).
+        Primitive::Igamma | Primitive::Igammac => {
+            // Q = 1 - P; shape differentiation keeps the existing series.
             let a = &primals[0];
             let x = &primals[1];
             let da = &tangents[0];
             let dx = &tangents[1];
-            let one = scalar_constant_matching_dtype(1.0, a);
-            let a_m1 = ep(Primitive::Sub, &[a.clone(), one])?;
-            let x_pow = ep(Primitive::Pow, &[x.clone(), a_m1])?;
-            let neg_x = ep(Primitive::Neg, &[x.clone()])?;
-            let exp_neg_x = ep(Primitive::Exp, &[neg_x])?;
-            let lgamma_a = ep(Primitive::Lgamma, &[a.clone()])?;
-            let gamma_a = ep(Primitive::Exp, &[lgamma_a])?;
-            let numer = ep(Primitive::Mul, &[x_pow, exp_neg_x])?;
-            let deriv_x = ep(Primitive::Div, &[numer, gamma_a])?;
-            let term_x = ep(Primitive::Mul, &[deriv_x, dx.clone()])?;
-            let deriv_a = igamma_grad_a_value(a, x)?;
-            let term_a = ep(Primitive::Mul, &[deriv_a, da.clone()])?;
-            ep(Primitive::Add, &[term_a, term_x])
-        }
-        Primitive::Igammac => {
-            // JVP = -(∂P/∂a · da + ∂P/∂x · dx), since Q = 1 - P.
-            let a = &primals[0];
-            let x = &primals[1];
-            let da = &tangents[0];
-            let dx = &tangents[1];
-            let one = scalar_constant_matching_dtype(1.0, a);
-            let a_m1 = ep(Primitive::Sub, &[a.clone(), one])?;
-            let x_pow = ep(Primitive::Pow, &[x.clone(), a_m1])?;
-            let neg_x = ep(Primitive::Neg, &[x.clone()])?;
-            let exp_neg_x = ep(Primitive::Exp, &[neg_x])?;
-            let lgamma_a = ep(Primitive::Lgamma, &[a.clone()])?;
-            let gamma_a = ep(Primitive::Exp, &[lgamma_a])?;
-            let numer = ep(Primitive::Mul, &[x_pow, exp_neg_x])?;
-            let deriv_x = ep(Primitive::Div, &[numer, gamma_a])?;
+            let deriv_x = cdf_x_derivative(Primitive::Igamma, primals)?;
             let term_x = ep(Primitive::Mul, &[deriv_x, dx.clone()])?;
             let deriv_a = igamma_grad_a_value(a, x)?;
             let term_a = ep(Primitive::Mul, &[deriv_a, da.clone()])?;
             let sum = ep(Primitive::Add, &[term_a, term_x])?;
-            ep(Primitive::Neg, &[sum])
+            if primitive == Primitive::Igammac {
+                ep(Primitive::Neg, &[sum])
+            } else {
+                Ok(sum)
+            }
         }
         Primitive::Betainc => {
             // JAX's defjvp registers betainc_grad_not_implemented for the a and b tangents
@@ -11823,25 +11747,8 @@ fn jvp_rule(
             if !is_zero_value(&tangents[0]) || !is_zero_value(&tangents[1]) {
                 return Err(AdError::UnsupportedPrimitive(primitive));
             }
-            let a = &primals[0];
-            let b = &primals[1];
-            let x = &primals[2];
             let dx = &tangents[2];
-            let one = scalar_constant_matching_dtype(1.0, x);
-            let a_m1 = ep(Primitive::Sub, &[a.clone(), one.clone()])?;
-            let b_m1 = ep(Primitive::Sub, &[b.clone(), one.clone()])?;
-            let omx = ep(Primitive::Sub, &[one, x.clone()])?;
-            let x_pow = ep(Primitive::Pow, &[x.clone(), a_m1])?;
-            let omx_pow = ep(Primitive::Pow, &[omx, b_m1])?;
-            let lgamma_a = ep(Primitive::Lgamma, &[a.clone()])?;
-            let lgamma_b = ep(Primitive::Lgamma, &[b.clone()])?;
-            let ab = ep(Primitive::Add, &[a.clone(), b.clone()])?;
-            let lgamma_ab = ep(Primitive::Lgamma, &[ab])?;
-            let lg_sum = ep(Primitive::Add, &[lgamma_a, lgamma_b])?;
-            let log_beta = ep(Primitive::Sub, &[lg_sum, lgamma_ab])?;
-            let beta = ep(Primitive::Exp, &[log_beta])?;
-            let numer = ep(Primitive::Mul, &[x_pow, omx_pow])?;
-            let deriv = ep(Primitive::Div, &[numer, beta])?;
+            let deriv = cdf_x_derivative(primitive, primals)?;
             ep(Primitive::Mul, &[deriv, dx.clone()])
         }
         Primitive::Zeta => {
@@ -13557,6 +13464,70 @@ impl SymbolicJaxprBuilder {
         let is_zero = self.emit_binary(Primitive::Eq, x.clone(), Atom::Var(zero));
         let one = self.emit_ones_like(x.clone());
         self.emit_ternary(Primitive::Select, Atom::Var(is_zero), Atom::Var(one), x)
+    }
+
+    /// Protect a constant power's analytic continuation at zero. This helper
+    /// is only used when the exponent has no differentiated dependency.
+    fn emit_inactive_power_base(&mut self, base: Atom, exponent: Atom, derivative: bool) -> VarId {
+        let base_zero = self.emit_binary(Primitive::Eq, base.clone(), self.const_atom(0.0));
+        let mut exponent_zero =
+            self.emit_binary(Primitive::Eq, exponent.clone(), self.const_atom(0.0));
+        if derivative {
+            let exponent_one =
+                self.emit_binary(Primitive::Eq, exponent.clone(), self.const_atom(1.0));
+            exponent_zero = self.emit_binary(
+                Primitive::BitwiseOr,
+                Atom::Var(exponent_zero),
+                Atom::Var(exponent_one),
+            );
+        }
+        let base_indicator = self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(base_zero),
+            self.const_atom(1.0),
+            self.const_atom(0.0),
+        );
+        let exponent_indicator = self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(exponent_zero),
+            self.const_atom(1.0),
+            self.const_atom(0.0),
+        );
+        let both_zero = self.emit_binary(
+            Primitive::Mul,
+            Atom::Var(base_indicator),
+            Atom::Var(exponent_indicator),
+        );
+        let exponent_shape = self.emit_ones_like(exponent);
+        let expanded_base = self.emit_binary(Primitive::Mul, base, Atom::Var(exponent_shape));
+        let one = self.emit_ones_like(Atom::Var(expanded_base));
+        self.emit_ternary(
+            Primitive::Select,
+            Atom::Var(both_zero),
+            Atom::Var(one),
+            Atom::Var(expanded_base),
+        )
+    }
+
+    fn emit_pow_base_derivative(
+        &mut self,
+        base: Atom,
+        exponent: Atom,
+        inactive_exponent: bool,
+    ) -> VarId {
+        let safe_base = if inactive_exponent && !self.const_dtype.is_some_and(is_complex_dtype) {
+            Atom::Var(self.emit_inactive_power_base(base, exponent.clone(), true))
+        } else {
+            base
+        };
+        let reduced = self.emit_binary(Primitive::Sub, exponent.clone(), self.const_atom(1.0));
+        let factor = self.emit_binary(Primitive::Pow, safe_base, Atom::Var(reduced));
+        self.emit_binary(Primitive::Mul, exponent, Atom::Var(factor))
+    }
+
+    fn emit_inactive_exponent_power(&mut self, base: Atom, exponent: Atom) -> VarId {
+        let safe_base = self.emit_inactive_power_base(base, exponent.clone(), false);
+        self.emit_binary(Primitive::Pow, Atom::Var(safe_base), exponent)
     }
 
     fn emit_abs_pullback_coefficient(&mut self, x: Atom, magnitude: Atom, complex: bool) -> VarId {
@@ -16627,6 +16598,17 @@ fn is_input_differentiable(primitive: Primitive, input_idx: usize) -> bool {
     }
 }
 
+fn is_equation_input_differentiable(eqn: &Equation, index: usize) -> bool {
+    if eqn.primitive == Primitive::Select
+        && let Some(Atom::Lit(Literal::Bool(predicate))) = eqn.inputs.first()
+    {
+        // Shape-only zeros/ones use a literal Select predicate. Its ignored
+        // operand carries a shape, not a numerical dependency.
+        return index == if *predicate { 1 } else { 2 };
+    }
+    is_input_differentiable(eqn.primitive, index)
+}
+
 fn equation_obviously_non_scalar_output(eqn: &fj_core::Equation) -> bool {
     match eqn.primitive {
         Primitive::BroadcastInDim => eqn
@@ -17538,6 +17520,7 @@ fn evaluate_eigh_derivative(
             &equation,
             &|_, _| Atom::Var(VarId(3)),
             Some(&avals),
+            &[true],
         )?
     };
     let program = Jaxpr::new(
@@ -17827,6 +17810,7 @@ fn evaluate_lu_derivative(
             &equation,
             &|_, _| Atom::Var(VarId(4)),
             Some(&avals),
+            &[true],
         )?
     };
     let program = Jaxpr::new(
@@ -18071,11 +18055,198 @@ fn evaluate_qr_derivative(
     forward_with_tape(&program, &arguments).map(|(outputs, _, _)| outputs)
 }
 
+/// Emit the x derivative of a regularized gamma or beta CDF as ordinary IR.
+/// Log densities avoid overflow/underflow in the interior. At the endpoints,
+/// powers retain the analytic derivatives of integer shapes (including shape
+/// one), which `0 * log(0)` and differentiated log densities cannot represent.
+fn emit_symbolic_cdf_x_density(
+    builder: &mut SymbolicJaxprBuilder,
+    primitive: Primitive,
+    inputs: &[Atom],
+) -> Result<VarId, AdError> {
+    let beta = primitive == Primitive::Betainc;
+    let expected = if beta { 3 } else { 2 };
+    if inputs.len() != expected {
+        return Err(AdError::InputArity {
+            expected,
+            actual: inputs.len(),
+        });
+    }
+    // Broadcast with typed ones rather than arithmetic zeros, preserving
+    // signed zero and keeping nonfinite operands out of shape-only constants.
+    let mut one = builder.emit_ones_like(inputs[0].clone());
+    for input in &inputs[1..] {
+        let next = builder.emit_ones_like(input.clone());
+        one = builder.emit_binary(Primitive::Mul, Atom::Var(one), Atom::Var(next));
+    }
+    let values: Vec<_> = inputs
+        .iter()
+        .map(|input| builder.emit_binary(Primitive::Mul, input.clone(), Atom::Var(one)))
+        .collect();
+    let x = values[expected - 1];
+    let at_zero = builder.emit_binary(Primitive::Eq, Atom::Var(x), builder.const_atom(0.0));
+    let boundary = if beta {
+        let at_one = builder.emit_binary(Primitive::Eq, Atom::Var(x), builder.const_atom(1.0));
+        builder.emit_binary(Primitive::BitwiseOr, Atom::Var(at_zero), Atom::Var(at_one))
+    } else {
+        // Preserve the existing exponential-density limit for shape one at
+        // positive infinity: its direct power is one, not 0 * log(infinity).
+        let at_infinity = builder.emit_binary(
+            Primitive::Eq,
+            Atom::Var(x),
+            builder.const_atom(f64::INFINITY),
+        );
+        builder.emit_binary(
+            Primitive::BitwiseOr,
+            Atom::Var(at_zero),
+            Atom::Var(at_infinity),
+        )
+    };
+    let interior_x_fallback = if beta {
+        builder.emit_binary(Primitive::Mul, Atom::Var(one), builder.const_atom(0.5))
+    } else {
+        one
+    };
+    let mut interior = Vec::with_capacity(expected);
+    let mut endpoint = Vec::with_capacity(expected);
+    for (index, &value) in values.iter().enumerate() {
+        let fallback = if index == expected - 1 {
+            interior_x_fallback
+        } else {
+            one
+        };
+        // Mask every unused branch operand, including the shape parameters.
+        // Otherwise a large beta normalizer can overflow in the unused direct
+        // branch and contaminate a perfectly finite interior Hessian.
+        interior.push(builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(boundary),
+            Atom::Var(fallback),
+            Atom::Var(value),
+        ));
+        endpoint.push(builder.emit_ternary(
+            Primitive::Select,
+            Atom::Var(boundary),
+            Atom::Var(value),
+            Atom::Var(fallback),
+        ));
+    }
+    let log_normalizer = |builder: &mut SymbolicJaxprBuilder, parameters: &[VarId]| {
+        let gamma_a = builder.emit_unary(Primitive::Lgamma, Atom::Var(parameters[0]));
+        if beta {
+            let gamma_b = builder.emit_unary(Primitive::Lgamma, Atom::Var(parameters[1]));
+            let sum = builder.emit_binary(
+                Primitive::Add,
+                Atom::Var(parameters[0]),
+                Atom::Var(parameters[1]),
+            );
+            let gamma_sum = builder.emit_unary(Primitive::Lgamma, Atom::Var(sum));
+            let gammas =
+                builder.emit_binary(Primitive::Add, Atom::Var(gamma_a), Atom::Var(gamma_b));
+            builder.emit_binary(Primitive::Sub, Atom::Var(gammas), Atom::Var(gamma_sum))
+        } else {
+            gamma_a
+        }
+    };
+
+    let interior_x = Atom::Var(interior[expected - 1]);
+    let a_minus_one = builder.emit_binary(
+        Primitive::Sub,
+        Atom::Var(interior[0]),
+        builder.const_atom(1.0),
+    );
+    let log_x = builder.emit_unary(Primitive::Log, interior_x.clone());
+    let mut log_density =
+        builder.emit_binary(Primitive::Mul, Atom::Var(a_minus_one), Atom::Var(log_x));
+    let negative_x = builder.emit_unary(Primitive::Neg, interior_x);
+    if beta {
+        let b_minus_one = builder.emit_binary(
+            Primitive::Sub,
+            Atom::Var(interior[1]),
+            builder.const_atom(1.0),
+        );
+        let log_one_minus_x = builder.emit_unary(Primitive::Log1p, Atom::Var(negative_x));
+        let right = builder.emit_binary(
+            Primitive::Mul,
+            Atom::Var(b_minus_one),
+            Atom::Var(log_one_minus_x),
+        );
+        log_density = builder.emit_binary(Primitive::Add, Atom::Var(log_density), Atom::Var(right));
+    } else {
+        log_density = builder.emit_binary(
+            Primitive::Add,
+            Atom::Var(log_density),
+            Atom::Var(negative_x),
+        );
+    }
+    let normalizer = log_normalizer(builder, &interior);
+    let normalized = builder.emit_binary(
+        Primitive::Sub,
+        Atom::Var(log_density),
+        Atom::Var(normalizer),
+    );
+    let interior_density = builder.emit_unary(Primitive::Exp, Atom::Var(normalized));
+
+    let endpoint_x = Atom::Var(endpoint[expected - 1]);
+    let a_minus_one = builder.emit_binary(
+        Primitive::Sub,
+        Atom::Var(endpoint[0]),
+        builder.const_atom(1.0),
+    );
+    let mut power =
+        builder.emit_inactive_exponent_power(endpoint_x.clone(), Atom::Var(a_minus_one));
+    let endpoint_normalizer = log_normalizer(builder, &endpoint);
+    let mut log_factor = builder.emit_unary(Primitive::Neg, Atom::Var(endpoint_normalizer));
+    if beta {
+        let b_minus_one = builder.emit_binary(
+            Primitive::Sub,
+            Atom::Var(endpoint[1]),
+            builder.const_atom(1.0),
+        );
+        let one_minus_x = builder.emit_binary(Primitive::Sub, builder.const_atom(1.0), endpoint_x);
+        let right =
+            builder.emit_inactive_exponent_power(Atom::Var(one_minus_x), Atom::Var(b_minus_one));
+        power = builder.emit_binary(Primitive::Mul, Atom::Var(power), Atom::Var(right));
+    } else {
+        log_factor = builder.emit_binary(Primitive::Sub, Atom::Var(log_factor), endpoint_x);
+    }
+    let factor = builder.emit_unary(Primitive::Exp, Atom::Var(log_factor));
+    let endpoint_density = builder.emit_binary(Primitive::Mul, Atom::Var(power), Atom::Var(factor));
+    let density = builder.emit_ternary(
+        Primitive::Select,
+        Atom::Var(boundary),
+        Atom::Var(endpoint_density),
+        Atom::Var(interior_density),
+    );
+    Ok(if primitive == Primitive::Igammac {
+        builder.emit_unary(Primitive::Neg, Atom::Var(density))
+    } else {
+        density
+    })
+}
+
+fn cdf_x_derivative(primitive: Primitive, inputs: &[Value]) -> Result<Value, AdError> {
+    let invars: Vec<_> = (0..inputs.len() as u32).map(VarId).collect();
+    let mut builder = SymbolicJaxprBuilder::new(inputs.len() as u32);
+    builder.const_dtype = inputs
+        .iter()
+        .map(Value::dtype)
+        .reduce(fj_lax::promote_dtype_public);
+    let arguments: Vec<_> = invars.iter().copied().map(Atom::Var).collect();
+    let density = emit_symbolic_cdf_x_density(&mut builder, primitive, &arguments)?;
+    let program = Jaxpr::new(invars, vec![], vec![density], builder.equations);
+    let (mut outputs, _, _) = forward_with_tape(&program, inputs)?;
+    outputs
+        .pop()
+        .ok_or_else(|| AdError::EvalFailed("CDF derivative produced no output".to_owned()))
+}
+
 fn emit_symbolic_jvp_equation(
     builder: &mut SymbolicJaxprBuilder,
     eqn: &fj_core::Equation,
     tangent_of_atom: &dyn Fn(&mut SymbolicJaxprBuilder, Atom) -> Atom,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+    input_activity: &[bool],
 ) -> Result<Vec<VarId>, AdError> {
     let p_in = &eqn.inputs;
     let t_in: Vec<Atom> = p_in
@@ -18278,9 +18449,14 @@ fn emit_symbolic_jvp_equation(
                         .iter()
                         .map(|atom| symbolic_atom_aval(atom, avals))
                         .collect::<Result<Vec<_>, _>>()?;
-                    build_jvp_jaxpr_with_avals(&branch, &branch_inputs)
+                    let branch_avals = infer_symbolic_primal_avals(&branch, &branch_inputs)?;
+                    build_jvp_jaxpr_internal(
+                        &branch,
+                        Some(&branch_avals),
+                        Some(&input_activity[1..]),
+                    )
                 } else {
-                    build_jvp_jaxpr(&branch)
+                    build_jvp_jaxpr_internal(&branch, None, Some(&input_activity[1..]))
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -18388,7 +18564,7 @@ fn emit_symbolic_jvp_equation(
         return Ok(tangent_vars);
     }
 
-    if (0..p_in.len()).all(|i| !is_input_differentiable(eqn.primitive, i)) {
+    if (0..p_in.len()).all(|i| !is_equation_input_differentiable(eqn, i)) {
         return Ok(p_out
             .iter()
             .map(|&out_v| builder.emit_zeros_like(Atom::Var(out_v)))
@@ -18416,10 +18592,7 @@ fn emit_symbolic_jvp_equation(
             builder.emit_binary(Primitive::Sub, t(0), Atom::Var(rhs))
         }
         Primitive::Pow => {
-            let one = builder.const_atom(1.0);
-            let bm1 = builder.emit_binary(Primitive::Sub, p(1), one);
-            let a_bm1 = builder.emit_binary(Primitive::Pow, p(0), Atom::Var(bm1));
-            let b_abm1 = builder.emit_binary(Primitive::Mul, p(1), Atom::Var(a_bm1));
+            let b_abm1 = builder.emit_pow_base_derivative(p(0), p(1), !input_activity[1]);
             let da_term = builder.emit_binary(Primitive::Mul, t(0), Atom::Var(b_abm1));
             if matches!(p_in[1], Atom::Lit(_)) {
                 da_term
@@ -18948,6 +19121,28 @@ fn emit_symbolic_jvp_equation(
             t(0),
             builder.const_atom(180.0 / std::f64::consts::PI),
         ),
+        Primitive::Igamma | Primitive::Igammac | Primitive::Betainc => {
+            let x_index = if eqn.primitive == Primitive::Betainc {
+                2
+            } else {
+                1
+            };
+            if p_in.len() != x_index + 1 {
+                return Err(AdError::InputArity {
+                    expected: x_index + 1,
+                    actual: p_in.len(),
+                });
+            }
+            if input_activity[..x_index].iter().any(|&active| active) {
+                return Err(AdError::UnsupportedPrimitive(eqn.primitive));
+            }
+            if input_activity[x_index] {
+                let density = emit_symbolic_cdf_x_density(builder, eqn.primitive, p_in)?;
+                builder.emit_binary(Primitive::Mul, Atom::Var(density), t(x_index))
+            } else {
+                builder.emit_zeros_like(Atom::Var(p_out[0]))
+            }
+        }
         Primitive::Lgamma => {
             let dig = builder.emit_unary(Primitive::Digamma, p(0));
             builder.emit_binary(Primitive::Mul, Atom::Var(dig), t(0))
@@ -19104,7 +19299,7 @@ fn emit_symbolic_jvp_equation(
 /// - `2n` `invars`: `[primals..., tangents...]`
 /// - `2m` `outvars`: `[primal_outputs..., tangent_outputs...]`
 pub fn build_jvp_jaxpr(jaxpr: &Jaxpr) -> Result<Jaxpr, AdError> {
-    build_jvp_jaxpr_internal(jaxpr, None)
+    build_jvp_jaxpr_internal(jaxpr, None, None)
 }
 
 /// Build a forward-mode JVP with known primal shapes and dtypes.
@@ -19124,13 +19319,22 @@ pub fn build_jvp_jaxpr_with_avals(
     input_avals: &[AbstractValue],
 ) -> Result<Jaxpr, AdError> {
     let var_avals = infer_symbolic_primal_avals(jaxpr, input_avals)?;
-    build_jvp_jaxpr_internal(jaxpr, Some(&var_avals))
+    build_jvp_jaxpr_internal(jaxpr, Some(&var_avals), None)
 }
 
 fn build_jvp_jaxpr_internal(
     jaxpr: &Jaxpr,
     var_avals: Option<&BTreeMap<VarId, AbstractValue>>,
+    input_activity: Option<&[bool]>,
 ) -> Result<Jaxpr, AdError> {
+    if let Some(activity) = input_activity
+        && activity.len() != jaxpr.invars.len()
+    {
+        return Err(AdError::InputArity {
+            expected: jaxpr.invars.len(),
+            actual: activity.len(),
+        });
+    }
     if lookup_custom_jaxpr_jvp(jaxpr).is_some()
         || jaxpr
             .equations
@@ -19151,11 +19355,23 @@ fn build_jvp_jaxpr_internal(
             .map(|&var| symbolic_atom_aval(&Atom::Var(var), avals))
             .collect::<Result<Vec<_>, _>>()?;
         let lowered_avals = infer_symbolic_primal_avals(&lowered, &inputs)?;
-        return build_jvp_jaxpr_internal(&lowered, Some(&lowered_avals));
+        return build_jvp_jaxpr_internal(&lowered, Some(&lowered_avals), input_activity);
     }
     let mut builder = SymbolicJaxprBuilder::new(max_var_id_in_jaxpr(jaxpr) + 1);
     let mut tangent_map: std::collections::BTreeMap<VarId, VarId> =
         std::collections::BTreeMap::new();
+    let mut active: std::collections::BTreeSet<VarId> = jaxpr
+        .invars
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &var)| {
+            (input_activity.is_none_or(|activity| activity[index])
+                && !var_avals
+                    .and_then(|avals| avals.get(&var))
+                    .is_some_and(|aval| is_non_differentiable_dtype(aval.dtype)))
+            .then_some(var)
+        })
+        .collect();
     let mut shape_context = var_avals.map(|avals| SymbolicShapeContext {
         avals: avals.clone(),
         inferred_equations: 0,
@@ -19191,6 +19407,11 @@ fn build_jvp_jaxpr_internal(
                 .and_then(|out| avals.get(out))
                 .map(|aval| aval.dtype)
         });
+        let equation_activity: Vec<bool> = eqn
+            .inputs
+            .iter()
+            .map(|atom| matches!(atom, Atom::Var(var) if active.contains(var)))
+            .collect();
         let tangent_outs = emit_symbolic_jvp_equation(
             &mut builder,
             eqn,
@@ -19205,7 +19426,15 @@ fn build_jvp_jaxpr_internal(
                 Atom::Lit(lit) => Atom::Var(b.emit_zeros_like(Atom::Lit(lit))),
             },
             var_avals,
+            &equation_activity,
         )?;
+        if equation_activity
+            .iter()
+            .enumerate()
+            .any(|(index, &is_active)| is_active && is_equation_input_differentiable(eqn, index))
+        {
+            active.extend(eqn.outputs.iter().copied());
+        }
         if tangent_outs.len() != eqn.outputs.len() {
             return Err(AdError::PrimitiveOutputArity {
                 primitive: eqn.primitive,
@@ -19873,9 +20102,7 @@ fn emit_symbolic_vjp_equation(
         }
         Primitive::Pow => {
             let g0 = need_input[0].then(|| {
-                let bm1 = builder.emit_binary(Primitive::Sub, p(1), builder.const_atom(1.0));
-                let a_bm1 = builder.emit_binary(Primitive::Pow, p(0), Atom::Var(bm1));
-                let b_abm1 = builder.emit_binary(Primitive::Mul, p(1), Atom::Var(a_bm1));
+                let b_abm1 = builder.emit_pow_base_derivative(p(0), p(1), !need_input[1]);
                 builder.emit_binary(Primitive::Mul, g(), Atom::Var(b_abm1))
             });
             let g1 = need_input[1].then(|| {
@@ -20969,6 +21196,29 @@ fn emit_symbolic_vjp_equation(
                 builder.const_atom(180.0 / std::f64::consts::PI),
             )
         })]),
+        Primitive::Igamma | Primitive::Igammac | Primitive::Betainc => {
+            let x_index = if eqn.primitive == Primitive::Betainc {
+                2
+            } else {
+                1
+            };
+            if p_in.len() != x_index + 1 {
+                return Err(AdError::InputArity {
+                    expected: x_index + 1,
+                    actual: p_in.len(),
+                });
+            }
+            if need_input[..x_index].iter().any(|&needed| needed) {
+                return Err(AdError::UnsupportedPrimitive(eqn.primitive));
+            }
+            let mut gradients = vec![None; p_in.len()];
+            if need_input[x_index] {
+                let density = emit_symbolic_cdf_x_density(builder, eqn.primitive, p_in)?;
+                gradients[x_index] =
+                    Some(builder.emit_binary(Primitive::Mul, g(), Atom::Var(density)));
+            }
+            Ok(gradients)
+        }
         Primitive::Lgamma => Ok(vec![need_input[0].then(|| {
             let dig = builder.emit_unary(Primitive::Digamma, p(0));
             builder.emit_binary(Primitive::Mul, g(), Atom::Var(dig))
@@ -21244,7 +21494,7 @@ fn build_reverse_jaxpr_internal(
         argnums.iter().map(|&idx| jaxpr.invars[idx]).collect();
     for eqn in &jaxpr.equations {
         let any_active_input = eqn.inputs.iter().enumerate().any(|(i, atom)| match atom {
-            Atom::Var(v) => is_input_differentiable(eqn.primitive, i) && active.contains(v),
+            Atom::Var(v) => is_equation_input_differentiable(eqn, i) && active.contains(v),
             Atom::Lit(_) => false,
         });
         if any_active_input {
@@ -21268,7 +21518,7 @@ fn build_reverse_jaxpr_internal(
         if any_useful_output {
             for (i, atom) in eqn.inputs.iter().enumerate() {
                 if let Atom::Var(v) = atom
-                    && is_input_differentiable(eqn.primitive, i)
+                    && is_equation_input_differentiable(eqn, i)
                     && active.contains(v)
                 {
                     useful.insert(*v);
@@ -21335,7 +21585,7 @@ fn build_reverse_jaxpr_internal(
             .enumerate()
             .map(|(i, atom)| match atom {
                 Atom::Var(v) => {
-                    is_input_differentiable(eqn.primitive, i)
+                    is_equation_input_differentiable(eqn, i)
                         && active.contains(v)
                         && useful.contains(v)
                 }
@@ -42073,6 +42323,453 @@ mod tests {
                 want[idx].to_bits(),
                 "default Hessian entry {idx} != exact basis reference"
             );
+        }
+    }
+
+    fn fixed_shape_cdf(
+        primitive: Primitive,
+        dtype: DType,
+        parameters: &[f64],
+        reduce: bool,
+    ) -> Jaxpr {
+        let mut inputs: SmallVec<[Atom; 4]> = parameters
+            .iter()
+            .map(|&value| Atom::Lit(literal_from_f64_for_dtype(dtype, value)))
+            .collect();
+        inputs.push(Atom::Var(VarId(0)));
+        let mut equations = vec![Equation {
+            primitive,
+            inputs,
+            outputs: smallvec::smallvec![VarId(1)],
+            params: BTreeMap::new(),
+            sub_jaxprs: vec![],
+            effects: vec![],
+        }];
+        if reduce {
+            equations.push(multi_ad_equation(Primitive::ReduceSum, &[1], &[2]));
+        }
+        Jaxpr::new(
+            vec![VarId(0)],
+            vec![],
+            vec![VarId(if reduce { 2 } else { 1 })],
+            equations,
+        )
+    }
+
+    fn assert_cdf_derivative(value: &Value, expected: f64, tolerance: f64) {
+        let actual = flatten_value_to_f64(value).unwrap();
+        assert_eq!(actual.len(), 1);
+        assert!(
+            actual[0].is_finite(),
+            "nonfinite CDF derivative: {actual:?}"
+        );
+        assert!(
+            (actual[0] - expected).abs() <= tolerance * (1.0 + expected.abs()),
+            "CDF derivative {} != {expected} (tolerance {tolerance})",
+            actual[0]
+        );
+    }
+
+    #[test]
+    fn exact_cdf_gamma_endpoints_and_third_derivatives_match_closed_forms() {
+        for dtype in [DType::F32, DType::F64] {
+            let tolerance = if dtype == DType::F32 { 2e-5 } else { 2e-11 };
+            let avals = [AbstractValue {
+                dtype,
+                shape: Shape::scalar(),
+            }];
+            for primitive in [Primitive::Igamma, Primitive::Igammac] {
+                let sign = if primitive == Primitive::Igamma {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for shape in [1.0, 2.0] {
+                    let program = fixed_shape_cdf(primitive, dtype, &[shape], false);
+                    let first = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                    let second = build_grad_jaxpr_with_avals(&first, &[0], &avals).unwrap();
+                    let third = build_grad_jaxpr_with_avals(&second, &[0], &avals).unwrap();
+                    let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+                    for x in [0.0_f64, 0.25, 1.0, 2.0] {
+                        let input = Value::Scalar(literal_from_f64_for_dtype(dtype, x));
+                        let args = [input.clone()];
+                        let exp = (-x).exp() * sign;
+                        let expected = if shape == 1.0 {
+                            [exp, -exp, exp]
+                        } else {
+                            [x * exp, (1.0 - x) * exp, (x - 2.0) * exp]
+                        };
+                        for (derivative, value) in
+                            [&first, &second, &third].into_iter().zip(expected)
+                        {
+                            let output = fj_interpreters::eval_jaxpr(derivative, &args).unwrap();
+                            assert_eq!(output[0].dtype(), dtype);
+                            assert_cdf_derivative(&output[0], value, tolerance);
+                        }
+                        let tangent = Value::Scalar(literal_from_f64_for_dtype(dtype, 1.0));
+                        let staged =
+                            fj_interpreters::eval_jaxpr(&forward, &[input, tangent.clone()])
+                                .unwrap();
+                        assert_cdf_derivative(&staged[1], expected[0], tolerance);
+                        assert_cdf_derivative(
+                            &grad_jaxpr(&program, &args).unwrap()[0],
+                            expected[0],
+                            tolerance,
+                        );
+                        assert_cdf_derivative(
+                            &hessian_jaxpr(&program, &args).unwrap(),
+                            expected[1],
+                            tolerance,
+                        );
+                        assert_cdf_derivative(
+                            &hvp(&program, &args, &[tangent]).unwrap()[0],
+                            expected[1],
+                            tolerance,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_cdf_beta_endpoints_and_third_derivatives_match_polynomials() {
+        for dtype in [DType::F32, DType::F64] {
+            let tolerance = if dtype == DType::F32 { 3e-5 } else { 2e-11 };
+            let avals = [AbstractValue {
+                dtype,
+                shape: Shape::scalar(),
+            }];
+            for parameters in [[1.0, 1.0], [1.0, 2.0], [2.0, 1.0], [2.0, 3.0]] {
+                let program = fixed_shape_cdf(Primitive::Betainc, dtype, &parameters, false);
+                let first = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+                let second = build_grad_jaxpr_with_avals(&first, &[0], &avals).unwrap();
+                let third = build_grad_jaxpr_with_avals(&second, &[0], &avals).unwrap();
+                for x in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+                    let expected = match parameters {
+                        [1.0, 1.0] => [1.0, 0.0, 0.0],
+                        [1.0, 2.0] => [2.0 - 2.0 * x, -2.0, 0.0],
+                        [2.0, 1.0] => [2.0 * x, 2.0, 0.0],
+                        _ => [
+                            12.0 * x * (1.0 - x).powi(2),
+                            12.0 - 48.0 * x + 36.0 * x * x,
+                            -48.0 + 72.0 * x,
+                        ],
+                    };
+                    let args = [Value::Scalar(literal_from_f64_for_dtype(dtype, x))];
+                    for (derivative, value) in [&first, &second, &third].into_iter().zip(expected) {
+                        let output = fj_interpreters::eval_jaxpr(derivative, &args).unwrap();
+                        assert_eq!(output[0].dtype(), dtype);
+                        assert_cdf_derivative(&output[0], value, tolerance);
+                    }
+                    assert_cdf_derivative(
+                        &grad_jaxpr(&program, &args).unwrap()[0],
+                        expected[0],
+                        tolerance,
+                    );
+                    assert_cdf_derivative(
+                        &hessian_jaxpr(&program, &args).unwrap(),
+                        expected[1],
+                        tolerance,
+                    );
+                    let direction = [Value::Scalar(literal_from_f64_for_dtype(dtype, 2.0))];
+                    assert_cdf_derivative(
+                        &hvp(&program, &args, &direction).unwrap()[0],
+                        2.0 * expected[1],
+                        tolerance,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_cdf_half_precision_endpoint_curvature_preserves_dtype() {
+        for dtype in [DType::BF16, DType::F16] {
+            for (primitive, parameters, derivative, curvature) in [
+                (Primitive::Igamma, vec![1.0], 1.0, -1.0),
+                (Primitive::Igammac, vec![1.0], -1.0, 1.0),
+                (Primitive::Betainc, vec![1.0, 1.0], 1.0, 0.0),
+            ] {
+                let program = fixed_shape_cdf(primitive, dtype, &parameters, false);
+                let args = [Value::Scalar(literal_from_f64_for_dtype(dtype, 0.0))];
+                let gradient =
+                    build_grad_jaxpr_with_avals(&program, &[0], &symbolic_input_avals(&args))
+                        .unwrap();
+                let result = fj_interpreters::eval_jaxpr(&gradient, &args).unwrap();
+                assert_eq!(result[0].dtype(), dtype);
+                assert_cdf_derivative(&result[0], derivative, 0.0);
+                assert_cdf_derivative(&hessian_jaxpr(&program, &args).unwrap(), curvature, 0.0);
+                let direction = [Value::Scalar(literal_from_f64_for_dtype(dtype, 2.0))];
+                let product = hvp(&program, &args, &direction).unwrap();
+                assert_eq!(product[0].dtype(), dtype);
+                assert_cdf_derivative(&product[0], 2.0 * curvature, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_cdf_log_densities_keep_large_parameter_curvature_finite() {
+        // Beta(n,n)'s center density follows d_(n+1)/d_n = (2n+1)/(2n).
+        // This independent recurrence avoids the underflowing beta normalizer.
+        let n = 2000;
+        let density = (1..n).fold(1.0, |value, k| {
+            value * f64::from(2 * k + 1) / f64::from(2 * k)
+        });
+        let program = fixed_shape_cdf(
+            Primitive::Betainc,
+            DType::F64,
+            &[f64::from(n), f64::from(n)],
+            false,
+        );
+        let args = [Value::scalar_f64(0.5)];
+        let avals = symbolic_input_avals(&args);
+        let first = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+        let second = build_grad_jaxpr_with_avals(&first, &[0], &avals).unwrap();
+        let third = build_grad_jaxpr_with_avals(&second, &[0], &avals).unwrap();
+        for value in [
+            fj_interpreters::eval_jaxpr(&first, &args)
+                .unwrap()
+                .remove(0),
+            grad_jaxpr(&program, &args).unwrap().remove(0),
+        ] {
+            assert_cdf_derivative(&value, density, 1e-10);
+        }
+        assert_cdf_derivative(&hessian_jaxpr(&program, &args).unwrap(), 0.0, 1e-10);
+        assert_cdf_derivative(
+            &hvp(&program, &args, &[Value::scalar_f64(1.0)]).unwrap()[0],
+            0.0,
+            1e-10,
+        );
+        let third_value = fj_interpreters::eval_jaxpr(&third, &args).unwrap();
+        assert_cdf_derivative(&third_value[0], -8.0 * f64::from(n - 1) * density, 1e-10);
+
+        let gamma = fixed_shape_cdf(Primitive::Igamma, DType::F64, &[200.0], false);
+        let args = [Value::scalar_f64(200.0)];
+        let density = (1..200).fold((-200.0_f64).exp(), |value, k| value * 200.0 / f64::from(k));
+        assert_cdf_derivative(&grad_jaxpr(&gamma, &args).unwrap()[0], density, 1e-10);
+        assert_cdf_derivative(
+            &hessian_jaxpr(&gamma, &args).unwrap(),
+            -density / 200.0,
+            1e-10,
+        );
+    }
+
+    #[test]
+    fn exact_cdf_tensor_hessian_and_hvp_follow_elementwise_curvature() {
+        let program = fixed_shape_cdf(Primitive::Betainc, DType::F32, &[2.0, 3.0], true);
+        let args = [shaped_ad_value(DType::F32, &[3], &[0.0, 0.5, 1.0])];
+        let direction = [shaped_ad_value(DType::F32, &[3], &[1.0, 2.0, 3.0])];
+        let matrix = hessian_jaxpr(&program, &args).unwrap();
+        let actual = flatten_value_to_f64(&matrix).unwrap();
+        for (value, expected) in actual
+            .iter()
+            .zip([12.0, 0.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0])
+        {
+            assert!(value.is_finite() && (value - expected).abs() < 2e-4);
+        }
+        let product = hvp(&program, &args, &direction).unwrap();
+        assert_eq!(product[0].dtype(), DType::F32);
+        assert_eq!(product[0].as_tensor().unwrap().shape.dims, [3]);
+        for (value, expected) in flatten_value_to_f64(&product[0])
+            .unwrap()
+            .iter()
+            .zip([12.0, -6.0, 0.0])
+        {
+            assert!(value.is_finite() && (value - expected).abs() < 2e-4);
+        }
+    }
+
+    #[test]
+    fn exact_cdf_activity_rejects_shape_derivatives_and_preserves_stopped_parameters() {
+        for primitive in [Primitive::Igamma, Primitive::Igammac, Primitive::Betainc] {
+            let count = if primitive == Primitive::Betainc {
+                3
+            } else {
+                2
+            };
+            let x_index = count - 1;
+            let invars: Vec<_> = (0..count).map(VarId).collect();
+            let equation = multi_ad_equation(primitive, &(0..count).collect::<Vec<_>>(), &[count]);
+            let raw = Jaxpr::new(invars.clone(), vec![], vec![VarId(count)], vec![equation]);
+            let mut primals = vec![Value::scalar_f64(2.0); count as usize];
+            primals[x_index as usize] = Value::scalar_f64(0.25);
+            let avals = symbolic_input_avals(&primals);
+            // Every public JVP input is structurally active. Passing a zero
+            // shape tangent later must not turn unsupported AD into support.
+            assert_eq!(
+                build_jvp_jaxpr_with_avals(&raw, &avals).unwrap_err(),
+                AdError::UnsupportedPrimitive(primitive)
+            );
+            assert_eq!(
+                build_grad_jaxpr_with_avals(&raw, &[0], &avals).unwrap_err(),
+                AdError::UnsupportedPrimitive(primitive)
+            );
+            if primitive == Primitive::Betainc {
+                assert_eq!(
+                    build_grad_jaxpr_with_avals(&raw, &[1], &avals).unwrap_err(),
+                    AdError::UnsupportedPrimitive(primitive)
+                );
+            }
+            let selective = build_grad_jaxpr_with_avals(&raw, &[x_index as usize], &avals).unwrap();
+            let expected = fj_interpreters::eval_jaxpr(&selective, &primals).unwrap();
+
+            let mut stopped_inputs = smallvec::SmallVec::new();
+            let mut equations = Vec::new();
+            for index in 0..x_index {
+                let stopped = count + index;
+                equations.push(multi_ad_equation(
+                    Primitive::StopGradient,
+                    &[index],
+                    &[stopped],
+                ));
+                stopped_inputs.push(Atom::Var(VarId(stopped)));
+            }
+            stopped_inputs.push(Atom::Var(VarId(x_index)));
+            let out = VarId(2 * count);
+            equations.push(Equation {
+                primitive,
+                inputs: stopped_inputs,
+                outputs: smallvec::smallvec![out],
+                params: BTreeMap::new(),
+                sub_jaxprs: vec![],
+                effects: vec![],
+            });
+            let stopped = Jaxpr::new(invars, vec![], vec![out], equations);
+            let forward = build_jvp_jaxpr_with_avals(&stopped, &avals).unwrap();
+            let mut arguments = primals.clone();
+            arguments.extend(
+                (0..count)
+                    .map(|index| Value::scalar_f64(if index == x_index { 1.0 } else { 99.0 })),
+            );
+            let outputs = fj_interpreters::eval_jaxpr(&forward, &arguments).unwrap();
+            assert_eq!(outputs[1], expected[0]);
+            let all_args: Vec<_> = (0..count as usize).collect();
+            let gradient = build_grad_jaxpr_with_avals(&stopped, &all_args, &avals).unwrap();
+            let outputs = fj_interpreters::eval_jaxpr(&gradient, &primals).unwrap();
+            assert_eq!(outputs[x_index as usize], expected[0]);
+            assert!(outputs[..x_index as usize].iter().all(is_zero_value));
+        }
+    }
+
+    #[test]
+    fn exact_cdf_jvp_preserves_inactive_captures_in_conditional_branches() {
+        let branch = Jaxpr::new(
+            vec![VarId(2)],
+            vec![VarId(0), VarId(1)],
+            vec![VarId(3)],
+            vec![multi_ad_equation(Primitive::Betainc, &[0, 1, 2], &[3])],
+        );
+        let program = Jaxpr::new(
+            vec![VarId(0), VarId(1), VarId(2)],
+            vec![],
+            vec![VarId(5)],
+            vec![
+                multi_ad_equation(Primitive::StopGradient, &[1], &[3]),
+                multi_ad_equation(Primitive::StopGradient, &[2], &[4]),
+                Equation {
+                    primitive: Primitive::Cond,
+                    inputs: smallvec::smallvec![
+                        Atom::Lit(Literal::Bool(true)),
+                        Atom::Var(VarId(3)),
+                        Atom::Var(VarId(4)),
+                        Atom::Var(VarId(0))
+                    ],
+                    outputs: smallvec::smallvec![VarId(5)],
+                    params: BTreeMap::new(),
+                    sub_jaxprs: vec![branch.clone(), branch],
+                    effects: vec![],
+                },
+            ],
+        );
+        let primals = [
+            Value::scalar_f64(0.25),
+            Value::scalar_f64(2.0),
+            Value::scalar_f64(3.0),
+        ];
+        let forward =
+            build_jvp_jaxpr_with_avals(&program, &symbolic_input_avals(&primals)).unwrap();
+        let arguments = [
+            primals.to_vec(),
+            vec![
+                Value::scalar_f64(1.0),
+                Value::scalar_f64(99.0),
+                Value::scalar_f64(-99.0),
+            ],
+        ]
+        .concat();
+        let result = fj_interpreters::eval_jaxpr(&forward, &arguments).unwrap();
+        assert_cdf_derivative(&result[1], 27.0 / 16.0, 1e-12);
+    }
+
+    #[test]
+    fn exact_inactive_power_exponents_have_polynomial_curvature_at_zero() {
+        for exponent in [0.0, 1.0, 2.0, 3.0] {
+            let program = Jaxpr::new(
+                vec![VarId(0)],
+                vec![],
+                vec![VarId(1)],
+                vec![Equation {
+                    primitive: Primitive::Pow,
+                    inputs: smallvec::smallvec![
+                        Atom::Var(VarId(0)),
+                        Atom::Lit(Literal::from_f64(exponent))
+                    ],
+                    outputs: smallvec::smallvec![VarId(1)],
+                    params: BTreeMap::new(),
+                    sub_jaxprs: vec![],
+                    effects: vec![],
+                }],
+            );
+            let args = [Value::scalar_f64(0.0)];
+            let avals = symbolic_input_avals(&args);
+            let first = build_grad_jaxpr_with_avals(&program, &[0], &avals).unwrap();
+            let second = build_grad_jaxpr_with_avals(&first, &[0], &avals).unwrap();
+            let third = build_grad_jaxpr_with_avals(&second, &[0], &avals).unwrap();
+            let expected = match exponent {
+                1.0 => [1.0, 0.0, 0.0],
+                2.0 => [0.0, 2.0, 0.0],
+                3.0 => [0.0, 0.0, 6.0],
+                _ => [0.0, 0.0, 0.0],
+            };
+            for (derivative, value) in [&first, &second, &third].into_iter().zip(expected) {
+                assert_cdf_derivative(
+                    &fj_interpreters::eval_jaxpr(derivative, &args).unwrap()[0],
+                    value,
+                    0.0,
+                );
+            }
+            assert_cdf_derivative(&hessian_jaxpr(&program, &args).unwrap(), expected[1], 0.0);
+            let forward = build_jvp_jaxpr_with_avals(&program, &avals).unwrap();
+            let result = fj_interpreters::eval_jaxpr(
+                &forward,
+                &[Value::scalar_f64(0.0), Value::scalar_f64(1.0)],
+            )
+            .unwrap();
+            assert_cdf_derivative(&result[1], expected[0], 0.0);
+        }
+        let program = make_binary_jaxpr(Primitive::Pow);
+        let primals = [Value::scalar_f64(2.0), Value::scalar_f64(0.0)];
+        let matrix = hessian_jaxpr(&program, &primals).unwrap();
+        for (actual, expected) in
+            flatten_value_to_f64(&matrix)
+                .unwrap()
+                .iter()
+                .zip([0.0, 0.5, 0.5, 2.0_f64.ln().powi(2)])
+        {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        // Active floating exponents retain the existing singular/domain
+        // behavior, including numerical zero seeds rather than structural zero.
+        let forward =
+            build_jvp_jaxpr_with_avals(&program, &symbolic_input_avals(&primals)).unwrap();
+        for (base, exponent) in [(0.0, 0.0), (-2.0, 0.5)] {
+            let result = fj_interpreters::eval_jaxpr(
+                &forward,
+                &[base, exponent, 1.0, 0.0].map(Value::scalar_f64),
+            )
+            .unwrap();
+            assert!(result[1].as_f64_scalar().unwrap().is_nan());
         }
     }
 

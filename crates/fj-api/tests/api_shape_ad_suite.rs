@@ -4969,3 +4969,83 @@ fn execution_budget_reaches_the_direct_integer_vmap_dot_loop() {
     ));
     assert_eq!(batched.call(vec![input.clone(), input]).unwrap(), expected);
 }
+
+#[test]
+fn exact_cdf_x_derivatives_compose_with_jit_vmap_and_evidence() {
+    for dtype in [DType::F32, DType::F64] {
+        for primitive in [Primitive::Igamma, Primitive::Igammac, Primitive::Betainc] {
+            let loss = fj_api::trace_jaxpr_for_values(
+                |inputs| {
+                    let a = fj_api::TracerRef::constant(product_scalar(dtype, 2.0))?;
+                    let output = match primitive {
+                        Primitive::Igamma => a.igamma(&inputs[0])?,
+                        Primitive::Igammac => a.igammac(&inputs[0])?,
+                        Primitive::Betainc => {
+                            let b = fj_api::TracerRef::constant(product_scalar(dtype, 3.0))?;
+                            a.betainc(&b, &inputs[0])?
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok(vec![output])
+                },
+                &[product_scalar(dtype, 0.25)],
+            )
+            .unwrap();
+            let derivatives = |x: f64| {
+                if primitive == Primitive::Betainc {
+                    [12.0 * x * (1.0 - x).powi(2), 12.0 - 48.0 * x + 36.0 * x * x]
+                } else {
+                    let sign = if primitive == Primitive::Igammac {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let density_scale = sign * (-x).exp();
+                    [x * density_scale, (1.0 - x) * density_scale]
+                }
+            };
+            let tolerance = if dtype == DType::F32 { 3e-5 } else { 3e-11 };
+            let check = |actual: &Value, expected: &[f64], output_dtype: DType| {
+                assert_eq!(actual.dtype(), output_dtype, "{primitive:?}: {expected:?}");
+                let values = numbers(actual);
+                assert_eq!(values.len(), expected.len());
+                for (value, expected) in values.iter().zip(expected) {
+                    assert!(
+                        value.is_finite()
+                            && (value - expected).abs() <= tolerance * (1.0 + expected.abs()),
+                        "{primitive:?}/{dtype:?}: {value} != {expected}"
+                    );
+                }
+            };
+            let samples = [0.0, 0.25, 1.0];
+            for (order, transforms) in [
+                (0, vec![Transform::Jit, Transform::Vmap, Transform::Grad]),
+                (
+                    1,
+                    vec![
+                        Transform::Jit,
+                        Transform::Vmap,
+                        Transform::Grad,
+                        Transform::Grad,
+                    ],
+                ),
+            ] {
+                let mapped = compose(loss.clone(), transforms)
+                    .with_compile_option("allow_finite_diff_grad_fallback", "false");
+                let args = vec![tensor(dtype, &[3], &samples)];
+                let response = mapped.call_with_evidence(args.clone()).unwrap();
+                response.composition_proof.verify().unwrap();
+                let expected: Vec<_> = samples.iter().map(|&x| derivatives(x)[order]).collect();
+                check(&response.outputs[0], &expected, dtype);
+                assert_eq!(response.outputs[0].as_tensor().unwrap().shape.dims, vec![3]);
+                assert_eq!(mapped.call(args).unwrap(), response.outputs);
+            }
+            let args = vec![product_scalar(dtype, 0.25)];
+            let matrix = hessian(loss.clone()).call(args.clone()).unwrap();
+            check(&matrix, &[derivatives(0.25)[1]], DType::F64);
+            let direction = [product_scalar(dtype, 2.0)];
+            let product = fj_api::hvp(&loss, &args, &direction).unwrap();
+            check(&product[0], &[2.0 * derivatives(0.25)[1]], dtype);
+        }
+    }
+}

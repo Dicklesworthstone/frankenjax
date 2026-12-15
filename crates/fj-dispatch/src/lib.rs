@@ -4880,7 +4880,7 @@ mod tests {
                                 vec![
                                     x.psum("workers")?,
                                     x.all_gather("workers")?,
-                                    x.axis_index("workers")?,
+                                    x.bind_axis_index("workers")?,
                                 ],
                             ))
                         },
