@@ -21043,6 +21043,19 @@ fn emit_symbolic_vjp_equation(
             }
             Ok(result)
         }
+        Primitive::AllGather => Ok(vec![need_input[0].then(|| {
+            // Every replica receives every source shard. Its pullback must
+            // therefore sum cotangent contributions from every receiving
+            // replica, not just slice the local cotangent. AllToAll routes
+            // each leading-axis slice back to its source; reducing that axis
+            // then implements reduce-scatter with ordinary differentiable IR.
+            let exchanged = builder.emit_unary_params(Primitive::AllToAll, g(), params.clone());
+            builder.emit_unary_params(
+                Primitive::ReduceSum,
+                Atom::Var(exchanged),
+                BTreeMap::from([("axes".to_owned(), "0".to_owned())]),
+            )
+        })]),
         Primitive::AllToAll => Ok(vec![need_input[0].then(|| {
             let mut rev_params = params.clone();
             if let (Some(split_ax), Some(concat_ax)) = (
@@ -24336,6 +24349,109 @@ mod tests {
             params: BTreeMap::new(),
             sub_jaxprs: Vec::new(),
             effects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn symbolic_all_gather_pullback_preserves_shard_shapes_and_precision() {
+        for axis_size in [1, 3] {
+            fj_trace::with_pmap_trace_context(axis_size, || {
+                for dtype in [
+                    DType::BF16,
+                    DType::F16,
+                    DType::F32,
+                    DType::F64,
+                    DType::Complex64,
+                    DType::Complex128,
+                ] {
+                    for dims in [vec![], vec![2], vec![2, 3], vec![0, 2]] {
+                        let input = AbstractValue {
+                            dtype,
+                            shape: Shape { dims },
+                        };
+                        let mut equation = multi_ad_equation(Primitive::AllGather, &[0], &[1]);
+                        equation
+                            .params
+                            .insert("axis_name".to_owned(), "workers".to_owned());
+                        let program =
+                            Jaxpr::new(vec![VarId(0)], vec![], vec![VarId(1)], vec![equation]);
+                        let mut output = input.clone();
+                        output.shape.dims.insert(0, axis_size);
+                        let pullback = build_vjp_jaxpr_with_avals(
+                            &program,
+                            &[0],
+                            std::slice::from_ref(&input),
+                        )
+                        .unwrap();
+                        let pullback_inputs = [input.clone(), output.clone()];
+                        let avals =
+                            infer_symbolic_primal_avals(&pullback, &pullback_inputs).unwrap();
+                        assert_eq!(avals[&pullback.outvars[0]], input);
+
+                        // A pullback is itself an ordinary linear program.
+                        // Both forward-over-reverse and reverse-over-reverse
+                        // must retain the array contract, including empty
+                        // shards and complex or low-precision cotangents.
+                        let dual = build_jvp_jaxpr_with_avals(&pullback, &pullback_inputs).unwrap();
+                        let dual_inputs = [&pullback_inputs[..], &pullback_inputs[..]].concat();
+                        let dual_avals = infer_symbolic_primal_avals(&dual, &dual_inputs).unwrap();
+                        assert_eq!(dual.outvars.len(), 2);
+                        for out in &dual.outvars {
+                            assert_eq!(dual_avals[out], input);
+                        }
+                        let transpose =
+                            build_vjp_jaxpr_with_avals(&pullback, &[1], &pullback_inputs).unwrap();
+                        let transpose_inputs = [input.clone(), output.clone(), input.clone()];
+                        let transpose_avals =
+                            infer_symbolic_primal_avals(&transpose, &transpose_inputs).unwrap();
+                        assert_eq!(transpose_avals[&transpose.outvars[0]], output);
+                        for equation in &transpose.equations {
+                            if Primitive::PMAP_COLLECTIVES.contains(&equation.primitive) {
+                                assert_eq!(
+                                    equation.params.get("axis_name").map(String::as_str),
+                                    Some("workers")
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn symbolic_all_gather_nonlinear_gradient_supports_hessian_and_hvp() {
+        for axis_size in [1, 3] {
+            fj_trace::with_pmap_trace_context(axis_size, || {
+                for dtype in [DType::F32, DType::F64] {
+                    let input = AbstractValue {
+                        dtype,
+                        shape: Shape::scalar(),
+                    };
+                    let program = Jaxpr::new(
+                        vec![VarId(0)],
+                        vec![],
+                        vec![VarId(3)],
+                        vec![
+                            multi_ad_equation(Primitive::AllGather, &[0], &[1]),
+                            multi_ad_equation(Primitive::Mul, &[1, 1], &[2]),
+                            multi_ad_equation(Primitive::ReduceSum, &[2], &[3]),
+                        ],
+                    );
+                    let input_avals = std::slice::from_ref(&input);
+                    let hessian =
+                        build_hessian_jaxpr_with_avals(&program, &[0], input_avals).unwrap();
+                    let hessian_avals = infer_symbolic_primal_avals(&hessian, input_avals).unwrap();
+                    assert_eq!(hessian.outvars.len(), 1);
+                    assert_eq!(hessian_avals[&hessian.outvars[0]], input);
+                    let product = build_hvp_jaxpr_with_avals(&program, &[0], input_avals).unwrap();
+                    let product_avals =
+                        infer_symbolic_primal_avals(&product, &[input.clone(), input.clone()])
+                            .unwrap();
+                    assert_eq!(product.outvars.len(), 1);
+                    assert_eq!(product_avals[&product.outvars[0]], input);
+                }
+            });
         }
     }
 
